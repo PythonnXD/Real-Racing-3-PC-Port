@@ -181,16 +181,16 @@ void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     if (key == keys_.confirm) {
         kb_buttons[static_cast<size_t>(Rr3Button::A)] = down;
     }
-    if (key == keys_.pause) key_pause_pri_ = down;
-    if (key == keys_.pause_alt) key_pause_alt_ = down;
-    if (key == keys_.pause || key == keys_.pause_alt) {
-        // Button 13 (Start) pauses and resumes during a race.
-        kb_buttons[static_cast<size_t>(Rr3Button::Start)] = (key_pause_pri_ || key_pause_alt_);
-    }
     if (key == keys_.back) {
-        // Android KEYCODE_BACK (4) goes back in menus and is a no-op during races (0x13cf200: ret),
-        // so Escape can pause in-race via Start and navigate back in menus.
+        // Android KEYCODE_BACK (4) pauses on key release during a race, closes the pause menu
+        // while paused, and navigates back in menus across all RR3 versions.
+        // Skip Rr3Button::Start on the same key so press does not pause and release immediately unpause.
         pending_android_keys_.emplace_back(4, down);
+    } else if (key == keys_.pause || key == keys_.pause_alt) {
+        if (key == keys_.pause) key_pause_pri_ = down;
+        if (key == keys_.pause_alt) key_pause_alt_ = down;
+        // Button 13 (Start) pauses and resumes during a race for non-Back pause keys (e.g. P).
+        kb_buttons[static_cast<size_t>(Rr3Button::Start)] = (key_pause_pri_ || key_pause_alt_);
     }
     if (key == keys_.select_btn) {
         kb_buttons[static_cast<size_t>(Rr3Button::Select)] = down;

@@ -165,20 +165,32 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.DispatchToGuest(cpu, loader, jvm, 1);
         btn_calls.clear();
 
-        // V -> Look Back (L1 = rear_view), C -> Camera (Y), Esc -> Pause (Start) + Android Back keycode 4
+        // V -> Look Back (L1 = rear_view), C -> Camera (Y),
+        // Esc -> Android Back keycode 4 ONLY (must NOT also assert Start, which causes double-toggle pause/unpause),
+        // P -> Start (non-Back secondary pause key)
         kb.SetKeyState(SDLK_v, true);
         kb.SetKeyState(SDLK_c, true);
         kb.SetKeyState(SDLK_ESCAPE, true);
         kb.DispatchToGuest(cpu, loader, jvm, 1);
-        bool saw_v_rear = false, saw_c_cam = false, saw_esc_pause = false, saw_b = false;
+        bool saw_v_rear = false, saw_c_cam = false, saw_esc_start = false, saw_b = false;
         for (const auto& b : btn_calls) {
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::L1)) saw_v_rear = true;
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Y)) saw_c_cam = true;
-            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_esc_pause = true;
+            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_esc_start = true;
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::B)) saw_b = true;
         }
-        CHECK(saw_v_rear && saw_c_cam && saw_esc_pause && !saw_b);
+        CHECK(saw_v_rear && saw_c_cam && !saw_esc_start && !saw_b);
         CHECK(android_keys.size() == 1 && android_keys[0].first == 4 && android_keys[0].second);
+
+        btn_calls.clear();
+        android_keys.clear();
+        kb.SetKeyState(SDLK_p, true);
+        kb.DispatchToGuest(cpu, loader, jvm, 1);
+        bool saw_p_start = false;
+        for (const auto& b : btn_calls) {
+            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_p_start = true;
+        }
+        CHECK(saw_p_start && android_keys.empty());
     }
 
     std::printf("  [PASS] test_keyboard_smooth_steering_ramp (incl. Space=Brake, V=LookBack, C=Cam, Esc=Pause)\n");
