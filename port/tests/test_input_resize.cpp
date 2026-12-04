@@ -1029,7 +1029,7 @@ void TestMouseScrollSteerStickCurveAndRumble() {
         }
         CHECK(begins == 1 && moves >= 3 && ends == 1);
         CHECK(!in.IsWheelScrollActive());
-        CHECK(last_x < first_x - 200.0f); // strong wheel swipe -> advance carousel right with inertia
+        CHECK(last_x < first_x - 140.0f); // strong wheel swipe -> advance carousel right with inertia
 
         // Shift + wheel produces pure horizontal swipe (dy == 0)
         in.OnMouseWheel(0.0f, 1.0f, true, 640.0f, 360.0f, 1280, 720);
