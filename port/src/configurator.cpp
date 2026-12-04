@@ -67,6 +67,7 @@ constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hove
 
 struct ThemePalette {
     bool alt = false;
+    bool winter = false;
     COLORREF caption = kColSidebar;
     COLORREF sidebar = kColSidebar;
     COLORREF bg = kColBg;
@@ -110,9 +111,14 @@ struct ThemePalette {
     BYTE divider_alpha = 18;
     BYTE border_hov_alpha = 40;
 
-    static ThemePalette Make(bool use_alt) {
+    static ThemePalette Make(const std::string& theme) {
         ThemePalette p;
-        if (!use_alt) return p;
+        if (theme == "winter") {
+            // Keep the standard dark palette; winter mode adds falling snow and music.
+            p.winter = true;
+            return p;
+        }
+        if (theme != "teto") return p;
         // Alternate pink/red theme: pink rail and titlebar, light blush background,
         // white cards, red accents, dark navy text, slate labels, magenta hover.
         p.alt = true;
@@ -259,6 +265,7 @@ enum class HitKind {
     DropVersion,
     ToggleVsync,
     ToggleMenuFps,
+    ToggleWinterTheme,
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
@@ -1701,6 +1708,7 @@ public:
     SpringState sp_quality;
     SpringState sp_vsync;
     SpringState sp_menu_fps;
+    SpringState sp_winter;
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
@@ -1710,6 +1718,21 @@ public:
     bool anim_timer_on = false;
     LARGE_INTEGER qpc_freq{};
     LARGE_INTEGER qpc_last{};
+
+    struct Snowflake {
+        float x = 0.0f;
+        float y = 0.0f;
+        float radius = 2.0f;
+        float vy = 30.0f;
+        float drift_amp = 10.0f;
+        float drift_freq = 1.0f;
+        float phase = 0.0f;
+        BYTE alpha = 220;
+    };
+    std::vector<Snowflake> snowflakes;
+    float snow_time = 0.0f;
+    bool winter_music_playing = false;
+    std::wstring winter_bgm_temp_path;
 
     // Background update state
     ReleaseInfo latest_release;
@@ -1741,10 +1764,183 @@ public:
     int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
     float Sf(float px) const { return px * static_cast<float>(dpi) / 96.0f; }
     bool IsAltTheme() const { return pal.alt; }
+    bool IsWinterTheme() const { return pal.winter; }
     int BaseHeight() const { return IsAltTheme() ? kAltBaseH : kBaseH; }
 
+    void InitSnowflakes() {
+        if (!snowflakes.empty()) return;
+        constexpr int kFlakeCount = 68;
+        snowflakes.reserve(kFlakeCount);
+        uint32_t rng = 0x51A7F00Du;
+        auto next_f = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<float>((rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+        };
+        for (int i = 0; i < kFlakeCount; ++i) {
+            Snowflake f;
+            f.x = next_f() * static_cast<float>(kBaseW);
+            f.y = next_f() * static_cast<float>(kBaseH);
+            const float depth = next_f(); // 0 = far/small, 1 = near/large
+            f.radius = 0.85f + depth * 1.2f;
+            f.vy = 18.0f + depth * 40.0f;
+            f.drift_amp = 6.0f + next_f() * 14.0f;
+            f.drift_freq = 0.7f + next_f() * 1.1f;
+            f.phase = next_f() * 6.283185f;
+            f.alpha = static_cast<BYTE>(135 + static_cast<int>(depth * 115.0f));
+            snowflakes.push_back(f);
+        }
+    }
+
+    void StepSnowflakes(float dt) {
+        if (!IsWinterTheme() || reduced_motion) return;
+        InitSnowflakes();
+        snow_time += dt;
+        const float max_w = static_cast<float>(kBaseW);
+        const float max_h = static_cast<float>(BaseHeight());
+        for (size_t i = 0; i < snowflakes.size(); ++i) {
+            auto& f = snowflakes[i];
+            f.y += f.vy * dt;
+            f.x += std::sin(snow_time * f.drift_freq + f.phase) * f.drift_amp * dt;
+            if (f.y > max_h - 6.0f) {
+                f.y = -4.0f - static_cast<float>(i % 7) * 2.0f;
+                f.x = std::fmod(f.x + 137.5f + static_cast<float>(i) * 19.3f, max_w);
+            }
+            if (f.x < -10.0f) f.x += max_w + 20.0f;
+            if (f.x > max_w + 10.0f) f.x -= max_w + 20.0f;
+        }
+    }
+
+    void PaintSnowpile(Gdiplus::Graphics& g, int cw, int ch) const {
+        if (!IsWinterTheme()) return;
+        const float fw = static_cast<float>(cw);
+        const float fh = static_cast<float>(ch);
+        constexpr int kSteps = 240;
+
+        struct Dip { float center; float width; float depth; };
+        static constexpr Dip kDips[] = {
+            {0.110f, 0.013f, 1.5f},
+            {0.178f, 0.012f, 1.2f},
+            {0.268f, 0.018f, 2.9f},
+            {0.365f, 0.015f, 1.7f},
+            {0.505f, 0.027f, 3.1f},
+            {0.595f, 0.013f, 4.5f},
+            {0.654f, 0.010f, 1.6f},
+            {0.760f, 0.019f, 1.3f},
+            {0.860f, 0.017f, 2.7f},
+            {0.924f, 0.015f, 4.1f},
+        };
+
+        const float max_h = 8.8f;
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(kSteps + 3);
+        for (int i = 0; i <= kSteps; ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(kSteps);
+            const float edge_l = std::clamp(u / 0.055f, 0.0f, 1.0f);
+            const float edge_r = std::clamp((1.0f - u) / 0.055f, 0.0f, 1.0f);
+            const float end_taper = std::sin(edge_l * 1.5707963f) * std::sin(edge_r * 1.5707963f);
+
+            float h = max_h + std::sin(u * 17.0f + 0.6f) * 0.45f + std::sin(u * 39.0f + 2.1f) * 0.25f;
+            for (const auto& d : kDips) {
+                const float dx = (u - d.center) / d.width;
+                if (std::fabs(dx) < 2.8f) {
+                    h -= d.depth * std::exp(-dx * dx * 1.7f);
+                }
+            }
+            const float mound = std::max(0.0f, h * end_taper);
+            pts.emplace_back(u * fw, fh - Sf(mound));
+        }
+        pts.emplace_back(fw, fh + 2.0f);
+        pts.emplace_back(0.0f, fh + 2.0f);
+
+        Gdiplus::LinearGradientBrush br(
+            Gdiplus::PointF(0.0f, fh - Sf(max_h + 1.0f)),
+            Gdiplus::PointF(0.0f, fh + 1.0f),
+            Gdiplus::Color(255, 253, 254, 255),
+            Gdiplus::Color(255, 224, 236, 248));
+        g.FillPolygon(&br, pts.data(), static_cast<INT>(pts.size()));
+    }
+
+    void PaintSnowflakes(Gdiplus::Graphics& g) const {
+        if (!IsWinterTheme() || snowflakes.empty()) return;
+        const float max_h = static_cast<float>(BaseHeight());
+        for (const auto& f : snowflakes) {
+            if (f.y <= 0.0f) continue;
+            const float top_fade = std::clamp(f.y / 72.0f, 0.0f, 1.0f);
+            const float bot_fade = std::clamp((max_h - 6.0f - f.y) / 22.0f, 0.0f, 1.0f);
+            const BYTE a = static_cast<BYTE>(static_cast<float>(f.alpha) * top_fade * bot_fade);
+            if (a < 2) continue;
+            const float cx = Sf(f.x);
+            const float cy = Sf(f.y);
+            const float r = Sf(f.radius);
+            Gdiplus::SolidBrush drop(Gdiplus::Color(a, 255, 255, 255));
+            g.FillEllipse(&drop, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        }
+    }
+
+    void StartWinterMusic() {
+        if (winter_music_playing || !screenshot_out.empty() || !update_popup_screenshot.empty()) return;
+        HRSRC res = FindResourceW(hinst, MAKEINTRESOURCEW(IDR_WINTER_BGM), RT_RCDATA);
+        if (!res) return;
+        const DWORD sz = SizeofResource(hinst, res);
+        HGLOBAL hres = LoadResource(hinst, res);
+        if (!hres || sz == 0) return;
+        const void* bytes = LockResource(hres);
+        if (!bytes) return;
+
+        if (winter_bgm_temp_path.empty()) {
+            wchar_t tmp_dir[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, tmp_dir) == 0) return;
+            winter_bgm_temp_path = std::wstring(tmp_dir) + L"rr3_winter_bgm_" +
+                                   std::to_wstring(GetCurrentProcessId()) + L".mp3";
+            HANDLE hf = CreateFileW(winter_bgm_temp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) {
+                winter_bgm_temp_path.clear();
+                return;
+            }
+            DWORD written = 0;
+            BOOL ok = WriteFile(hf, bytes, sz, &written, nullptr);
+            CloseHandle(hf);
+            if (!ok || written != sz) {
+                DeleteFileW(winter_bgm_temp_path.c_str());
+                winter_bgm_temp_path.clear();
+                return;
+            }
+        }
+
+        mciSendStringW(L"close rr3_winter", nullptr, 0, nullptr);
+        std::wstring open_cmd = L"open \"" + winter_bgm_temp_path + L"\" type mpegvideo alias rr3_winter";
+        if (mciSendStringW(open_cmd.c_str(), nullptr, 0, nullptr) == 0) {
+            mciSendStringW(L"setaudio rr3_winter volume to 450", nullptr, 0, nullptr);
+            mciSendStringW(L"play rr3_winter repeat", nullptr, 0, nullptr);
+            winter_music_playing = true;
+        }
+    }
+
+    void StopWinterMusic(bool delete_temp) {
+        if (winter_music_playing) {
+            mciSendStringW(L"stop rr3_winter", nullptr, 0, nullptr);
+            mciSendStringW(L"close rr3_winter", nullptr, 0, nullptr);
+            winter_music_playing = false;
+        }
+        if (delete_temp && !winter_bgm_temp_path.empty()) {
+            DeleteFileW(winter_bgm_temp_path.c_str());
+            winter_bgm_temp_path.clear();
+        }
+    }
+
+    void SyncWinterMusic() {
+        if (IsWinterTheme()) StartWinterMusic();
+        else StopWinterMusic(false);
+    }
+
     void ApplyThemeChrome(bool resize_window) {
-        pal = ThemePalette::Make(cfg.ui_theme == "teto");
+        pal = ThemePalette::Make(cfg.ui_theme);
+        sp_winter.target = IsWinterTheme() ? 1.0f : 0.0f;
+        if (IsWinterTheme()) {
+            InitSnowflakes();
+        }
+        SyncWinterMusic();
         if (h_br_input) {
             DeleteObject(h_br_input);
             h_br_input = nullptr;
@@ -1755,7 +1951,7 @@ public:
             DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
             COLORREF caption_col = pal.caption;
             DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption_col, sizeof(caption_col));
-            COLORREF caption_txt = pal.alt ? kAltNavy : kColText;
+            COLORREF caption_txt = pal.alt ? kAltNavy : pal.text;
             DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_txt, sizeof(caption_txt));
             if (resize_window) {
                 DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
@@ -1771,6 +1967,7 @@ public:
                 int ny = std::clamp<int>(cur.top, work.top, std::max<int>(work.top, work.bottom - nh));
                 SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            if (IsWinterTheme()) StartAnimTimer();
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
@@ -1794,6 +1991,7 @@ public:
         sp_quality.Snap(static_cast<float>(static_cast<int>(cfg.quality_preset)));
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
+        sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
@@ -1815,12 +2013,17 @@ public:
         moving |= sp_quality.Step(dt, 0.22f);
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
+        moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
         moving |= sp_mascot_bounce.Step(dt, 0.18f);
+        if (IsWinterTheme() && !reduced_motion) {
+            StepSnowflakes(dt);
+            moving = true;
+        }
 
         InvalidateRect(hwnd, nullptr, FALSE);
         if (!moving && anim_timer_on) {
@@ -2540,11 +2743,16 @@ public:
             draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
+            // Group 3: Appearance (y=360..412)
+            DrawGroupedContainer(g, kContentX, 360, kContentW, 52);
+            draw_txt(kContentX + 16, 360, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 374, sp_winter.val, HitKind::ToggleWinterTheme);
+
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 368, 34, L"F10");
-            draw_txt(kContentX + 42, 368, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 206, 368, 34, L"F11");
-            draw_txt(kContentX + 248, 368, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 432, 34, L"F10");
+            draw_txt(kContentX + 42, 432, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 206, 432, 34, L"F11");
+            draw_txt(kContentX + 248, 432, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (3 rows x 52px = 156px, y=68..224)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 156, {120, 172});
@@ -2753,10 +2961,10 @@ public:
                      f_sub, pal.alt ? br_sec : br_mut);
         }
 
-        // Discreet hidden transparent pear icon in the bottom-right corner margin
+        // Discreet corner icon in the top-right margin
         if (bmp_teto_pear) {
             const int px = kBaseW - 25;
-            const int py = BaseHeight() - 26;
+            const int py = 6;
             const int psz = 21;
             AddZone(px - 2, py - 2, psz + 4, psz + 4, HitKind::PearToggle, 0);
             const bool hov = IsHovered(HitKind::PearToggle, 0);
@@ -2765,6 +2973,12 @@ public:
                                   Sf(static_cast<float>(px)), Sf(static_cast<float>(py)),
                                   Sf(static_cast<float>(psz)), Sf(static_cast<float>(psz)),
                                   alpha);
+        }
+
+        // Snowpile along the bottom edge and falling snow overlay across the launcher
+        if (IsWinterTheme()) {
+            PaintSnowpile(g, cw, ch);
+            PaintSnowflakes(g);
         }
 
         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
@@ -2917,6 +3131,14 @@ public:
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
                 dirty = true;
                 SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleWinterTheme:
+                cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
+                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
+                ApplyThemeChrome(true);
+                SaveConfig(config_path, cfg);
+                SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
                 StartAnimTimer();
                 break;
             case HitKind::ToggleVerbose:
@@ -3188,6 +3410,7 @@ public:
                 sp_quality.target = static_cast<float>(static_cast<int>(cfg.quality_preset));
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
+                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
@@ -3235,6 +3458,7 @@ public:
                     }
                     SaveConfig(config_path, cfg);
                 }
+                StopWinterMusic(true);
                 launch_requested = true;
                 DestroyWindow(hwnd);
                 break;
@@ -3411,6 +3635,7 @@ public:
             }
             case WM_DESTROY:
                 alive_flag->store(false, std::memory_order_release);
+                StopWinterMusic(true);
                 if (anim_timer_on) KillTimer(hwnd, 2);
                 bmp_teto_full.reset();
                 bmp_teto_pear.reset();
@@ -3449,7 +3674,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
 
     app.cfg = LoadConfig(app.config_path);
     SaveDefaultConfigIfMissing(app.config_path, app.cfg);
-    app.pal = ThemePalette::Make(app.cfg.ui_theme == "teto");
+    app.pal = ThemePalette::Make(app.cfg.ui_theme);
     app.data_status = CheckGameDataStatus(app.cfg);
 
     HDC screen_dc = GetDC(nullptr);
@@ -3477,7 +3702,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
         class_registered = true;
     }
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT rc{0, 0, app.S(kBaseW), app.S(app.BaseHeight())};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int win_w = rc.right - rc.left;

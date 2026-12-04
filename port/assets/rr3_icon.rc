@@ -1,3 +1,4 @@
 #include "rr3_icon.h"
 
-IDI_APP_ICON ICON "rr3_icon.ico"
+IDI_APP_ICON   ICON   "rr3_icon.ico"
+IDR_WINTER_BGM RCDATA "winter_bgm.mp3"
