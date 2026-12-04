@@ -82,8 +82,11 @@ void TestKeyboardSmoothSteeringRamp() {
         struct BtnCall { int32_t dev; uint32_t pressed; int32_t ord; };
         std::vector<BtnCall> calls;
         int disc_calls = 0;
+        int kb_conn_calls = 0;
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerConnectedJNI",
-                                    [](CpuContext&) {});
+                                    [&kb_conn_calls](CpuContext& c) {
+                                        if (static_cast<int32_t>(c.GetW(4)) == PcInput::kKeyboardDeviceId) ++kb_conn_calls;
+                                    });
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerDisconnectedJNI",
                                     [&disc_calls](CpuContext&) { ++disc_calls; });
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_SetJoystickValueJNI",
@@ -98,11 +101,12 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.Init(cfg);
         // Must NOT announce virtual keyboard controller before any driving key is pressed
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(!kb.HasAnyControllerAnnounced());
+        CHECK(kb_conn_calls == 0);
+        if (kb.ConnectedGamepadCount() == 0) CHECK(!kb.HasAnyControllerAnnounced());
         kb.SetKeyState(SDLK_c, true); // Camera -> Rr3Button::Y (ordinal 3)
         kb.UpdateFrame(0.016f);
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(kb.HasAnyControllerAnnounced());
+        CHECK(kb_conn_calls == 1 && kb.HasAnyControllerAnnounced());
         CHECK(calls.size() == 1);
         CHECK(calls[0].dev == PcInput::kKeyboardDeviceId);
         CHECK(calls[0].pressed == 1u);
@@ -280,12 +284,13 @@ void TestVirtualGamepadProfilesAndDetection() {
     CHECK(pad_a && pad_x && pad_rb_rear && pad_lb_cam);
 
     // Detach virtual controller and process removal event
+    const size_t before_detach = in.ConnectedGamepadCount();
     SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(dev_idx);
     CHECK(SDL_JoystickDetachVirtual(dev_idx) == 0);
     ev.type = SDL_CONTROLLERDEVICEREMOVED;
     ev.cdevice.which = jid;
     in.ProcessEvent(ev);
-    CHECK(in.ConnectedGamepadCount() == 0);
+    CHECK(in.ConnectedGamepadCount() + 1 == before_detach);
 
     std::printf("  [PASS] test_virtual_gamepad_profiles_and_detection (Xbox/DS4/DualSense/SwitchPro + SDL virtual hotplug)\n");
 }
@@ -1024,7 +1029,7 @@ void TestMouseScrollSteerStickCurveAndRumble() {
         }
         CHECK(begins == 1 && moves >= 3 && ends == 1);
         CHECK(!in.IsWheelScrollActive());
-        CHECK(last_x < first_x - 60.0f); // wheel down -> swipe left -> advance carousel right
+        CHECK(last_x < first_x - 200.0f); // strong wheel swipe -> advance carousel right with inertia
 
         // Shift + wheel produces pure horizontal swipe (dy == 0)
         in.OnMouseWheel(0.0f, 1.0f, true, 640.0f, 360.0f, 1280, 720);

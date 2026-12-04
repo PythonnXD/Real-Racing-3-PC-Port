@@ -305,7 +305,7 @@ void PcInput::OnMouseWheel(float wheel_x, float wheel_y, bool shift_held,
     render_w = std::max(320, render_w);
     render_h = std::max(240, render_h);
 
-    const float step = std::clamp(static_cast<float>(render_h) * 0.16f, 80.0f, 240.0f);
+    const float step = std::clamp(static_cast<float>(render_h) * 0.38f, 200.0f, 640.0f);
     float dx = 0.0f;
     float dy = 0.0f;
     if (std::fabs(wheel_x) > 1e-3f) {
@@ -326,27 +326,32 @@ void PcInput::OnMouseWheel(float wheel_x, float wheel_y, bool shift_held,
     wheel_scroll_.render_h = render_h;
 
     if (!wheel_scroll_.active) {
-        const float sx = std::clamp(cursor_rx, min_x, max_x);
-        const float sy = std::clamp(cursor_ry, min_y, max_y);
+        float sx = std::clamp(cursor_rx, min_x, max_x);
+        float sy = std::clamp(cursor_ry, min_y, max_y);
+        // Ensure full swipe travel even when the cursor rests near the edge we are swiping toward.
+        if (dx < 0.0f && sx + dx < 16.0f) sx = std::min(max_x, 16.0f - dx);
+        else if (dx > 0.0f && sx + dx > static_cast<float>(render_w) - 16.0f) sx = std::max(min_x, static_cast<float>(render_w) - 16.0f - dx);
+        if (dy < 0.0f && sy + dy < 16.0f) sy = std::min(max_y, 16.0f - dy);
+        else if (dy > 0.0f && sy + dy > static_cast<float>(render_h) - 16.0f) sy = std::max(min_y, static_cast<float>(render_h) - 16.0f - dy);
         wheel_scroll_.active = true;
         wheel_scroll_.need_begin = true;
         wheel_scroll_.start_x = sx;
         wheel_scroll_.start_y = sy;
         wheel_scroll_.cur_x = sx;
         wheel_scroll_.cur_y = sy;
-        wheel_scroll_.target_x = std::clamp(sx + dx, 16.0f, static_cast<float>(render_w) - 16.0f);
-        wheel_scroll_.target_y = std::clamp(sy + dy, 16.0f, static_cast<float>(render_h) - 16.0f);
+        wheel_scroll_.target_x = std::clamp(sx + dx, 12.0f, static_cast<float>(render_w) - 12.0f);
+        wheel_scroll_.target_y = std::clamp(sy + dy, 12.0f, static_cast<float>(render_h) - 12.0f);
         wheel_scroll_.elapsed = 0.0f;
-        wheel_scroll_.duration = 0.085f;
+        wheel_scroll_.duration = 0.065f;
     } else {
-        const float next_tx = std::clamp(wheel_scroll_.target_x + dx, 16.0f, static_cast<float>(render_w) - 16.0f);
-        const float next_ty = std::clamp(wheel_scroll_.target_y + dy, 16.0f, static_cast<float>(render_h) - 16.0f);
+        const float next_tx = std::clamp(wheel_scroll_.target_x + dx, 12.0f, static_cast<float>(render_w) - 12.0f);
+        const float next_ty = std::clamp(wheel_scroll_.target_y + dy, 12.0f, static_cast<float>(render_h) - 12.0f);
         wheel_scroll_.start_x = wheel_scroll_.cur_x;
         wheel_scroll_.start_y = wheel_scroll_.cur_y;
         wheel_scroll_.target_x = next_tx;
         wheel_scroll_.target_y = next_ty;
         wheel_scroll_.elapsed = 0.0f;
-        wheel_scroll_.duration = 0.085f;
+        wheel_scroll_.duration = 0.065f;
     }
 }
 
@@ -360,10 +365,10 @@ bool PcInput::StepWheelScroll(float dt_sec, std::vector<TouchSynthEvent>& out_ev
     }
     wheel_scroll_.elapsed += dt;
     const float t = std::clamp(wheel_scroll_.elapsed / std::max(0.01f, wheel_scroll_.duration), 0.0f, 1.0f);
-    const float inv = 1.0f - t;
-    const float ease = 1.0f - inv * inv * inv;
-    wheel_scroll_.cur_x = wheel_scroll_.start_x + (wheel_scroll_.target_x - wheel_scroll_.start_x) * ease;
-    wheel_scroll_.cur_y = wheel_scroll_.start_y + (wheel_scroll_.target_y - wheel_scroll_.start_y) * ease;
+    // Keep velocity brisk into TouchEnd so RR3's touch-scroller inertia glides naturally.
+    const float progress = t * (0.75f + 0.25f * t);
+    wheel_scroll_.cur_x = wheel_scroll_.start_x + (wheel_scroll_.target_x - wheel_scroll_.start_x) * progress;
+    wheel_scroll_.cur_y = wheel_scroll_.start_y + (wheel_scroll_.target_y - wheel_scroll_.start_y) * progress;
     out_events.push_back(TouchSynthEvent{TouchSynthKind::Move, 1, wheel_scroll_.cur_x, wheel_scroll_.cur_y});
 
     if (t >= 1.0f) {
