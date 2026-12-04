@@ -45,6 +45,13 @@ struct PcConfig {
     bool android_tv_mode = false;
     float steer_ramp_rate = 4.5f;
     float steer_return_rate = 7.0f;
+    bool mouse_wheel_scroll = true;
+    bool mouse_steering = false;
+    float mouse_steer_sensitivity = 1.0f;
+    float gamepad_deadzone = 0.12f;
+    float gamepad_sensitivity = 1.0f;
+    bool gamepad_rumble = true;
+    float gamepad_rumble_strength = 0.80f;
     std::string key_throttle = "W";
     std::string key_throttle_2 = "Up";
     std::string key_brake = "S";

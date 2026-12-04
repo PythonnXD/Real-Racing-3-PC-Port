@@ -100,6 +100,9 @@ public:
     // Access thread-local Bionic errno slot.
     static int* ThreadErrnoPtr();
 
+    // Most recent audio asset path opened on the current guest thread (for FMOD OPENMEMORY tracking).
+    static std::string LastOpenedAudioPath();
+
 private:
     CpuRuntime& cpu_;
     ElfLoader& loader_;

@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
     bool cli_check_update = false;
     bool cli_no_update_check = false;
     int cli_tab = 0;
+    int cli_subtab = 0;
     std::filesystem::path cli_screenshot;
     std::filesystem::path cli_update_popup_screenshot;
     std::string cli_simulate_version;
@@ -261,6 +262,8 @@ int main(int argc, char** argv) {
             cli_play = true;
         } else if (arg == "--tab" && i + 1 < argc) {
             cli_tab = std::atoi(argv[++i]);
+        } else if (arg == "--subtab" && i + 1 < argc) {
+            cli_subtab = std::atoi(argv[++i]);
         } else if (arg == "--screenshot" && i + 1 < argc) {
             cli_screenshot = argv[++i];
         } else if (arg == "--test-update-popup" && i + 1 < argc) {
@@ -358,6 +361,7 @@ int main(int argc, char** argv) {
         LauncherOptions opts;
         opts.config_path = config_path;
         opts.initial_tab = cli_tab;
+        opts.initial_controls_subtab = cli_subtab;
         opts.screenshot_out = cli_screenshot;
         opts.update_popup_screenshot = cli_update_popup_screenshot;
         opts.simulate_version = cli_simulate_version;
@@ -728,6 +732,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cfg.gamepad_rumble && mod_fmod) {
+        input.InstallFmodRumbleHooks(cpu, loader, mod_fmod);
+    }
+
     std::vector<std::string> unresolved;
     loader.ApplyRelocations(&unresolved);
     std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (arch=%s, bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
@@ -1027,6 +1035,31 @@ int main(int argc, char** argv) {
         out_y = ny * gles.RenderHeight();
     };
 
+    std::vector<TouchSynthEvent> synth_touches;
+    auto dispatch_synth_touches = [&](const std::vector<TouchSynthEvent>& evs) {
+        for (const auto& ev : evs) {
+            if (ev.kind == TouchSynthKind::Begin && fn_touch_begin) {
+                cpu.CallGuestTyped(fn_touch_begin, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(ev.pointer_id), GuestCallArg::F32(ev.x), GuestCallArg::F32(ev.y)
+                });
+            } else if (ev.kind == TouchSynthKind::Move && fn_touch_move) {
+                cpu.CallGuestTyped(fn_touch_move, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(ev.pointer_id), GuestCallArg::F32(ev.x), GuestCallArg::F32(ev.y)
+                });
+            } else if (ev.kind == TouchSynthKind::End && fn_touch_end) {
+                cpu.CallGuestTyped(fn_touch_end, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(ev.pointer_id), GuestCallArg::F32(ev.x), GuestCallArg::F32(ev.y), GuestCallArg::I32(1)
+                });
+            }
+        }
+    };
+    auto sync_mouse_steer_cursor = [&]() {
+        SDL_SetRelativeMouseMode(input.IsMouseSteeringActive() ? SDL_TRUE : SDL_FALSE);
+    };
+
     while (running && !firemint.ShouldExit()) {
         auto frame_start = std::chrono::steady_clock::now();
         double dt_sec = std::chrono::duration<double>(frame_start - last_frame_t).count();
@@ -1047,17 +1080,32 @@ int main(int argc, char** argv) {
                 }
             } else if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 mouse_down = false;
+                input.CancelWheelScroll(synth_touches);
+                dispatch_synth_touches(synth_touches);
                 input.ResetAllInputs();
+                sync_mouse_steer_cursor();
+            } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_MIDDLE &&
+                       input.IsMouseSteeringEnabled() && !firemint.IsTextInputActive()) {
+                input.CancelWheelScroll(synth_touches);
+                dispatch_synth_touches(synth_touches);
+                input.ToggleMouseSteering();
+                sync_mouse_steer_cursor();
             } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && fn_touch_begin) {
-                mouse_down = true;
-                float sx = 0.0f, sy = 0.0f;
-                map_mouse_to_render(e.button.x, e.button.y, sx, sy);
-                cpu.CallGuestTyped(fn_touch_begin, {
-                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
-                    GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
-                });
+                if (!input.IsMouseSteeringActive()) {
+                    input.CancelWheelScroll(synth_touches);
+                    dispatch_synth_touches(synth_touches);
+                    mouse_down = true;
+                    float sx = 0.0f, sy = 0.0f;
+                    map_mouse_to_render(e.button.x, e.button.y, sx, sy);
+                    cpu.CallGuestTyped(fn_touch_begin, {
+                        GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                        GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
+                    });
+                }
             } else if (e.type == SDL_MOUSEMOTION) {
-                if (mouse_down && fn_touch_move) {
+                if (input.IsMouseSteeringActive()) {
+                    input.OnRelativeMouseMove(e.motion.xrel);
+                } else if (mouse_down && fn_touch_move) {
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
                     cpu.CallGuestTyped(fn_touch_move, {
@@ -1073,6 +1121,21 @@ int main(int argc, char** argv) {
                     GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
                     GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy), GuestCallArg::I32(1)
                 });
+            } else if (e.type == SDL_MOUSEWHEEL) {
+                if (cfg.mouse_wheel_scroll && !mouse_down && !input.IsMouseSteeringActive() && !firemint.IsTextInputActive()) {
+                    float wx = e.wheel.preciseX;
+                    float wy = e.wheel.preciseY;
+                    if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+                        wx = -wx;
+                        wy = -wy;
+                    }
+                    int mx = 0, my = 0;
+                    SDL_GetMouseState(&mx, &my);
+                    float sx = 0.0f, sy = 0.0f;
+                    map_mouse_to_render(mx, my, sx, sy);
+                    input.OnMouseWheel(wx, wy, (SDL_GetModState() & KMOD_SHIFT) != 0,
+                                       sx, sy, gles.RenderWidth(), gles.RenderHeight());
+                }
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
@@ -1110,7 +1173,19 @@ int main(int argc, char** argv) {
                 if (nw > 0 && nh > 0 && (nw != cur_w || nh != cur_h)) {
                     do_resize(nw, nh, "Mode cycled");
                 }
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
+                       input.IsMouseSteeringEnabled() &&
+                       e.key.keysym.sym == SDLK_m && !input.IsKeyBound(SDLK_m)) {
+                input.CancelWheelScroll(synth_touches);
+                dispatch_synth_touches(synth_touches);
+                input.ToggleMouseSteering();
+                sync_mouse_steer_cursor();
             } else {
+                if (e.type == SDL_KEYDOWN && !e.key.repeat &&
+                    e.key.keysym.sym == SDLK_ESCAPE && input.IsMouseSteeringActive()) {
+                    input.SetMouseSteeringActive(false);
+                    sync_mouse_steer_cursor();
+                }
                 input.ProcessEvent(e);
             }
         }
@@ -1300,10 +1375,13 @@ int main(int argc, char** argv) {
             });
         }
 
-        // Update keyboard steering ramp, sync gamepad highlight visibility, and dispatch inputs
+        // Update keyboard steering ramp, wheel scroll, gamepad rumble, and dispatch inputs
         sync_joystick_highlight(/*force=*/false);
         input.UpdateFrame(static_cast<float>(dt_sec));
         if (frame >= 5) {
+            if (input.StepWheelScroll(static_cast<float>(dt_sec), synth_touches)) {
+                dispatch_synth_touches(synth_touches);
+            }
             input.DispatchToGuest(cpu, loader, jvm, act);
         }
 
@@ -1433,9 +1511,10 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu | F10:Mode F11:FS",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F10:Mode F11:FS",
                           WindowModeToString(active_mode),
-                          fps, input.ConnectedGamepadCount());
+                          fps, input.ConnectedGamepadCount(),
+                          input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
             if (IsVerboseLogging()) {
                 std::fprintf(stdout, "[RR3] t=%.1fs frame=%d fps=%.1f drawCalls=%llu\n",
@@ -1468,6 +1547,7 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(audio.EnqueueCount()),
                  audio.SampleRate(), audio.Channels());
 
+    SDL_SetRelativeMouseMode(SDL_FALSE);
     discord_rpc.Shutdown();
     input.Shutdown();
     audio.Shutdown();

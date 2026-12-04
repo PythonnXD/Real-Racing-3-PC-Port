@@ -1141,9 +1141,31 @@ struct BionicDataPage {
 };
 static_assert(sizeof(BionicDataPage) <= 4096, "BionicDataPage must fit in one 4KB page");
 
+thread_local std::string tls_last_audio_path;
+
+void RecordAudioPathIfRelevant(const char* p) {
+    if (!p || !p[0]) return;
+    const size_t n = std::strlen(p);
+    if (n < 4) return;
+    auto ends_ci = [&](const char* suf) -> bool {
+        const size_t sn = std::strlen(suf);
+        if (n < sn) return false;
+        for (size_t i = 0; i < sn; ++i) {
+            unsigned char a = static_cast<unsigned char>(p[n - sn + i]);
+            unsigned char b = static_cast<unsigned char>(suf[i]);
+            if (std::tolower(a) != std::tolower(b)) return false;
+        }
+        return true;
+    };
+    if (ends_ci(".wav") || ends_ci(".sounddef") || ends_ci(".ogg") || ends_ci(".mp3") || ends_ci(".fsb")) {
+        tls_last_audio_path.assign(p, n);
+    }
+}
+
 } // namespace
 
 int* BionicRuntime::ThreadErrnoPtr() { return ActiveErrnoPtr(); }
+std::string BionicRuntime::LastOpenedAudioPath() { return tls_last_audio_path; }
 
 BionicRuntime::BionicRuntime(CpuRuntime& cpu, ElfLoader& loader, LayeredVfs& vfs)
     : cpu_(cpu), loader_(loader), vfs_(vfs) {
@@ -2458,7 +2480,8 @@ void BionicRuntime::RegisterAll() {
         if (bin_mode.empty()) bin_mode = "rb";
         if (bin_mode.find('b') == std::string::npos) bin_mode.push_back('b');
         FILE* fp = _wfopen(host_p.c_str(), std::wstring(bin_mode.begin(), bin_mode.end()).c_str());
-        if (!fp) SyncErrno();
+        if (fp) RecordAudioPathIfRelevant(p);
+        else SyncErrno();
         c.SetX(0, WrapFilePtr(cpu_, fp));
     });
     fn("fdopen", [this](CpuContext& c) {
@@ -2538,7 +2561,8 @@ void BionicRuntime::RegisterAll() {
         if (lflags & 01000) wflags |= _O_TRUNC;
         if (lflags & 02000) wflags |= _O_APPEND;
         int fd = _wopen(host_p.c_str(), wflags, _S_IREAD | _S_IWRITE);
-        if (fd < 0) SyncErrno();
+        if (fd >= 0) RecordAudioPathIfRelevant(p);
+        else SyncErrno();
         c.SetW(0, static_cast<uint32_t>(fd));
     };
     fn("open", do_open);

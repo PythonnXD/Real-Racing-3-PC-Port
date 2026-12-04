@@ -269,6 +269,14 @@ enum class HitKind {
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
+    ControlsSubTab,
+    ToggleMouseScroll,
+    ToggleMouseSteer,
+    SliderMouseSens,
+    SliderDeadzone,
+    SliderGamepadSens,
+    ToggleRumble,
+    SliderRumbleStrength,
     KeyBind,
     BtnResetKeys,
     BtnNewVersion,
@@ -1680,6 +1688,7 @@ public:
     GameDataStatus data_status;
 
     int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
+    int controls_subtab = 0; // 0=Keyboard, 1=Mouse & Gamepad
     int res_idx = 0;
     int fps_idx = 0;
     int scale_idx = 1;
@@ -1692,6 +1701,7 @@ public:
     int hover_index = -1;
     HitKind pressed_kind = HitKind::None;
     int pressed_index = -1;
+    HitKind dragging_slider = HitKind::None;
     std::vector<HitZone> hit_zones;
 
     std::wstring status_toast;
@@ -1712,6 +1722,10 @@ public:
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
+    SpringState sp_ctrl_subtab;
+    SpringState sp_mouse_scroll;
+    SpringState sp_mouse_steer;
+    SpringState sp_rumble;
     SpringState sp_auto_update;
     SpringState sp_press;
     SpringState sp_mascot_bounce;
@@ -1995,6 +2009,10 @@ public:
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
+        sp_ctrl_subtab.Snap(static_cast<float>(controls_subtab));
+        sp_mouse_scroll.Snap(cfg.mouse_wheel_scroll ? 1.0f : 0.0f);
+        sp_mouse_steer.Snap(cfg.mouse_steering ? 1.0f : 0.0f);
+        sp_rumble.Snap(cfg.gamepad_rumble ? 1.0f : 0.0f);
         sp_auto_update.Snap(cfg.auto_install_updates ? 1.0f : 0.0f);
         sp_press.Snap(1.0f);
         sp_mascot_bounce.Snap(1.0f);
@@ -2017,6 +2035,10 @@ public:
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
+        moving |= sp_ctrl_subtab.Step(dt, 0.22f);
+        moving |= sp_mouse_scroll.Step(dt, 0.18f);
+        moving |= sp_mouse_steer.Step(dt, 0.18f);
+        moving |= sp_rumble.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
         moving |= sp_mascot_bounce.Step(dt, 0.18f);
@@ -2113,9 +2135,9 @@ public:
         ed_custom_w = mk_edit(IDC_EDIT_CUSTOM_W, 608, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
         ed_custom_h = mk_edit(IDC_EDIT_CUSTOM_H, 682, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
 
-        // Tab 2 steering rates (compact 46px card at y=88..134)
-        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 102, 50, 18, h_mono_font, ES_CENTER);
-        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 102, 50, 18, h_mono_font, ES_CENTER);
+        // Tab 2 steering rates (compact 44px card at y=92..136)
+        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 105, 50, 18, h_mono_font, ES_CENTER);
+        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 105, 50, 18, h_mono_font, ES_CENTER);
 
         // Tab 3 game paths (Group 1 rows 1 & 2 at y=140..190 and y=190..240)
         ed_apk  = mk_edit(IDC_EDIT_APK,  358, 156, 232, 18, h_ui_font);
@@ -2262,8 +2284,8 @@ public:
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
         show(ed_custom_w, active_tab == 0 && IsCustomRes());
         show(ed_custom_h, active_tab == 0 && IsCustomRes());
-        show(ed_ramp,     active_tab == 2);
-        show(ed_return,   active_tab == 2);
+        show(ed_ramp,     active_tab == 2 && controls_subtab == 0);
+        show(ed_return,   active_tab == 2 && controls_subtab == 0);
         show(ed_apk,      active_tab == 3);
         show(ed_data,     active_tab == 3);
         listening_key_slot = -1;
@@ -2499,6 +2521,84 @@ public:
         float kx = fx + pad + (fw - pad * 2.0f - d) * std::clamp(t, 0.0f, 1.0f);
         Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob));
         g.FillEllipse(&knob, kx, fy + pad, d, d);
+    }
+
+    static bool IsSliderKind(HitKind k) {
+        return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
+               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength;
+    }
+
+    void ApplySliderAtX(HitKind k, int mx) {
+        RECT rc = FindZoneRect(k, 0);
+        if (rc.right <= rc.left) return;
+        const int pad = S(6);
+        const float span = static_cast<float>(std::max<int>(1, (rc.right - rc.left) - pad * 2));
+        const float t = std::clamp(static_cast<float>(mx - rc.left - pad) / span, 0.0f, 1.0f);
+        switch (k) {
+            case HitKind::SliderMouseSens: {
+                float v = 0.2f + t * (3.0f - 0.2f);
+                cfg.mouse_steer_sensitivity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.2f, 3.0f);
+                break;
+            }
+            case HitKind::SliderDeadzone: {
+                float v = t * 0.40f;
+                cfg.gamepad_deadzone = std::clamp(std::round(v * 100.0f) / 100.0f, 0.0f, 0.40f);
+                break;
+            }
+            case HitKind::SliderGamepadSens: {
+                float v = 0.5f + t * (2.5f - 0.5f);
+                cfg.gamepad_sensitivity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.5f, 2.5f);
+                break;
+            }
+            case HitKind::SliderRumbleStrength: {
+                cfg.gamepad_rumble_strength = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            default:
+                return;
+        }
+        dirty = true;
+        SetToast(L"Unsaved changes");
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void DrawSlider(Gdiplus::Graphics& g, const Gdiplus::Font& f_mono,
+                    int x, int y, int w, int h, float norm, const wchar_t* value_txt,
+                    HitKind kind, bool muted = false) {
+        const int val_w = 52;
+        const int track_w = std::max(40, w - val_w - 10);
+        AddZone(x - 6, y, track_w + 12, h, kind, 0);
+
+        const float tx = Sf(static_cast<float>(x));
+        const float tw = Sf(static_cast<float>(track_w));
+        const float cy = Sf(static_cast<float>(y) + static_cast<float>(h) * 0.5f);
+        const float th = Sf(4.0f);
+        const float t = std::clamp(norm, 0.0f, 1.0f);
+
+        Gdiplus::SolidBrush track_bg(ToGdip(pal.toggle_off));
+        FillRoundRect(g, tx, cy - th * 0.5f, tw, th, th * 0.5f, track_bg);
+
+        const float fill_w = std::max(th, tw * t);
+        COLORREF fill_col = muted ? pal.muted : pal.accent;
+        Gdiplus::SolidBrush track_fill(ToGdip(fill_col, muted ? 140 : 255));
+        FillRoundRect(g, tx, cy - th * 0.5f, fill_w, th, th * 0.5f, track_fill);
+
+        const bool active = (dragging_slider == kind) || IsHovered(kind, 0);
+        const float kd = Sf(active ? 15.0f : 13.0f);
+        const float kx = tx + tw * t - kd * 0.5f;
+        Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob, muted ? 175 : 255));
+        Gdiplus::Pen knob_bd(ToGdip(pal.alt ? kAltCrimson : pal.border_col, pal.alt ? 180 : 60), 1.0f);
+        g.FillEllipse(&knob, kx, cy - kd * 0.5f, kd, kd);
+        g.DrawEllipse(&knob_bd, kx, cy - kd * 0.5f, kd, kd);
+
+        Gdiplus::SolidBrush vbr(ToGdip(muted ? pal.muted : pal.ctrl_text));
+        Gdiplus::StringFormat sf_r;
+        sf_r.SetAlignment(Gdiplus::StringAlignmentFar);
+        sf_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g.DrawString(value_txt, -1, &f_mono,
+                     Gdiplus::RectF(Sf(static_cast<float>(x + track_w + 8)), Sf(static_cast<float>(y)),
+                                    Sf(static_cast<float>(val_w)), Sf(static_cast<float>(h))),
+                     &sf_r, &vbr);
     }
 
     void DrawGroupedContainer(Gdiplus::Graphics& g, int x, int y, int w, int h,
@@ -2780,61 +2880,114 @@ public:
             draw_txt(kContentX + 16, 382, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
-            // Section: Keyboard
-            draw_txt(kContentX, 58, 200, 20, L"Keyboard", f_sub_semi, pal.alt ? br_text : br_sec);
-            DrawButton(g, f_sub, kContentX + kContentW - 92, 54, 92, 26, L"Reset keys", HitKind::BtnResetKeys);
+            // Controls sub-tab switcher + Reset button (y=54..84)
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
+                          {L"Keyboard", L"Mouse & Gamepad"},
+                          controls_subtab, sp_ctrl_subtab.val, HitKind::ControlsSubTab);
+            DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
+                       controls_subtab == 0 ? L"Reset keys" : L"Reset defaults", HitKind::BtnResetKeys);
 
-            // Steering tuning row (y=88..134)
-            DrawGroupedContainer(g, kContentX, 88, kContentW, 46);
-            draw_txt(kContentX + 16, 88, 168, 46, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 434, 96, 62, 30);
-            draw_txt(kContentX + 276, 88, 168, 46, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 694, 96, 62, 30);
+            if (controls_subtab == 0) {
+                // Steering tuning row (y=92..136)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 44);
+                draw_txt(kContentX + 16, 92, 168, 44, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawInputShell(g, 434, 99, 62, 30);
+                draw_txt(kContentX + 276, 92, 168, 44, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawInputShell(g, 694, 99, 62, 30);
 
-            // Keybind table: Action | Primary | Secondary (y=144..404: 28px header + 7 rows x 33px)
-            std::vector<int> key_divs = {172, 205, 238, 271, 304, 337, 370};
-            DrawGroupedContainer(g, kContentX, 144, kContentW, 260, key_divs);
-            Gdiplus::StringFormat sf_center;
-            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            draw_txt(kContentX + 16,  144, 136, 28, L"Action",    f_sub_semi, br_card_sub);
-            draw_txt(kContentX + 164, 144, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
-            draw_txt(kContentX + 344, 144, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
+                // Keybind table: Action | Primary | Secondary (y=146..406: 28px header + 7 rows x 33px)
+                std::vector<int> key_divs = {174, 207, 240, 273, 306, 339, 372};
+                DrawGroupedContainer(g, kContentX, 146, kContentW, 260, key_divs);
+                Gdiplus::StringFormat sf_center;
+                sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+                sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                draw_txt(kContentX + 16,  146, 136, 28, L"Action",    f_sub_semi, br_card_sub);
+                draw_txt(kContentX + 164, 146, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 344, 146, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
 
-            for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
-                int ry = 172 + r * 33;
-                draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
+                for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
+                    int ry = 174 + r * 33;
+                    draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
 
-                const int pri_slot = r * 2;
-                const bool pri_wait = (listening_key_slot == pri_slot);
-                const std::string& pri_val = cfg.*(kKeyActions[r].primary);
-                std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
-                DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
-                                 pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
+                    const int pri_slot = r * 2;
+                    const bool pri_wait = (listening_key_slot == pri_slot);
+                    const std::string& pri_val = cfg.*(kKeyActions[r].primary);
+                    std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
+                                     pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
 
-                const int sec_slot = r * 2 + 1;
-                const bool sec_wait = (listening_key_slot == sec_slot);
-                const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
-                std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
-                DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
-                                 sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
+                    const int sec_slot = r * 2 + 1;
+                    const bool sec_wait = (listening_key_slot == sec_slot);
+                    const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
+                    std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
+                                     sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
+                }
+
+                // Gamepad layout quick reference (y=416..534)
+                draw_txt(kContentX, 416, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 180, 416, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+
+                DrawGroupedContainer(g, kContentX, 438, kContentW, 96, {470, 502});
+                auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
+                    draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
+                    draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
+                };
+                draw_pad_cell(kContentX + 16,  438, L"Throttle",  L"A / Cross, RT / R2");
+                draw_pad_cell(kContentX + 276, 438, L"Camera",    L"LB / L1, Y / Triangle");
+                draw_pad_cell(kContentX + 16,  470, L"Brake",     L"X / Square, LT / L2");
+                draw_pad_cell(kContentX + 276, 470, L"Look back", L"RB / R1, B / Circle");
+                draw_pad_cell(kContentX + 16,  502, L"Steer",     L"Left stick, D-Pad");
+                draw_pad_cell(kContentX + 276, 502, L"Pause",     L"Menu / Options");
+            } else {
+                // Sub-tab 1: Mouse & Gamepad tuning
+                draw_txt(kContentX, 94, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
+                DrawGroupedContainer(g, kContentX, 116, kContentW, 152, {168, 220});
+
+                draw_txt(kContentX + 16, 123, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 143, 380, 18, L"Use the mouse wheel to scroll menus and the garage", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 130, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
+
+                draw_txt(kContentX + 16, 175, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 195, 390, 18, L"Press M or middle-click in a race to steer with your mouse", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 182, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
+
+                wchar_t val_buf[32]{};
+                swprintf_s(val_buf, L"%.2fx", cfg.mouse_steer_sensitivity);
+                draw_txt(kContentX + 16, 220, 200, 48, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
+                         cfg.mouse_steering ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 220, kContentW - 256, 48,
+                           (cfg.mouse_steer_sensitivity - 0.2f) / (3.0f - 0.2f),
+                           val_buf, HitKind::SliderMouseSens, !cfg.mouse_steering);
+
+                draw_txt(kContentX, 280, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 180, 280, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                DrawGroupedContainer(g, kContentX, 302, kContentW, 198, {350, 398, 450});
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_deadzone * 100.0f)));
+                draw_txt(kContentX + 16, 302, 200, 48, L"Stick deadzone", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 302, kContentW - 256, 48,
+                           cfg.gamepad_deadzone / 0.40f, val_buf, HitKind::SliderDeadzone, false);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_sensitivity * 100.0f)));
+                draw_txt(kContentX + 16, 350, 200, 48, L"Stick sensitivity", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 350, kContentW - 256, 48,
+                           (cfg.gamepad_sensitivity - 0.5f) / (2.5f - 0.5f), val_buf, HitKind::SliderGamepadSens, false);
+
+                draw_txt(kContentX + 16, 405, 300, 20, L"Controller vibration", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 425, 390, 18, L"Vibrate on curbs, crashes, and off-track driving", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 412, sp_rumble.val, HitKind::ToggleRumble);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_rumble_strength * 100.0f)));
+                draw_txt(kContentX + 16, 450, 200, 50, L"Vibration strength", pal.alt ? f_body_semi : f_body,
+                         cfg.gamepad_rumble ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 450, kContentW - 256, 50,
+                           cfg.gamepad_rumble_strength, val_buf, HitKind::SliderRumbleStrength, !cfg.gamepad_rumble);
+
+                draw_txt(kContentX, 510, kContentW, 20,
+                         L"Hold Shift while scrolling to go sideways. Esc unlocks the mouse.",
+                         f_sub, pal.alt ? br_sec : br_mut);
             }
-
-            // Section: Gamepad (y=414..532)
-            draw_txt(kContentX, 414, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-            draw_txt(kContentX + 180, 414, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
-
-            DrawGroupedContainer(g, kContentX, 436, kContentW, 96, {468, 500});
-            auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
-                draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
-            };
-            draw_pad_cell(kContentX + 16,  436, L"Throttle",  L"A / Cross, RT / R2");
-            draw_pad_cell(kContentX + 276, 436, L"Camera",    L"LB / L1, Y / Triangle");
-            draw_pad_cell(kContentX + 16,  468, L"Brake",     L"X / Square, LT / L2");
-            draw_pad_cell(kContentX + 276, 468, L"Look back", L"RB / R1, B / Circle");
-            draw_pad_cell(kContentX + 16,  500, L"Steer",     L"Left stick, D-Pad");
-            draw_pad_cell(kContentX + 276, 500, L"Pause",     L"Menu / Options");
         } else if (active_tab == 3) {
             // Pane 3: Files & saves
             Gdiplus::StringFormat sf_wrap;
@@ -3162,6 +3315,36 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::ControlsSubTab:
+                if (controls_subtab != idx) {
+                    ReadEditsToConfig();
+                    controls_subtab = std::clamp(idx, 0, 1);
+                    sp_ctrl_subtab.target = static_cast<float>(controls_subtab);
+                    UpdateTabVisibility();
+                    StartAnimTimer();
+                }
+                break;
+            case HitKind::ToggleMouseScroll:
+                cfg.mouse_wheel_scroll = !cfg.mouse_wheel_scroll;
+                sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleMouseSteer:
+                cfg.mouse_steering = !cfg.mouse_steering;
+                sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleRumble:
+                cfg.gamepad_rumble = !cfg.gamepad_rumble;
+                sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::PearToggle:
                 cfg.ui_theme = (cfg.ui_theme == "teto") ? "" : "teto";
                 ApplyThemeChrome(true);
@@ -3187,27 +3370,43 @@ public:
             }
             case HitKind::BtnResetKeys: {
                 PcConfig def;
-                cfg.steer_ramp_rate = def.steer_ramp_rate;
-                cfg.steer_return_rate = def.steer_return_rate;
-                cfg.key_throttle = def.key_throttle;
-                cfg.key_throttle_2 = def.key_throttle_2;
-                cfg.key_brake = def.key_brake;
-                cfg.key_brake_2 = def.key_brake_2;
-                cfg.key_left = def.key_left;
-                cfg.key_left_2 = def.key_left_2;
-                cfg.key_right = def.key_right;
-                cfg.key_right_2 = def.key_right_2;
-                cfg.key_camera = def.key_camera;
-                cfg.key_camera_2 = def.key_camera_2;
-                cfg.key_rear_view = def.key_rear_view;
-                cfg.key_rear_view_2 = def.key_rear_view_2;
-                cfg.key_confirm = def.key_confirm;
-                cfg.key_back = def.key_back;
-                cfg.key_pause = def.key_pause;
-                cfg.key_pause_2 = def.key_pause_2;
-                PopulateEditsFromConfig();
+                if (controls_subtab == 0) {
+                    cfg.steer_ramp_rate = def.steer_ramp_rate;
+                    cfg.steer_return_rate = def.steer_return_rate;
+                    cfg.key_throttle = def.key_throttle;
+                    cfg.key_throttle_2 = def.key_throttle_2;
+                    cfg.key_brake = def.key_brake;
+                    cfg.key_brake_2 = def.key_brake_2;
+                    cfg.key_left = def.key_left;
+                    cfg.key_left_2 = def.key_left_2;
+                    cfg.key_right = def.key_right;
+                    cfg.key_right_2 = def.key_right_2;
+                    cfg.key_camera = def.key_camera;
+                    cfg.key_camera_2 = def.key_camera_2;
+                    cfg.key_rear_view = def.key_rear_view;
+                    cfg.key_rear_view_2 = def.key_rear_view_2;
+                    cfg.key_confirm = def.key_confirm;
+                    cfg.key_back = def.key_back;
+                    cfg.key_pause = def.key_pause;
+                    cfg.key_pause_2 = def.key_pause_2;
+                    PopulateEditsFromConfig();
+                    SetToast(L"Keys reset", kColGreen);
+                } else {
+                    cfg.mouse_wheel_scroll = def.mouse_wheel_scroll;
+                    cfg.mouse_steering = def.mouse_steering;
+                    cfg.mouse_steer_sensitivity = def.mouse_steer_sensitivity;
+                    cfg.gamepad_deadzone = def.gamepad_deadzone;
+                    cfg.gamepad_sensitivity = def.gamepad_sensitivity;
+                    cfg.gamepad_rumble = def.gamepad_rumble;
+                    cfg.gamepad_rumble_strength = def.gamepad_rumble_strength;
+                    sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                    sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                    sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                    SetToast(L"Mouse & gamepad reset", kColGreen);
+                    StartAnimTimer();
+                }
                 dirty = true;
-                SetToast(L"Controls reset", kColGreen);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 break;
             }
             case HitKind::BtnBrowseApk: {
@@ -3414,6 +3613,9 @@ public:
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();
@@ -3553,6 +3755,11 @@ public:
             case WM_MOUSEMOVE: {
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
+                if (dragging_slider != HitKind::None) {
+                    ApplySliderAtX(dragging_slider, mx);
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return 0;
+                }
                 const HitZone* z = HitTest(mx, my);
                 HitKind nk = z ? z->kind : HitKind::None;
                 int ni = z ? z->index : -1;
@@ -3577,6 +3784,12 @@ public:
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
                 if (const HitZone* z = HitTest(mx, my)) {
+                    if (IsSliderKind(z->kind)) {
+                        dragging_slider = z->kind;
+                        SetCapture(hwnd);
+                        ApplySliderAtX(z->kind, mx);
+                        return 0;
+                    }
                     pressed_kind = z->kind;
                     pressed_index = z->index;
                     sp_press.target = 0.97f;
@@ -3588,6 +3801,13 @@ public:
             case WM_LBUTTONUP: {
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
+                if (dragging_slider != HitKind::None) {
+                    ApplySliderAtX(dragging_slider, mx);
+                    dragging_slider = HitKind::None;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 HitKind pk = pressed_kind;
                 int pi = pressed_index;
                 pressed_kind = HitKind::None;
@@ -3665,6 +3885,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
     app.active_tab = std::clamp(opts.initial_tab, 0, 4);
+    app.controls_subtab = std::clamp(opts.initial_controls_subtab, 0, 1);
     app.screenshot_out = opts.screenshot_out;
     app.update_popup_screenshot = opts.update_popup_screenshot;
     app.disable_update_check = opts.disable_update_check;

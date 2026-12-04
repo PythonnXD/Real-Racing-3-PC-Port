@@ -1,8 +1,37 @@
 #include "input_pc.h"
+#include "bionic_libc.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+
+namespace {
+
+constexpr float kMouseSteerUnitsPerPixel = 0.0035f;
+constexpr uint32_t kFmodModeOpenUser = 0x00000100u;
+constexpr uint32_t kFmodModeOpenMemory = 0x00000800u;
+constexpr uint32_t kFmodModeOpenMemoryPoint = 0x10000000u;
+
+thread_local bool tls_in_fmod_hook = false;
+
+std::string ToLowerAsciiStr(const std::string& s) {
+    std::string out = s;
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+bool IsOneShotRumble(RumbleSoundKind k) {
+    return k == RumbleSoundKind::ImpactHigh ||
+           k == RumbleSoundKind::ImpactMed ||
+           k == RumbleSoundKind::ImpactLow ||
+           k == RumbleSoundKind::GearShift;
+}
+
+} // namespace
 
 PcInput::PcInput() = default;
 
@@ -23,6 +52,7 @@ void PcInput::Init(const PcConfig& cfg) {
 }
 
 void PcInput::Shutdown() {
+    StopAllPadRumble();
     for (auto& [id, pad] : pads_) {
         if (pad.gc) {
             SDL_GameControllerClose(pad.gc);
@@ -30,7 +60,33 @@ void PcInput::Shutdown() {
         }
     }
     pads_.clear();
+    {
+        std::lock_guard<std::mutex> lk(fmod_mtx_);
+        fmod_group_names_.clear();
+        fmod_group_paused_.clear();
+        fmod_sound_kinds_.clear();
+        fmod_channels_.clear();
+        rumble_impulses_.clear();
+    }
+    last_rumble_low_ = 0.0f;
+    last_rumble_high_ = 0.0f;
+    mouse_steer_active_ = false;
+    mouse_steer_ = 0.0f;
+    wheel_scroll_ = {};
     initialized_ = false;
+}
+
+bool PcInput::IsKeyBound(SDL_Keycode key) const {
+    if (key == SDLK_UNKNOWN) return false;
+    return key == keys_.throttle || key == keys_.throttle_alt ||
+           key == keys_.brake || key == keys_.brake_alt ||
+           key == keys_.steer_left || key == keys_.steer_left_alt ||
+           key == keys_.steer_right || key == keys_.steer_right_alt ||
+           key == keys_.camera || key == keys_.camera_alt ||
+           key == keys_.rear_view || key == keys_.rear_view_alt ||
+           key == keys_.confirm || key == keys_.back ||
+           key == keys_.pause || key == keys_.pause_alt ||
+           key == keys_.select_btn;
 }
 
 std::string PcInput::DetectControllerFamily(const std::string& name, SDL_GameControllerType type) {
@@ -52,11 +108,75 @@ std::string PcInput::DetectControllerFamily(const std::string& name, SDL_GameCon
     return "Gamepad";
 }
 
+float PcInput::ApplyStickCurve(float v, float deadzone, float sensitivity) {
+    const float dz = std::clamp(deadzone, 0.0f, 0.45f);
+    const float sens = std::clamp(sensitivity, 0.5f, 2.5f);
+    const float av = std::fabs(v);
+    if (av <= dz) return 0.0f;
+    const float denom = std::max(0.05f, 1.0f - dz);
+    const float norm = std::clamp((av - dz) / denom, 0.0f, 1.0f);
+    const float shaped = (std::fabs(sens - 1.0f) < 1e-4f) ? norm : std::pow(norm, 1.0f / sens);
+    return std::clamp(v < 0.0f ? -shaped : shaped, -1.0f, 1.0f);
+}
+
 float PcInput::ApplyDeadzone(float v, float dz) {
-    float av = std::fabs(v);
-    if (av < dz) return 0.0f;
-    float scaled = (av - dz) / (1.0f - dz);
-    return std::clamp(v < 0.0f ? -scaled : scaled, -1.0f, 1.0f);
+    return ApplyStickCurve(v, dz, 1.0f);
+}
+
+RumbleSoundKind PcInput::ClassifyAudioAsset(const std::string& path) {
+    if (path.empty()) return RumbleSoundKind::None;
+    const std::string low = ToLowerAsciiStr(path);
+    if (low.find("menu_") != std::string::npos ||
+        low.find("/music/") != std::string::npos ||
+        low.find("\\music\\") != std::string::npos ||
+        low.find("crowd") != std::string::npos ||
+        low.find("award_") != std::string::npos ||
+        low.find("ambience") != std::string::npos ||
+        low.find("asphalt_roll") != std::string::npos) {
+        return RumbleSoundKind::None;
+    }
+    if (low.find("impact_wall_high") != std::string::npos ||
+        low.find("impact_car_high") != std::string::npos ||
+        low.find("impact_glass_shatter") != std::string::npos) {
+        return RumbleSoundKind::ImpactHigh;
+    }
+    if (low.find("impact_wall_med") != std::string::npos ||
+        low.find("impact_car_med") != std::string::npos ||
+        low.find("impact_glass_crack") != std::string::npos) {
+        return RumbleSoundKind::ImpactMed;
+    }
+    if (low.find("impact_wall_low") != std::string::npos ||
+        low.find("impact_car_low") != std::string::npos ||
+        low.find("impact_bodyflap") != std::string::npos ||
+        low.find("impact_") != std::string::npos) {
+        return RumbleSoundKind::ImpactLow;
+    }
+    if (low.find("ripplestrip") != std::string::npos ||
+        low.find("kerb") != std::string::npos ||
+        low.find("curb") != std::string::npos) {
+        return RumbleSoundKind::Curb;
+    }
+    if (low.find("gravel") != std::string::npos ||
+        low.find("dirt") != std::string::npos) {
+        return RumbleSoundKind::OffTrackRough;
+    }
+    if (low.find("grass") != std::string::npos) {
+        return RumbleSoundKind::OffTrackGrass;
+    }
+    if (low.find("scrape_wall") != std::string::npos ||
+        low.find("scrape_metal") != std::string::npos) {
+        return RumbleSoundKind::Scrape;
+    }
+    if (low.find("asphalt_skid") != std::string::npos) {
+        return RumbleSoundKind::Skid;
+    }
+    if (low.find("gear_shift") != std::string::npos ||
+        low.find("race_upshift") != std::string::npos ||
+        low.find("race_downshift") != std::string::npos ||
+        low.find("backfire") != std::string::npos) {
+        return RumbleSoundKind::GearShift;
+    }
+    return RumbleSoundKind::None;
 }
 
 void PcInput::OpenGamepad(int joystick_index) {
@@ -83,9 +203,12 @@ void PcInput::OpenGamepad(int joystick_index) {
     SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joy), guid_buf, sizeof(guid_buf));
     st.guid = guid_buf;
     st.family = DetectControllerFamily(st.name, SDL_GameControllerGetType(gc));
+    st.has_rumble = (SDL_GameControllerHasRumble(gc) == SDL_TRUE);
+    st.has_trigger_rumble = (SDL_GameControllerHasRumbleTriggers(gc) == SDL_TRUE);
 
-    std::fprintf(stdout, "[INPUT] Gamepad connected: '%s' [%s] (devId=%d, guid=%s)\n",
-                 st.name.c_str(), st.family.c_str(), st.device_id, st.guid.c_str());
+    std::fprintf(stdout, "[INPUT] Gamepad connected: '%s' [%s] (devId=%d, rumble=%s, guid=%s)\n",
+                 st.name.c_str(), st.family.c_str(), st.device_id,
+                 st.has_rumble ? "yes" : "no", st.guid.c_str());
     pads_[inst_id] = std::move(st);
 }
 
@@ -97,7 +220,11 @@ void PcInput::CloseGamepad(SDL_JoystickID instance_id) {
     if (it->second.announced) {
         pending_disconnects_.push_back(it->second.device_id);
     }
-    if (it->second.gc) SDL_GameControllerClose(it->second.gc);
+    if (it->second.gc) {
+        if (it->second.has_rumble) SDL_GameControllerRumble(it->second.gc, 0, 0, 0);
+        if (it->second.has_trigger_rumble) SDL_GameControllerRumbleTriggers(it->second.gc, 0, 0, 0);
+        SDL_GameControllerClose(it->second.gc);
+    }
     pads_.erase(it);
 }
 
@@ -119,19 +246,141 @@ void PcInput::ResetAllInputs() {
     key_rear_view_pri_ = key_rear_view_alt_ = false;
     key_pause_pri_ = key_pause_alt_ = false;
     kb_steer_ = kb_throttle_ = kb_brake_ = 0.0f;
+    mouse_steer_active_ = false;
+    mouse_steer_ = 0.0f;
     kb_buttons.fill(false);
     for (auto& [id, p] : pads_) {
         p.axes.fill(0.0f);
         p.buttons.fill(false);
     }
+    {
+        std::lock_guard<std::mutex> lk(fmod_mtx_);
+        rumble_impulses_.clear();
+        for (auto& [ch, st] : fmod_channels_) {
+            st.volume = 0.0f;
+        }
+    }
+    StopAllPadRumble();
 }
 
 bool PcInput::HasAnyKeyboardDriveInput() const {
+    if (mouse_steer_active_) return true;
     if (std::fabs(kb_steer_) > 1e-4f || kb_throttle_ > 1e-4f || kb_brake_ > 1e-4f) return true;
     for (bool b : kb_buttons) {
         if (b) return true;
     }
     return false;
+}
+
+float PcInput::EffectiveSteer() const {
+    const bool kb_held = key_left_pri_ || key_left_alt_ || key_right_pri_ || key_right_alt_;
+    if (kb_held || !mouse_steer_active_) {
+        return kb_steer_;
+    }
+    return std::clamp(mouse_steer_, -1.0f, 1.0f);
+}
+
+void PcInput::SetMouseSteeringActive(bool active) {
+    if (!cfg_.mouse_steering) active = false;
+    if (mouse_steer_active_ != active) {
+        mouse_steer_active_ = active;
+        mouse_steer_ = 0.0f;
+    }
+}
+
+void PcInput::ToggleMouseSteering() {
+    SetMouseSteeringActive(!mouse_steer_active_);
+}
+
+void PcInput::OnRelativeMouseMove(int dx) {
+    if (!mouse_steer_active_ || dx == 0) return;
+    const float sens = std::clamp(cfg_.mouse_steer_sensitivity, 0.2f, 3.0f);
+    mouse_steer_ = std::clamp(mouse_steer_ + static_cast<float>(dx) * kMouseSteerUnitsPerPixel * sens, -1.0f, 1.0f);
+}
+
+void PcInput::OnMouseWheel(float wheel_x, float wheel_y, bool shift_held,
+                           float cursor_rx, float cursor_ry, int render_w, int render_h) {
+    if (!cfg_.mouse_wheel_scroll || mouse_steer_active_) return;
+    if (std::fabs(wheel_x) < 1e-4f && std::fabs(wheel_y) < 1e-4f) return;
+    render_w = std::max(320, render_w);
+    render_h = std::max(240, render_h);
+
+    const float step = std::clamp(static_cast<float>(render_h) * 0.16f, 80.0f, 240.0f);
+    float dx = 0.0f;
+    float dy = 0.0f;
+    if (std::fabs(wheel_x) > 1e-3f) {
+        dx = -wheel_x * step;
+    } else if (shift_held) {
+        dx = wheel_y * step;
+    } else {
+        // Horizontal RR3 carousels respond to dx and vertical scrollers respond to dy with the same sign.
+        dx = wheel_y * step;
+        dy = wheel_y * step * 0.85f;
+    }
+    const float margin_x = std::min(48.0f, render_w * 0.10f);
+    const float margin_y = std::min(48.0f, render_h * 0.10f);
+    const float min_x = margin_x, max_x = static_cast<float>(render_w) - margin_x;
+    const float min_y = margin_y, max_y = static_cast<float>(render_h) - margin_y;
+
+    wheel_scroll_.render_w = render_w;
+    wheel_scroll_.render_h = render_h;
+
+    if (!wheel_scroll_.active) {
+        const float sx = std::clamp(cursor_rx, min_x, max_x);
+        const float sy = std::clamp(cursor_ry, min_y, max_y);
+        wheel_scroll_.active = true;
+        wheel_scroll_.need_begin = true;
+        wheel_scroll_.start_x = sx;
+        wheel_scroll_.start_y = sy;
+        wheel_scroll_.cur_x = sx;
+        wheel_scroll_.cur_y = sy;
+        wheel_scroll_.target_x = std::clamp(sx + dx, 16.0f, static_cast<float>(render_w) - 16.0f);
+        wheel_scroll_.target_y = std::clamp(sy + dy, 16.0f, static_cast<float>(render_h) - 16.0f);
+        wheel_scroll_.elapsed = 0.0f;
+        wheel_scroll_.duration = 0.085f;
+    } else {
+        const float next_tx = std::clamp(wheel_scroll_.target_x + dx, 16.0f, static_cast<float>(render_w) - 16.0f);
+        const float next_ty = std::clamp(wheel_scroll_.target_y + dy, 16.0f, static_cast<float>(render_h) - 16.0f);
+        wheel_scroll_.start_x = wheel_scroll_.cur_x;
+        wheel_scroll_.start_y = wheel_scroll_.cur_y;
+        wheel_scroll_.target_x = next_tx;
+        wheel_scroll_.target_y = next_ty;
+        wheel_scroll_.elapsed = 0.0f;
+        wheel_scroll_.duration = 0.085f;
+    }
+}
+
+bool PcInput::StepWheelScroll(float dt_sec, std::vector<TouchSynthEvent>& out_events) {
+    out_events.clear();
+    if (!wheel_scroll_.active) return false;
+    const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    if (wheel_scroll_.need_begin) {
+        wheel_scroll_.need_begin = false;
+        out_events.push_back(TouchSynthEvent{TouchSynthKind::Begin, 1, wheel_scroll_.start_x, wheel_scroll_.start_y});
+    }
+    wheel_scroll_.elapsed += dt;
+    const float t = std::clamp(wheel_scroll_.elapsed / std::max(0.01f, wheel_scroll_.duration), 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    const float ease = 1.0f - inv * inv * inv;
+    wheel_scroll_.cur_x = wheel_scroll_.start_x + (wheel_scroll_.target_x - wheel_scroll_.start_x) * ease;
+    wheel_scroll_.cur_y = wheel_scroll_.start_y + (wheel_scroll_.target_y - wheel_scroll_.start_y) * ease;
+    out_events.push_back(TouchSynthEvent{TouchSynthKind::Move, 1, wheel_scroll_.cur_x, wheel_scroll_.cur_y});
+
+    if (t >= 1.0f) {
+        out_events.push_back(TouchSynthEvent{TouchSynthKind::End, 1, wheel_scroll_.cur_x, wheel_scroll_.cur_y});
+        wheel_scroll_.active = false;
+    }
+    return !out_events.empty();
+}
+
+void PcInput::CancelWheelScroll(std::vector<TouchSynthEvent>& out_events) {
+    out_events.clear();
+    if (!wheel_scroll_.active) return;
+    if (!wheel_scroll_.need_begin) {
+        out_events.push_back(TouchSynthEvent{TouchSynthKind::End, 1, wheel_scroll_.cur_x, wheel_scroll_.cur_y});
+    }
+    wheel_scroll_.active = false;
+    wheel_scroll_.need_begin = false;
 }
 
 void PcInput::OnMouseClick() {
@@ -210,36 +459,41 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
         if (it == pads_.end()) return;
         auto& p = it->second;
         float v = static_cast<float>(e.caxis.value) / 32767.0f;
+        const float stick_dz = cfg_.gamepad_deadzone;
+        const float stick_sens = cfg_.gamepad_sensitivity;
+        const float trig_dz = std::clamp(stick_dz * 0.5f, 0.02f, 0.15f);
         switch (e.caxis.axis) {
             case SDL_CONTROLLER_AXIS_LEFTX:
-                p.axes[static_cast<size_t>(Rr3Axis::LThumbX)] = ApplyDeadzone(v);
+                p.axes[static_cast<size_t>(Rr3Axis::LThumbX)] = ApplyStickCurve(v, stick_dz, stick_sens);
                 p.buttons[static_cast<size_t>(Rr3Button::LThumbLeft)] = (v < -0.5f);
                 p.buttons[static_cast<size_t>(Rr3Button::LThumbRight)] = (v > 0.5f);
                 break;
             case SDL_CONTROLLER_AXIS_LEFTY:
-                p.axes[static_cast<size_t>(Rr3Axis::LThumbY)] = ApplyDeadzone(v);
+                p.axes[static_cast<size_t>(Rr3Axis::LThumbY)] = ApplyStickCurve(v, stick_dz, stick_sens);
                 p.buttons[static_cast<size_t>(Rr3Button::LThumbUp)] = (v < -0.5f);
                 p.buttons[static_cast<size_t>(Rr3Button::LThumbDown)] = (v > 0.5f);
                 break;
             case SDL_CONTROLLER_AXIS_RIGHTX:
-                p.axes[static_cast<size_t>(Rr3Axis::RThumbX)] = ApplyDeadzone(v);
+                p.axes[static_cast<size_t>(Rr3Axis::RThumbX)] = ApplyStickCurve(v, stick_dz, stick_sens);
                 p.buttons[static_cast<size_t>(Rr3Button::RThumbLeft)] = (v < -0.5f);
                 p.buttons[static_cast<size_t>(Rr3Button::RThumbRight)] = (v > 0.5f);
                 break;
             case SDL_CONTROLLER_AXIS_RIGHTY:
-                p.axes[static_cast<size_t>(Rr3Axis::RThumbY)] = ApplyDeadzone(v);
+                p.axes[static_cast<size_t>(Rr3Axis::RThumbY)] = ApplyStickCurve(v, stick_dz, stick_sens);
                 p.buttons[static_cast<size_t>(Rr3Button::RThumbUp)] = (v < -0.5f);
                 p.buttons[static_cast<size_t>(Rr3Button::RThumbDown)] = (v > 0.5f);
                 break;
             case SDL_CONTROLLER_AXIS_TRIGGERLEFT: {
                 float t = std::clamp(v, 0.0f, 1.0f);
-                p.axes[static_cast<size_t>(Rr3Axis::LTrigger)] = t < 0.05f ? 0.0f : t;
+                p.axes[static_cast<size_t>(Rr3Axis::LTrigger)] =
+                    t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
                 p.buttons[static_cast<size_t>(Rr3Button::L2)] = (t > 0.25f);
                 break;
             }
             case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: {
                 float t = std::clamp(v, 0.0f, 1.0f);
-                p.axes[static_cast<size_t>(Rr3Axis::RTrigger)] = t < 0.05f ? 0.0f : t;
+                p.axes[static_cast<size_t>(Rr3Axis::RTrigger)] =
+                    t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
                 p.buttons[static_cast<size_t>(Rr3Button::R2)] = (t > 0.25f);
                 break;
             }
@@ -300,6 +554,466 @@ void PcInput::UpdateFrame(float dt_sec) {
     }
     kb_throttle_ = throttle ? 1.0f : 0.0f;
     kb_brake_ = brake ? 1.0f : 0.0f;
+    if (left || right) {
+        // Gently decay mouse steering back to zero while keyboard steering keys take over.
+        float decay = std::min(1.0f, cfg_.steer_return_rate * dt);
+        mouse_steer_ *= (1.0f - decay);
+        if (std::fabs(mouse_steer_) < 1e-3f) mouse_steer_ = 0.0f;
+    }
+    UpdateGamepadRumble(dt);
+}
+
+void PcInput::StopAllPadRumble() {
+    for (auto& [id, p] : pads_) {
+        if (!p.gc) continue;
+        if (p.has_rumble && (p.sent_low != 0 || p.sent_high != 0)) {
+            SDL_GameControllerRumble(p.gc, 0, 0, 0);
+        }
+        if (p.has_trigger_rumble && (p.sent_low != 0 || p.sent_high != 0)) {
+            SDL_GameControllerRumbleTriggers(p.gc, 0, 0, 0);
+        }
+        p.sent_low = 0;
+        p.sent_high = 0;
+    }
+    last_rumble_low_ = 0.0f;
+    last_rumble_high_ = 0.0f;
+}
+
+void PcInput::FireOneShotLocked(RumbleSoundKind kind, float volume) {
+    const float v = std::clamp(volume, 0.0f, 1.0f);
+    if (v <= 0.03f) return;
+    RumbleImpulse imp{};
+    switch (kind) {
+        case RumbleSoundKind::ImpactHigh:
+            imp = {1.00f * v, 0.85f * v, 0.24f, 0.24f};
+            break;
+        case RumbleSoundKind::ImpactMed:
+            imp = {0.72f * v, 0.55f * v, 0.16f, 0.16f};
+            break;
+        case RumbleSoundKind::ImpactLow:
+            imp = {0.46f * v, 0.30f * v, 0.11f, 0.11f};
+            break;
+        case RumbleSoundKind::GearShift:
+            imp = {0.26f * v, 0.18f * v, 0.055f, 0.055f};
+            break;
+        default:
+            return;
+    }
+    if (rumble_impulses_.size() >= 16) {
+        rumble_impulses_.erase(rumble_impulses_.begin());
+    }
+    rumble_impulses_.push_back(imp);
+}
+
+void PcInput::TriggerRumblePulse(float low, float high, float duration_sec) {
+    if (duration_sec <= 0.0f) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    RumbleImpulse imp{};
+    imp.low = std::clamp(low, 0.0f, 1.0f);
+    imp.high = std::clamp(high, 0.0f, 1.0f);
+    imp.remaining = std::clamp(duration_sec, 0.01f, 1.5f);
+    imp.total = imp.remaining;
+    if (rumble_impulses_.size() >= 16) rumble_impulses_.erase(rumble_impulses_.begin());
+    rumble_impulses_.push_back(imp);
+}
+
+void PcInput::OnFmodChannelGroupCreated(uint64_t group_ptr, const std::string& name) {
+    if (!group_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    fmod_group_names_[group_ptr] = ToLowerAsciiStr(name);
+    fmod_group_paused_[group_ptr] = false;
+}
+
+void PcInput::OnFmodSoundCreated(uint64_t sound_ptr, const std::string& path) {
+    if (!sound_ptr) return;
+    const RumbleSoundKind kind = ClassifyAudioAsset(path);
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    if (kind != RumbleSoundKind::None) {
+        fmod_sound_kinds_[sound_ptr] = kind;
+    } else {
+        fmod_sound_kinds_.erase(sound_ptr);
+    }
+}
+
+void PcInput::OnFmodSoundReleased(uint64_t sound_ptr) {
+    if (!sound_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    fmod_sound_kinds_.erase(sound_ptr);
+}
+
+void PcInput::OnFmodPlaySound(uint64_t sound_ptr, uint64_t channel_ptr, bool paused) {
+    if (!channel_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    RumbleSoundKind kind = RumbleSoundKind::None;
+    if (auto it = fmod_sound_kinds_.find(sound_ptr); it != fmod_sound_kinds_.end()) {
+        kind = it->second;
+    }
+    FmodChanState st;
+    st.kind = kind;
+    st.group_ptr = 0;
+    st.volume = 1.0f;
+    st.paused = paused;
+    st.last_touched = sim_clock_sec_;
+    fmod_channels_[channel_ptr] = st;
+    if (!paused && IsOneShotRumble(kind)) {
+        FireOneShotLocked(kind, st.volume);
+    }
+}
+
+void PcInput::OnFmodChannelSetGroup(uint64_t channel_ptr, uint64_t group_ptr) {
+    if (!channel_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    auto it = fmod_channels_.find(channel_ptr);
+    if (it == fmod_channels_.end()) return;
+    it->second.group_ptr = group_ptr;
+    it->second.last_touched = sim_clock_sec_;
+    if (auto git = fmod_group_names_.find(group_ptr); git != fmod_group_names_.end()) {
+        const std::string& gname = git->second;
+        if (gname.find("music") != std::string::npos || gname.find("menu") != std::string::npos) {
+            it->second.kind = RumbleSoundKind::None;
+        } else if (it->second.kind == RumbleSoundKind::None && gname.find("collision") != std::string::npos) {
+            it->second.kind = RumbleSoundKind::ImpactMed;
+        }
+    }
+}
+
+void PcInput::OnFmodChannelSetVolume(uint64_t channel_ptr, float volume) {
+    if (!channel_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    auto it = fmod_channels_.find(channel_ptr);
+    if (it == fmod_channels_.end()) return;
+    it->second.volume = std::clamp(volume, 0.0f, 1.0f);
+    it->second.last_touched = sim_clock_sec_;
+}
+
+void PcInput::OnFmodChannelSetPaused(uint64_t channel_ptr, bool paused) {
+    if (!channel_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    auto it = fmod_channels_.find(channel_ptr);
+    if (it == fmod_channels_.end()) return;
+    const bool was_paused = it->second.paused;
+    it->second.paused = paused;
+    it->second.last_touched = sim_clock_sec_;
+    if (was_paused && !paused && IsOneShotRumble(it->second.kind)) {
+        FireOneShotLocked(it->second.kind, it->second.volume);
+    }
+}
+
+void PcInput::OnFmodChannelStopped(uint64_t channel_ptr) {
+    if (!channel_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    fmod_channels_.erase(channel_ptr);
+}
+
+void PcInput::OnFmodChannelGroupPaused(uint64_t group_ptr, bool paused) {
+    if (!group_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    fmod_group_paused_[group_ptr] = paused;
+}
+
+void PcInput::OnFmodChannelGroupStopped(uint64_t group_ptr) {
+    if (!group_ptr) return;
+    std::lock_guard<std::mutex> lk(fmod_mtx_);
+    for (auto it = fmod_channels_.begin(); it != fmod_channels_.end();) {
+        if (it->second.group_ptr == group_ptr) it = fmod_channels_.erase(it);
+        else ++it;
+    }
+}
+
+void PcInput::UpdateGamepadRumble(float dt) {
+    float raw_low = 0.0f;
+    float raw_high = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(fmod_mtx_);
+        sim_clock_sec_ += static_cast<double>(dt);
+
+        // 1. Decay active one-shot collision / gear-shift impulses
+        for (auto it = rumble_impulses_.begin(); it != rumble_impulses_.end();) {
+            const float env = (it->total > 1e-4f) ? std::clamp(it->remaining / it->total, 0.0f, 1.0f) : 0.0f;
+            raw_low = std::max(raw_low, it->low * env);
+            raw_high = std::max(raw_high, it->high * env);
+            it->remaining -= dt;
+            if (it->remaining <= 0.0f) it = rumble_impulses_.erase(it);
+            else ++it;
+        }
+
+        // 2. Mix continuous surface / curb / scrape / skid channels (auto-expire stale handles after 0.65s)
+        for (auto it = fmod_channels_.begin(); it != fmod_channels_.end();) {
+            const auto& st = it->second;
+            const double age = sim_clock_sec_ - st.last_touched;
+            if (age > 0.65) {
+                it = fmod_channels_.erase(it);
+                continue;
+            }
+            ++it;
+            if (st.paused || st.kind == RumbleSoundKind::None || IsOneShotRumble(st.kind)) continue;
+            if (st.group_ptr != 0) {
+                auto git = fmod_group_paused_.find(st.group_ptr);
+                if (git != fmod_group_paused_.end() && git->second) continue;
+            }
+            const float vol = st.volume;
+            if (vol <= 0.04f) continue;
+            switch (st.kind) {
+                case RumbleSoundKind::Curb:
+                    raw_low = std::max(raw_low, 0.44f * vol);
+                    raw_high = std::max(raw_high, 0.72f * vol);
+                    break;
+                case RumbleSoundKind::OffTrackRough:
+                    raw_low = std::max(raw_low, 0.58f * vol);
+                    raw_high = std::max(raw_high, 0.36f * vol);
+                    break;
+                case RumbleSoundKind::OffTrackGrass:
+                    raw_low = std::max(raw_low, 0.36f * vol);
+                    raw_high = std::max(raw_high, 0.24f * vol);
+                    break;
+                case RumbleSoundKind::Scrape:
+                    raw_low = std::max(raw_low, 0.30f * vol);
+                    raw_high = std::max(raw_high, 0.76f * vol);
+                    break;
+                case RumbleSoundKind::Skid:
+                    raw_low = std::max(raw_low, 0.14f * vol);
+                    raw_high = std::max(raw_high, 0.34f * vol);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    const float master = cfg_.gamepad_rumble ? std::clamp(cfg_.gamepad_rumble_strength, 0.0f, 1.0f) : 0.0f;
+    const float out_low = std::clamp(raw_low * master, 0.0f, 1.0f);
+    const float out_high = std::clamp(raw_high * master, 0.0f, 1.0f);
+    last_rumble_low_ = out_low;
+    last_rumble_high_ = out_high;
+
+    const uint16_t lo_u16 = static_cast<uint16_t>(std::lround(out_low * 65535.0f));
+    const uint16_t hi_u16 = static_cast<uint16_t>(std::lround(out_high * 65535.0f));
+    for (auto& [id, p] : pads_) {
+        if (!p.gc || !p.has_rumble) continue;
+        const bool silent = (lo_u16 == 0 && hi_u16 == 0);
+        const bool was_silent = (p.sent_low == 0 && p.sent_high == 0);
+        if (silent && was_silent) continue;
+        const bool changed = std::abs(static_cast<int>(lo_u16) - static_cast<int>(p.sent_low)) > 1200 ||
+                             std::abs(static_cast<int>(hi_u16) - static_cast<int>(p.sent_high)) > 1200 ||
+                             silent != was_silent;
+        const bool refresh_due = !silent && (sim_clock_sec_ - p.last_rumble_send) >= 0.075;
+        if (!changed && !refresh_due) continue;
+
+        SDL_GameControllerRumble(p.gc, lo_u16, hi_u16, silent ? 0u : 140u);
+        if (p.has_trigger_rumble) {
+            const uint16_t trig = static_cast<uint16_t>(hi_u16 / 2);
+            SDL_GameControllerRumbleTriggers(p.gc, trig, trig, silent ? 0u : 140u);
+        }
+        p.sent_low = lo_u16;
+        p.sent_high = hi_u16;
+        p.last_rumble_send = sim_clock_sec_;
+    }
+}
+
+void PcInput::InstallFmodRumbleHooks(CpuRuntime& cpu, ElfLoader& loader, const LoadedModule* mod_fmod) {
+    if (!mod_fmod) return;
+    auto find_fmod = [&](const char* sym) -> uint64_t {
+        auto it = mod_fmod->exports.find(sym);
+        return (it != mod_fmod->exports.end()) ? it->second : 0ULL;
+    };
+
+    const uint64_t real_create_sound = find_fmod("_ZN4FMOD6System11createSoundEPKcjP22FMOD_CREATESOUNDEXINFOPPNS_5SoundE");
+    const uint64_t real_create_group = find_fmod("_ZN4FMOD6System18createChannelGroupEPKcPPNS_12ChannelGroupE");
+    const uint64_t real_play_sound   = find_fmod("_ZN4FMOD6System9playSoundE17FMOD_CHANNELINDEXPNS_5SoundEbPPNS_7ChannelE");
+    const uint64_t real_sound_rel    = find_fmod("_ZN4FMOD5Sound7releaseEv");
+    const uint64_t real_ch_set_grp   = find_fmod("_ZN4FMOD7Channel15setChannelGroupEPNS_12ChannelGroupE");
+    const uint64_t real_ch_set_vol   = find_fmod("_ZN4FMOD7Channel9setVolumeEf");
+    const uint64_t real_ch_set_pause = find_fmod("_ZN4FMOD7Channel9setPausedEb");
+    const uint64_t real_ch_stop      = find_fmod("_ZN4FMOD7Channel4stopEv");
+    const uint64_t real_grp_pause    = find_fmod("_ZN4FMOD12ChannelGroup9setPausedEb");
+    const uint64_t real_grp_stop     = find_fmod("_ZN4FMOD12ChannelGroup4stopEv");
+
+    struct HookGuard {
+        bool entered = false;
+        HookGuard() {
+            if (!tls_in_fmod_hook) {
+                tls_in_fmod_hook = true;
+                entered = true;
+            }
+        }
+        ~HookGuard() {
+            if (entered) tls_in_fmod_hook = false;
+        }
+    };
+
+    if (real_create_sound) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD6System11createSoundEPKcjP22FMOD_CREATESOUNDEXINFOPPNS_5SoundE",
+            cpu.AllocateSvcStub("FMOD::System::createSound", [this, &cpu, real_create_sound](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t sys = a.NextPtr();
+                const uint64_t name_or_data = a.NextPtr();
+                const uint32_t mode = a.NextU32();
+                const uint64_t exinfo = a.NextPtr();
+                const uint64_t out_sound = a.NextPtr();
+
+                std::string path;
+                if (name_or_data && !(mode & (kFmodModeOpenMemory | kFmodModeOpenMemoryPoint | kFmodModeOpenUser))) {
+                    path = reinterpret_cast<const char*>(static_cast<uintptr_t>(name_or_data));
+                } else {
+                    path = BionicRuntime::LastOpenedAudioPath();
+                }
+
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_create_sound, {
+                    GuestCallArg::Ptr(sys),
+                    GuestCallArg::Ptr(name_or_data),
+                    GuestCallArg::U32(mode),
+                    GuestCallArg::Ptr(exinfo),
+                    GuestCallArg::Ptr(out_sound),
+                });
+                if (g.entered && static_cast<uint32_t>(res) == 0 && out_sound) {
+                    OnFmodSoundCreated(cpu.ReadGuestPtr(out_sound), path);
+                }
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_create_group) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD6System18createChannelGroupEPKcPPNS_12ChannelGroupE",
+            cpu.AllocateSvcStub("FMOD::System::createChannelGroup", [this, &cpu, real_create_group](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t sys = a.NextPtr();
+                const uint64_t name_ptr = a.NextPtr();
+                const uint64_t out_grp = a.NextPtr();
+                std::string name = name_ptr ? std::string(reinterpret_cast<const char*>(static_cast<uintptr_t>(name_ptr))) : std::string();
+
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_create_group, {
+                    GuestCallArg::Ptr(sys),
+                    GuestCallArg::Ptr(name_ptr),
+                    GuestCallArg::Ptr(out_grp),
+                });
+                if (g.entered && static_cast<uint32_t>(res) == 0 && out_grp) {
+                    OnFmodChannelGroupCreated(cpu.ReadGuestPtr(out_grp), name);
+                }
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_play_sound) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD6System9playSoundE17FMOD_CHANNELINDEXPNS_5SoundEbPPNS_7ChannelE",
+            cpu.AllocateSvcStub("FMOD::System::playSound", [this, &cpu, real_play_sound](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t sys = a.NextPtr();
+                const int32_t ch_idx = static_cast<int32_t>(a.NextU32());
+                const uint64_t sound = a.NextPtr();
+                const uint32_t paused = a.NextU32();
+                const uint64_t out_ch = a.NextPtr();
+
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_play_sound, {
+                    GuestCallArg::Ptr(sys),
+                    GuestCallArg::I32(ch_idx),
+                    GuestCallArg::Ptr(sound),
+                    GuestCallArg::U32(paused),
+                    GuestCallArg::Ptr(out_ch),
+                });
+                if (g.entered && static_cast<uint32_t>(res) == 0 && out_ch) {
+                    OnFmodPlaySound(sound, cpu.ReadGuestPtr(out_ch), (paused & 1u) != 0);
+                }
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_sound_rel) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD5Sound7releaseEv",
+            cpu.AllocateSvcStub("FMOD::Sound::release", [this, &cpu, real_sound_rel](CpuContext& c) {
+                const uint64_t snd = c.Args().NextPtr();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_sound_rel, {GuestCallArg::Ptr(snd)});
+                if (g.entered) OnFmodSoundReleased(snd);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_ch_set_grp) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD7Channel15setChannelGroupEPNS_12ChannelGroupE",
+            cpu.AllocateSvcStub("FMOD::Channel::setChannelGroup", [this, &cpu, real_ch_set_grp](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t ch = a.NextPtr();
+                const uint64_t grp = a.NextPtr();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_ch_set_grp, {GuestCallArg::Ptr(ch), GuestCallArg::Ptr(grp)});
+                if (g.entered && static_cast<uint32_t>(res) == 0) OnFmodChannelSetGroup(ch, grp);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_ch_set_vol) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD7Channel9setVolumeEf",
+            cpu.AllocateSvcStub("FMOD::Channel::setVolume", [this, &cpu, real_ch_set_vol](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t ch = a.NextPtr();
+                const float vol = a.NextF32();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_ch_set_vol, {GuestCallArg::Ptr(ch), GuestCallArg::F32(vol)});
+                if (g.entered && static_cast<uint32_t>(res) == 0) OnFmodChannelSetVolume(ch, vol);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_ch_set_pause) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD7Channel9setPausedEb",
+            cpu.AllocateSvcStub("FMOD::Channel::setPaused", [this, &cpu, real_ch_set_pause](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t ch = a.NextPtr();
+                const uint32_t paused = a.NextU32();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_ch_set_pause, {GuestCallArg::Ptr(ch), GuestCallArg::U32(paused)});
+                if (g.entered && static_cast<uint32_t>(res) == 0) OnFmodChannelSetPaused(ch, (paused & 1u) != 0);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_ch_stop) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD7Channel4stopEv",
+            cpu.AllocateSvcStub("FMOD::Channel::stop", [this, &cpu, real_ch_stop](CpuContext& c) {
+                const uint64_t ch = c.Args().NextPtr();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_ch_stop, {GuestCallArg::Ptr(ch)});
+                if (g.entered) OnFmodChannelStopped(ch);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_grp_pause) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD12ChannelGroup9setPausedEb",
+            cpu.AllocateSvcStub("FMOD::ChannelGroup::setPaused", [this, &cpu, real_grp_pause](CpuContext& c) {
+                auto a = c.Args();
+                const uint64_t grp = a.NextPtr();
+                const uint32_t paused = a.NextU32();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_grp_pause, {GuestCallArg::Ptr(grp), GuestCallArg::U32(paused)});
+                if (g.entered && static_cast<uint32_t>(res) == 0) OnFmodChannelGroupPaused(grp, (paused & 1u) != 0);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
+
+    if (real_grp_stop) {
+        loader.RegisterHostAddress(
+            "_ZN4FMOD12ChannelGroup4stopEv",
+            cpu.AllocateSvcStub("FMOD::ChannelGroup::stop", [this, &cpu, real_grp_stop](CpuContext& c) {
+                const uint64_t grp = c.Args().NextPtr();
+                HookGuard g;
+                const uint64_t res = cpu.CallGuestTyped(real_grp_stop, {GuestCallArg::Ptr(grp)});
+                if (g.entered) OnFmodChannelGroupStopped(grp);
+                c.SetW(0, static_cast<uint32_t>(res));
+            }));
+    }
 }
 
 void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, uint64_t main_activity_handle) {
@@ -327,10 +1041,10 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
         kb_announced_ = true;
     }
 
-    // 2. Dispatch keyboard analog axes & buttons on change (only while virtual keyboard controller is active)
+    // 2. Dispatch keyboard / mouse-steer analog axes & buttons on change
     if (kb_announced_ && fn_axis && cm_cls) {
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> cur{};
-        cur[static_cast<size_t>(Rr3Axis::LThumbX)] = kb_steer_;
+        cur[static_cast<size_t>(Rr3Axis::LThumbX)] = EffectiveSteer();
         cur[static_cast<size_t>(Rr3Axis::LTrigger)] = kb_brake_;
         cur[static_cast<size_t>(Rr3Axis::RTrigger)] = kb_throttle_;
         for (size_t i = 0; i < cur.size(); ++i) {

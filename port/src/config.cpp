@@ -383,6 +383,13 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
             else if (key == "steer_ramp_rate") cfg.steer_ramp_rate = std::clamp(std::stof(val), 0.5f, 20.0f);
             else if (key == "steer_return_rate") cfg.steer_return_rate = std::clamp(std::stof(val), 0.5f, 30.0f);
+            else if (key == "mouse_wheel_scroll") cfg.mouse_wheel_scroll = ParseBool(val);
+            else if (key == "mouse_steering") cfg.mouse_steering = ParseBool(val);
+            else if (key == "mouse_steer_sensitivity") cfg.mouse_steer_sensitivity = std::clamp(std::stof(val), 0.2f, 3.0f);
+            else if (key == "gamepad_deadzone") cfg.gamepad_deadzone = std::clamp(std::stof(val), 0.0f, 0.40f);
+            else if (key == "gamepad_sensitivity") cfg.gamepad_sensitivity = std::clamp(std::stof(val), 0.5f, 2.5f);
+            else if (key == "gamepad_rumble") cfg.gamepad_rumble = ParseBool(val);
+            else if (key == "gamepad_rumble_strength") cfg.gamepad_rumble_strength = std::clamp(std::stof(val), 0.0f, 1.0f);
             else if (key == "key_throttle") cfg.key_throttle = val;
             else if (key == "key_throttle_2") cfg.key_throttle_2 = parse_opt_key(val);
             else if (key == "key_brake") cfg.key_brake = val;
@@ -467,6 +474,13 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "android_tv_mode=" << (cfg.android_tv_mode ? "true" : "false") << "\n"
         << "steer_ramp_rate=" << cfg.steer_ramp_rate << "\n"
         << "steer_return_rate=" << cfg.steer_return_rate << "\n"
+        << "mouse_wheel_scroll=" << (cfg.mouse_wheel_scroll ? "true" : "false") << "\n"
+        << "mouse_steering=" << (cfg.mouse_steering ? "true" : "false") << "\n"
+        << "mouse_steer_sensitivity=" << cfg.mouse_steer_sensitivity << "\n"
+        << "gamepad_deadzone=" << cfg.gamepad_deadzone << "\n"
+        << "gamepad_sensitivity=" << cfg.gamepad_sensitivity << "\n"
+        << "gamepad_rumble=" << (cfg.gamepad_rumble ? "true" : "false") << "\n"
+        << "gamepad_rumble_strength=" << cfg.gamepad_rumble_strength << "\n"
         << "key_throttle=" << cfg.key_throttle << "\n"
         << "key_throttle_2=" << (cfg.key_throttle_2.empty() ? "None" : cfg.key_throttle_2) << "\n"
         << "key_brake=" << cfg.key_brake << "\n"

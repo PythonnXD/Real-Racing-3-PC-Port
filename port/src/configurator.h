@@ -7,6 +7,7 @@
 struct LauncherOptions {
     std::filesystem::path config_path;
     int initial_tab = 0;
+    int initial_controls_subtab = 0;
     std::filesystem::path screenshot_out;
     std::filesystem::path update_popup_screenshot;
     std::string simulate_version;
