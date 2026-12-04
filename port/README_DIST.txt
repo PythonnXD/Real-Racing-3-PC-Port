@@ -1,14 +1,15 @@
-Real Racing 3 PC Port (Windows x64), v14.0.1
-============================================
+Real Racing 3 PC Port (Windows x64), v1.4.0
+===========================================
 
 ANDROID FILES REQUIRED
 ----------------------
 This download includes only the Windows PC runtime and launcher. No EA or
 Firemonkeys game files are bundled. You need two items from Android:
 
-1. Real Racing 3 APK
-   Contains the compiled ARM64 game engine (libRealRacing3.so, libc++_shared.so,
-   libfmodex.so). Without these libraries there is no game code to run.
+1. Real Racing 3 APK (64-bit arm64-v8a or 32-bit armeabi-v7a)
+   Contains the compiled game engine (libRealRacing3.so, libfmodex.so, and
+   libc++_shared.so on 64-bit builds). Without these libraries there is no
+   game code to run.
 2. Android game data folder (com.ea.games.r3_row or its files\ subfolder)
    Contains tracks, cars, audio, shaders, and UI assets inside .depot.
 
