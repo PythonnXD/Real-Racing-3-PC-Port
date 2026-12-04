@@ -89,6 +89,17 @@ void TestSvcThunkAndReentrancy() {
     uint64_t result = cpu.CallGuest(outer_fn, {5, 7, svc_stub});
     CHECK(result == 137);
 
+    // Verify live code patching + InvalidateCodeRange on ARM64
+    uint64_t patch64 = AllocCode({0x91001c00u, 0xd65f03c0u}); // add x0, x0, #7; ret
+    CHECK(cpu.CallGuest(patch64, {10}) == 17);
+    *reinterpret_cast<uint32_t*>(patch64) = 0xd65f03c0u; // ret
+    cpu.InvalidateCodeRange(patch64, 4);
+    CHECK(cpu.CallGuest(patch64, {10}) == 10);
+    *reinterpret_cast<uint32_t*>(patch64) = 0x91001c00u; // restore add x0, x0, #7
+    cpu.InvalidateCodeRange(patch64, 4);
+    CHECK(cpu.CallGuest(patch64, {10}) == 17);
+    VirtualFree(reinterpret_cast<void*>(patch64), 0, MEM_RELEASE);
+
     VirtualFree(reinterpret_cast<void*>(inner_fn), 0, MEM_RELEASE);
     VirtualFree(reinterpret_cast<void*>(outer_fn), 0, MEM_RELEASE);
     std::printf("  [PASS] test_svc_thunk_and_reentrancy (result=%llu)\n",
@@ -175,6 +186,19 @@ void TestArm32JitThumbCp15AndReentrancy() {
     // thumb_fn(7, 15) = 27; + 0x10 + 0x2 = 45
     CHECK(observed_u64 == 0x0000000200000010ull);
     CHECK(r == 45);
+
+    // Verify live code patching + InvalidateCodeRange on ARM32 (toggle add #7 vs early bx lr)
+    auto* patch_arm = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(arm_mem) + 128);
+    patch_arm[0] = 0xe2800007u; // add r0, r0, #7
+    patch_arm[1] = 0xe12fff1eu; // bx lr
+    uint64_t patch_va = reinterpret_cast<uint64_t>(patch_arm);
+    CHECK(cpu.CallGuest(patch_va, {10}) == 17);
+    patch_arm[0] = 0xe12fff1eu; // bx lr (early return)
+    cpu.InvalidateCodeRange(patch_va, 4);
+    CHECK(cpu.CallGuest(patch_va, {10}) == 10);
+    patch_arm[0] = 0xe2800007u; // restore add r0, r0, #7
+    cpu.InvalidateCodeRange(patch_va, 4);
+    CHECK(cpu.CallGuest(patch_va, {10}) == 17);
 
     cpu.FreeVirtual(arm_mem);
     std::printf("  [PASS] test_arm32_jit_thumb_cp15_and_reentrancy (canary=0x%08x)\n", expected);

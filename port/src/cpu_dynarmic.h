@@ -141,6 +141,9 @@ public:
     // Allocates guest machine code instructions directly in guest-readable memory.
     uint64_t AllocateCodeStub(const std::vector<uint32_t>& insns);
 
+    // Invalidates cached JIT blocks on the current thread after patching guest instructions in memory.
+    void InvalidateCodeRange(uint64_t addr, size_t size);
+
     // Sentinel stub address (SVC #0xFFFF; RET / BX LR) used as LR for CallGuest.
     uint64_t SentinelReturnAddr() const { return sentinel_stub_addr_; }
 

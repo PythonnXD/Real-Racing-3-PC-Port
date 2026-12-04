@@ -135,9 +135,8 @@ bool PcInput::HasAnyKeyboardDriveInput() const {
 }
 
 void PcInput::OnMouseClick() {
-    if (pads_.empty() && kb_announced_ && !HasAnyKeyboardDriveInput()) {
-        pending_kb_disconnect_ = true;
-    }
+    // Keep the virtual keyboard controller connected once active so mouse movement or clicks
+    // never cause mid-race disconnect/reconnect banners or cursor resets.
 }
 
 void PcInput::SetKeyState(SDL_Keycode key, bool down) {
@@ -313,20 +312,10 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
     const uint64_t fn_kdown = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyPressed");
     const uint64_t fn_kup   = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyReleased");
 
-    // Announce the virtual keyboard controller only after a driving key is pressed,
-    // and disconnect it on menu mouse clicks when no physical gamepad is attached.
-    // This keeps RR3 from showing gamepad overlays or cursors on startup.
-    if (pending_kb_disconnect_ && kb_announced_ && fn_disc && cm_cls) {
-        cpu.CallGuest(fn_disc, {env_ptr, cm_cls, static_cast<uint64_t>(kKeyboardDeviceId)});
-        kb_announced_ = false;
-        pending_kb_disconnect_ = false;
-        kb_prev_axes.fill(0.0f);
-        kb_prev_buttons.fill(false);
-    }
+    // Announce the virtual keyboard controller once when a driving key is first pressed,
+    // and keep it connected for the rest of the session so mouse activity never spams
+    // controller disconnect/reconnect notifications.
     const bool kb_active = HasAnyKeyboardDriveInput();
-    if (kb_active) {
-        pending_kb_disconnect_ = false;
-    }
     if (!kb_announced_ && kb_active && fn_conn && cm_cls) {
         uint64_t jname = jvm.NewStringUtf("PC Keyboard Controller");
         uint64_t jdesc = jvm.NewStringUtf("pc-keyboard-virtual-0001");

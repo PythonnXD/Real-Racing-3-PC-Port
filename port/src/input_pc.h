@@ -97,7 +97,7 @@ public:
     void SetKeyState(SDL_Keycode key, bool down);
     // Clears all held keyboard/gamepad buttons & axes (e.g. on Alt-Tab / focus loss).
     void ResetAllInputs();
-    // Disconnects virtual keyboard controller when user clicks menus with mouse and no physical pad is attached.
+    // Retained for API compatibility; mouse activity does not disconnect the virtual keyboard controller.
     void OnMouseClick();
 
     // Advances smooth keyboard analog steering ramp by dt_sec.
@@ -140,7 +140,6 @@ private:
     KeyBindings keys_{};
     bool initialized_ = false;
     bool kb_announced_ = false;
-    bool pending_kb_disconnect_ = false;
     int32_t next_pad_dev_id_ = 2000;
 
     // Track primary and secondary keys separately so releasing one does not drop the other.

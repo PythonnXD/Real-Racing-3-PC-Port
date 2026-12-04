@@ -1690,3 +1690,19 @@ CpuContext* CpuRuntime::CurrentContext() { return tls_active_ctx; }
 CpuRuntime* CpuRuntime::CurrentRuntime() { return tls_active_runtime; }
 const char* CpuRuntime::LastSvcName() { return tls_last_svc_name; }
 uint64_t CpuRuntime::LastSvcLR() { return tls_last_svc_lr; }
+
+void CpuRuntime::InvalidateCodeRange(uint64_t addr, size_t size) {
+    if (!tls_thread_state || tls_thread_state->owner != this || size == 0) return;
+    for (auto& slot : tls_thread_state->slots) {
+        if (!slot) continue;
+        if (arch_ == GuestArch::Arm32) {
+            if (slot->jit32) {
+                slot->jit32->InvalidateCacheRange(static_cast<uint32_t>(addr & ~1ULL), size);
+            }
+        } else {
+            if (slot->jit) {
+                slot->jit->InvalidateCacheRange(addr, size);
+            }
+        }
+    }
+}

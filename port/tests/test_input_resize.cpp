@@ -111,10 +111,10 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.ResetAllInputs();
         kb.DispatchToGuest(cpu, loader, jvm, 0);
         CHECK(calls.size() == 2 && calls[1].pressed == 0u && calls[1].ord == static_cast<int32_t>(Rr3Button::Y));
-        // Mouse click in menu disconnects virtual keyboard controller cleanly when no pad is attached
+        // Mouse clicks/motion must NOT disconnect the virtual keyboard controller once announced
         kb.OnMouseClick();
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(!kb.HasAnyControllerAnnounced() && disc_calls == 1);
+        CHECK(kb.HasAnyControllerAnnounced() && disc_calls == 0);
     }
 
     // Verify keyboard remapping: Space -> Brake (X + L2 + LTrigger, NOT L1 rear_view),
