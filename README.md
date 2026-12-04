@@ -56,7 +56,7 @@ Your original APK and `com.ea.games.r3_row` folder are never modified. Everythin
 ## System requirements
 
 > [!IMPORTANT]
-> Both 64-bit Windows and a 64-bit (`arm64-v8a`) Android APK are required. 32-bit Windows and `armeabi-v7a` APKs are not supported.
+> Both 64-bit Windows and a 64-bit (`arm64-v8a`) Android APK and `armeabi-v7a` APKs are required. 32-bit Windows are not supported.
 
 | | Minimum | Recommended |
 | --- | --- | --- |
