@@ -12,9 +12,6 @@ A native Windows x64 port of Real Racing 3 (Android). It runs offline through Di
 > [!WARNING]
 > This repo and its releases do not include any EA or Firemonkeys game files. You need to provide your own Real Racing 3 APK and `com.ea.games.r3_row` data folder.
 
-> [!IMPORTANT]
-> Delete `userdata` and `work_bins` when switching to other version, also back up your data when deleting those folders.
-
 ## Support this project by giving the repo a star!
 
 Support the project by giving the repo a star to get recognition, also share this project to everyone who's interested in Real Racing 3!
@@ -69,7 +66,7 @@ Your original APK and `com.ea.games.r3_row` folder are never modified. Everythin
 ## FAQ
 
 ### Is this an emulator?
-No. There's no Android OS, Linux kernel, or VM running. `rr3_pc.exe` translates ARM64 instructions straight into native x86-64 code with Dynarmic and calls Windows APIs (Direct3D 11 via ANGLE, WASAPI, DirectWrite, SDL2) directly.
+No. There's no Android, Linux kernel, or VM running. `rr3_pc.exe` translates ARM64 instructions straight into native x86-64 code with Dynarmic and calls Windows APIs (Direct3D 11 via ANGLE, WASAPI, DirectWrite, SDL2) directly.
 
 ### Can you provide the game data?
 No. All tracks, cars, audio, UI assets, and game binaries belong to EA and Firemonkeys, so you have to supply your own copy.
@@ -149,3 +146,5 @@ Built with help from these open-source projects:
 The runtime and launcher source code is licensed under the [GNU General Public License v3.0](LICENSE). You can use, modify, and redistribute it under GPL-3.0 terms.
 
 Real Racing 3 and all associated trademarks, binaries, and game assets belong to Electronic Arts Inc. and Firemonkeys.
+
+This project is not affiliate to Electronic Arts Inc. and Firemonkeys. 
