@@ -7,8 +7,9 @@
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/paithon_xd)
 
 [![License](https://img.shields.io/github/license/PythonnXD/Real-Racing-3-PC-Port)](LICENSE)
-[![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white)](#)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)
+
+Supported Platform: [![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white)](#)
 
 A native Windows x64 port of Real Racing 3 (Android). It runs offline through Direct3D 11 (via ANGLE) and WASAPI audio, with keyboard, gamepad, and a built-in launcher packed into one executable.
 
