@@ -284,19 +284,22 @@ DepotProfile DetectDepotProfile(const std::filesystem::path& readonly_files_dir,
         return p;
     }
 
-    // 1. Detect installed gui_assets resolution tier (2048x1536 vs 960x640 vs 480x320)
-    if (has_ro_depot) {
-        const auto gui_root = ro_depot / "gui_assets";
-        p.gui_2048_count = CountRegularFilesCapped(gui_root / "2048x1536", 500);
-        p.gui_960_count  = CountRegularFilesCapped(gui_root / "960x640", 500);
-        p.gui_480_count  = CountRegularFilesCapped(gui_root / "480x320", 500);
-    }
-    if (has_ud_depot) {
-        const auto ud_gui = ud_depot / "gui_assets";
-        p.gui_2048_count += CountRegularFilesCapped(ud_gui / "2048x1536", 500);
-        p.gui_960_count  += CountRegularFilesCapped(ud_gui / "960x640", 500);
-        p.gui_480_count  += CountRegularFilesCapped(ud_gui / "480x320", 500);
-    }
+    // 1. Detect installed GUI resolution tier (gui_assets/<tier> on newer builds, assets_<tier> on older builds).
+    auto add_tier_counts = [&](const std::filesystem::path& root_depot) {
+        const auto gui_root = root_depot / "gui_assets";
+        auto add_capped = [](size_t& dst, const std::filesystem::path& dir) {
+            if (dst >= 500) return;
+            dst = std::min<size_t>(500, dst + CountRegularFilesCapped(dir, 500 - dst));
+        };
+        add_capped(p.gui_2048_count, gui_root / "2048x1536");
+        add_capped(p.gui_960_count,  gui_root / "960x640");
+        add_capped(p.gui_480_count,  gui_root / "480x320");
+        add_capped(p.gui_2048_count, root_depot / "assets_2048x1536");
+        add_capped(p.gui_960_count,  root_depot / "assets_960x640");
+        add_capped(p.gui_480_count,  root_depot / "assets_480x320");
+    };
+    if (has_ro_depot) add_tier_counts(ro_depot);
+    if (has_ud_depot) add_tier_counts(ud_depot);
 
     size_t best_gui = std::max({p.gui_2048_count, p.gui_960_count, p.gui_480_count});
     if (best_gui > 0) {
@@ -353,6 +356,67 @@ DepotProfile DetectDepotProfile(const std::filesystem::path& readonly_files_dir,
         else                                p.gpu_format = DepotGpuFormat::Pvrtc;
     }
     return p;
+}
+
+bool IsDepotGuiTierInstalled(const DepotProfile& profile, DepotGuiTier tier) {
+    const size_t best = std::max({profile.gui_2048_count, profile.gui_960_count, profile.gui_480_count});
+    if (best == 0) return false;
+    size_t count = 0;
+    switch (tier) {
+        case DepotGuiTier::Res2048x1536: count = profile.gui_2048_count; break;
+        case DepotGuiTier::Res960x640:   count = profile.gui_960_count;  break;
+        case DepotGuiTier::Res480x320:   count = profile.gui_480_count;  break;
+        case DepotGuiTier::Auto:         return false;
+    }
+    return count > 0 && count * 2 >= best;
+}
+
+bool ComputeBootGuiView(int render_w, int render_h, const DepotProfile& profile,
+                        int& out_boot_w, int& out_boot_h) {
+    out_boot_w = render_w;
+    out_boot_h = render_h;
+    if (profile.gui_tier == DepotGuiTier::Auto) return false;
+
+    const DepotGuiTier natural_tier =
+        (render_w >= 2048 || render_h >= 1536)
+            ? DepotGuiTier::Res2048x1536
+            : ((render_w >= 960 || render_h >= 640) ? DepotGuiTier::Res960x640
+                                                    : DepotGuiTier::Res480x320);
+    if (IsDepotGuiTierInstalled(profile, natural_tier)) {
+        return false;
+    }
+
+    const double aspect = static_cast<double>(std::max(1, render_w)) / std::max(1, render_h);
+    if (profile.gui_tier == DepotGuiTier::Res2048x1536) {
+        if (out_boot_w < 2048 && out_boot_h < 1536) {
+            out_boot_w = 2048;
+            out_boot_h = std::max(360, static_cast<int>(std::lround(out_boot_w / aspect)) & ~1);
+            if (out_boot_w <= out_boot_h) out_boot_w = out_boot_h + 16;
+            return true;
+        }
+    } else if (profile.gui_tier == DepotGuiTier::Res480x320) {
+        if (out_boot_w >= 960 || out_boot_h >= 640) {
+            const double s = std::min(958.0 / out_boot_w, 638.0 / out_boot_h);
+            out_boot_w = std::max(480, static_cast<int>(out_boot_w * s + 0.5) & ~1);
+            out_boot_h = std::max(320, static_cast<int>(out_boot_h * s + 0.5) & ~1);
+            if (out_boot_w <= out_boot_h) out_boot_w = out_boot_h + 16;
+            return true;
+        }
+    } else {
+        if (out_boot_w > 1920 || out_boot_h > 1080) {
+            const double s = std::min(1920.0 / out_boot_w, 1080.0 / out_boot_h);
+            out_boot_w = std::max(640, static_cast<int>(out_boot_w * s + 0.5) & ~1);
+            out_boot_h = std::max(360, static_cast<int>(out_boot_h * s + 0.5) & ~1);
+            if (out_boot_w <= out_boot_h) out_boot_w = out_boot_h + 16;
+            return true;
+        } else if (out_boot_w < 960 && out_boot_h < 640) {
+            out_boot_w = 960;
+            out_boot_h = std::max(360, static_cast<int>(std::lround(out_boot_w / aspect)) & ~1);
+            if (out_boot_w <= out_boot_h) out_boot_w = out_boot_h + 16;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool EnsureApkResExtracted(const std::filesystem::path& apk_path,

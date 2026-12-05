@@ -608,6 +608,49 @@ void TestConfigQualityVerboseAndDistTools() {
         CHECK(p_dxt.gpu_format == DepotGpuFormat::Dxt && p_dxt.gui_tier == DepotGuiTier::Res480x320);
         auto p_pvr = make_pack("pack_powervr", ".ptc.pvr.z", "2048x1536");
         CHECK(p_pvr.gpu_format == DepotGpuFormat::Pvrtc && p_pvr.gui_tier == DepotGuiTier::Res2048x1536);
+
+        // Older RR3 builds (e.g. v3.6.0) use .depot/assets_<tier>/ instead of gui_assets/<tier>/.
+        const fs::path legacy_root = tmp / "pack_legacy_360";
+        fs::create_directories(legacy_root / ".depot" / "assets_2048x1536", ec);
+        for (int i = 0; i < 6; ++i) {
+            std::ofstream f(legacy_root / ".depot" / "assets_2048x1536" / ("ui_" + std::to_string(i) + ".atc.dds.z"));
+            f << "x";
+        }
+        auto p_leg = DetectDepotProfile(legacy_root, tmp / "pack_legacy_360_ud");
+        CHECK(p_leg.gui_tier == DepotGuiTier::Res2048x1536 && p_leg.gui_2048_count == 6);
+
+        // Partial/leftover 960x640 files next to a full 2048x1536 pack must NOT bypass 2048 boot match at 100% (1920x1080).
+        DepotProfile p_partial_2048;
+        p_partial_2048.gui_tier = DepotGuiTier::Res2048x1536;
+        p_partial_2048.gui_2048_count = 500;
+        p_partial_2048.gui_960_count = 18;
+        CHECK(IsDepotGuiTierInstalled(p_partial_2048, DepotGuiTier::Res2048x1536));
+        CHECK(!IsDepotGuiTierInstalled(p_partial_2048, DepotGuiTier::Res960x640));
+        int bw = 0, bh = 0;
+        CHECK(ComputeBootGuiView(1920, 1080, p_partial_2048, bw, bh));
+        CHECK(bw == 2048 && bh == 1152);
+        CHECK(!ComputeBootGuiView(2880, 1620, p_partial_2048, bw, bh));
+        CHECK(bw == 2880 && bh == 1620);
+
+        // Partial leftover 2048x1536 files next to a full 960x640 pack must clamp 150% (2880x1620) boot to <=1920x1080.
+        DepotProfile p_partial_960;
+        p_partial_960.gui_tier = DepotGuiTier::Res960x640;
+        p_partial_960.gui_960_count = 500;
+        p_partial_960.gui_2048_count = 12;
+        CHECK(IsDepotGuiTierInstalled(p_partial_960, DepotGuiTier::Res960x640));
+        CHECK(!IsDepotGuiTierInstalled(p_partial_960, DepotGuiTier::Res2048x1536));
+        CHECK(ComputeBootGuiView(2880, 1620, p_partial_960, bw, bh));
+        CHECK(bw == 1920 && bh == 1080);
+        CHECK(!ComputeBootGuiView(1920, 1080, p_partial_960, bw, bh));
+
+        // Full multi-tier depots boot directly at native resolution with no post-boot resize.
+        DepotProfile p_multi;
+        p_multi.gui_tier = DepotGuiTier::Res2048x1536;
+        p_multi.gui_2048_count = 500;
+        p_multi.gui_960_count = 500;
+        CHECK(IsDepotGuiTierInstalled(p_multi, DepotGuiTier::Res960x640));
+        CHECK(!ComputeBootGuiView(1920, 1080, p_multi, bw, bh));
+        CHECK(bw == 1920 && bh == 1080);
     }
 
     // 6. Updater: semver comparison, trusted URL check, GitHub JSON parsing, and safe zip staging

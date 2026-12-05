@@ -46,6 +46,16 @@ const char* DepotGuiTierToDirName(DepotGuiTier tier);
 DepotProfile DetectDepotProfile(const std::filesystem::path& readonly_files_dir,
                                 const std::filesystem::path& userdata_dir);
 
+// Returns true when the given GUI resolution tier is genuinely installed (not just a few leftover files
+// next to a much larger primary tier pack).
+bool IsDepotGuiTierInstalled(const DepotProfile& profile, DepotGuiTier tier);
+
+// Computes the initial onViewChangedJNI dimensions so RR3's startup asset check matches an installed
+// GUI tier instead of triggering a false download when render_scale changes (e.g. 150% -> 100%).
+// Returns true when post-boot promotion back to render_w x render_h is needed at frame 12.
+bool ComputeBootGuiView(int render_w, int render_h, const DepotProfile& profile,
+                        int& out_boot_w, int& out_boot_h);
+
 // Ensures Android's unpacked APK resources (res/xR.zip -> apk/res/) exist in readonly_files_dir or userdata_dir.
 // Never writes to readonly_files_dir; extracts to userdata_dir/apk/ if missing.
 bool EnsureApkResExtracted(const std::filesystem::path& apk_path,

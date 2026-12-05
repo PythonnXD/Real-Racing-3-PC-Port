@@ -723,8 +723,9 @@ int main(int argc, char** argv) {
             }
         }
         // Prevent GuiResourceManager::Init (0x10f8cf8) from rejecting 2048x1536 if it re-runs
-        // after boot/races on <2048px monitors when only the 2048x1536 GUI pack is installed.
-        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 && depot_profile.gui_960_count == 0) {
+        // after boot/races on <2048px monitors when 960x640 is missing or only partially present.
+        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 &&
+            !IsDepotGuiTierInstalled(depot_profile, DepotGuiTier::Res960x640)) {
             auto* skip_2048 = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x10f8edcULL);
             if (*skip_2048 == 0x54fffd88u) {
                 *skip_2048 = 0xd503201fu; // nop
@@ -903,54 +904,10 @@ int main(int argc, char** argv) {
                  cur_w, cur_h, gles.RenderWidth(), gles.RenderHeight(),
                  cfg.vsync ? "ON" : "OFF", cfg.anisotropy);
 
-    // Match initial boot view dimensions ONLY when the monitor's natural GUI tier is missing from .depot
-    // (e.g. a 2048x1536-only pack on a 1080p/900p screen). When the natural tier IS already installed
-    // (such as full v7.6.0 or multi-tier data packs), boot directly at native render_w x render_h so
-    // UI layout and font sizing stay 1:1 on every RR3 version without post-boot resizing artifacts.
     int boot_w = gles.RenderWidth();
     int boot_h = gles.RenderHeight();
-    bool need_post_boot_promote = false;
-    {
-        const bool natural_tier_present =
-            (boot_w >= 2048 || boot_h >= 1536)
-                ? (depot_profile.gui_2048_count > 0)
-                : ((boot_w >= 960 || boot_h >= 640) ? (depot_profile.gui_960_count > 0)
-                                                    : (depot_profile.gui_480_count > 0));
-        const bool has_any_gui_tier =
-            (depot_profile.gui_2048_count > 0 || depot_profile.gui_960_count > 0 || depot_profile.gui_480_count > 0);
-        const double aspect = static_cast<double>(std::max(1, boot_w)) / std::max(1, boot_h);
-        if (has_any_gui_tier && !natural_tier_present) {
-            if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536) {
-                if (boot_w < 2048 && boot_h < 1536) {
-                    boot_w = 2048;
-                    boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
-                    if (boot_w <= boot_h) boot_w = boot_h + 16;
-                    need_post_boot_promote = true;
-                }
-            } else if (depot_profile.gui_tier == DepotGuiTier::Res480x320) {
-                if (boot_w >= 960 || boot_h >= 640) {
-                    double s = std::min(958.0 / boot_w, 638.0 / boot_h);
-                    boot_w = std::max(480, static_cast<int>(boot_w * s + 0.5) & ~1);
-                    boot_h = std::max(320, static_cast<int>(boot_h * s + 0.5) & ~1);
-                    if (boot_w <= boot_h) boot_w = boot_h + 16;
-                    need_post_boot_promote = true;
-                }
-            } else {
-                if (boot_w > 1920 || boot_h > 1080) {
-                    double s = std::min(1920.0 / boot_w, 1080.0 / boot_h);
-                    boot_w = std::max(640, static_cast<int>(boot_w * s + 0.5) & ~1);
-                    boot_h = std::max(360, static_cast<int>(boot_h * s + 0.5) & ~1);
-                    if (boot_w <= boot_h) boot_w = boot_h + 16;
-                    need_post_boot_promote = true;
-                } else if (boot_w < 960 && boot_h < 640) {
-                    boot_w = 960;
-                    boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
-                    if (boot_w <= boot_h) boot_w = boot_h + 16;
-                    need_post_boot_promote = true;
-                }
-            }
-        }
-    }
+    bool need_post_boot_promote =
+        ComputeBootGuiView(gles.RenderWidth(), gles.RenderHeight(), depot_profile, boot_w, boot_h);
     if (need_post_boot_promote) {
         std::fprintf(stdout, "[RR3] Boot GUI-tier view=%dx%d -> will promote to render=%dx%d after init\n",
                      boot_w, boot_h, gles.RenderWidth(), gles.RenderHeight());
