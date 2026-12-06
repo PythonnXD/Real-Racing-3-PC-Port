@@ -245,6 +245,7 @@ void PcInput::ResetAllInputs() {
     key_camera_pri_ = key_camera_alt_ = false;
     key_rear_view_pri_ = key_rear_view_alt_ = false;
     key_pause_pri_ = key_pause_alt_ = false;
+    key_precision_left_ = key_precision_right_ = false;
     kb_steer_ = kb_throttle_ = kb_brake_ = 0.0f;
     mouse_steer_active_ = false;
     mouse_steer_ = 0.0f;
@@ -278,6 +279,22 @@ float PcInput::EffectiveSteer() const {
         return kb_steer_;
     }
     return std::clamp(mouse_steer_, -1.0f, 1.0f);
+}
+
+void PcInput::CurrentTelemetry(float& out_steer, float& out_throttle, float& out_brake) const {
+    out_steer = EffectiveSteer();
+    out_throttle = std::clamp(kb_throttle_, 0.0f, 1.0f);
+    out_brake = std::clamp(kb_brake_, 0.0f, 1.0f);
+    for (const auto& [id, p] : pads_) {
+        const float ps = std::clamp(p.axes[static_cast<size_t>(Rr3Axis::LThumbX)], -1.0f, 1.0f);
+        float pt = std::clamp(p.axes[static_cast<size_t>(Rr3Axis::RTrigger)], 0.0f, 1.0f);
+        if (p.buttons[static_cast<size_t>(Rr3Button::A)]) pt = 1.0f;
+        float pb = std::clamp(p.axes[static_cast<size_t>(Rr3Axis::LTrigger)], 0.0f, 1.0f);
+        if (p.buttons[static_cast<size_t>(Rr3Button::X)]) pb = 1.0f;
+        if (std::fabs(ps) > std::fabs(out_steer)) out_steer = ps;
+        if (pt > out_throttle) out_throttle = pt;
+        if (pb > out_brake) out_brake = pb;
+    }
 }
 
 void PcInput::SetMouseSteeringActive(bool active) {
@@ -395,6 +412,16 @@ void PcInput::OnMouseClick() {
 
 void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     if (key == SDLK_UNKNOWN) return;
+    if ((key == SDLK_LSHIFT || key == SDLK_RSHIFT) && !IsKeyBound(key)) {
+        if (key == SDLK_LSHIFT) key_precision_left_ = down;
+        else key_precision_right_ = down;
+        if (IsPrecisionHeld()) {
+            kb_buttons[static_cast<size_t>(Rr3Button::R2)] = false;
+            kb_buttons[static_cast<size_t>(Rr3Button::L2)] = false;
+            kb_buttons[static_cast<size_t>(Rr3Button::X)] = false;
+        }
+        return;
+    }
     if (key == keys_.steer_left) key_left_pri_ = down;
     if (key == keys_.steer_left_alt) key_left_alt_ = down;
     if (key == keys_.steer_left || key == keys_.steer_left_alt) {
@@ -408,15 +435,25 @@ void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     if (key == keys_.throttle) key_throttle_pri_ = down;
     if (key == keys_.throttle_alt) key_throttle_alt_ = down;
     if (key == keys_.throttle || key == keys_.throttle_alt) {
-        kb_buttons[static_cast<size_t>(Rr3Button::R2)] = (key_throttle_pri_ || key_throttle_alt_);
+        const bool held = (key_throttle_pri_ || key_throttle_alt_);
+        if (!cfg_.smooth_pedals && !IsPrecisionHeld()) {
+            kb_buttons[static_cast<size_t>(Rr3Button::R2)] = held;
+        } else if (!held) {
+            kb_buttons[static_cast<size_t>(Rr3Button::R2)] = false;
+        }
         if (key == SDLK_UP) kb_buttons[static_cast<size_t>(Rr3Button::DpadUp)] = down;
     }
     if (key == keys_.brake) key_brake_pri_ = down;
     if (key == keys_.brake_alt) key_brake_alt_ = down;
     if (key == keys_.brake || key == keys_.brake_alt) {
-        bool braking = (key_brake_pri_ || key_brake_alt_);
-        kb_buttons[static_cast<size_t>(Rr3Button::L2)] = braking;
-        kb_buttons[static_cast<size_t>(Rr3Button::X)] = braking;
+        const bool braking = (key_brake_pri_ || key_brake_alt_);
+        if (!cfg_.smooth_pedals && !IsPrecisionHeld()) {
+            kb_buttons[static_cast<size_t>(Rr3Button::L2)] = braking;
+            kb_buttons[static_cast<size_t>(Rr3Button::X)] = braking;
+        } else if (!braking) {
+            kb_buttons[static_cast<size_t>(Rr3Button::L2)] = false;
+            kb_buttons[static_cast<size_t>(Rr3Button::X)] = false;
+        }
         if (key == SDLK_DOWN) kb_buttons[static_cast<size_t>(Rr3Button::DpadDown)] = down;
     }
     if (key == keys_.camera) key_camera_pri_ = down;
@@ -543,7 +580,10 @@ void PcInput::UpdateFrame(float dt_sec) {
     bool right = key_right_pri_ || key_right_alt_;
     bool throttle = key_throttle_pri_ || key_throttle_alt_;
     bool brake = key_brake_pri_ || key_brake_alt_;
-    float target_steer = (right ? 1.0f : 0.0f) - (left ? 1.0f : 0.0f);
+    const bool precision = IsPrecisionHeld();
+    const float steer_cap = precision ? 0.50f : 1.0f;
+    const float pedal_cap = precision ? 0.55f : 1.0f;
+    float target_steer = ((right ? 1.0f : 0.0f) - (left ? 1.0f : 0.0f)) * steer_cap;
     if (target_steer != 0.0f) {
         // Faster snap when reversing steering direction across center.
         float rate = (kb_steer_ * target_steer < 0.0f)
@@ -557,8 +597,26 @@ void PcInput::UpdateFrame(float dt_sec) {
         if (kb_steer_ > 0.0f) kb_steer_ = std::max(0.0f, kb_steer_ - step);
         else if (kb_steer_ < 0.0f) kb_steer_ = std::min(0.0f, kb_steer_ + step);
     }
-    kb_throttle_ = throttle ? 1.0f : 0.0f;
-    kb_brake_ = brake ? 1.0f : 0.0f;
+    const float target_throttle = throttle ? pedal_cap : 0.0f;
+    const float target_brake = brake ? pedal_cap : 0.0f;
+    if (cfg_.smooth_pedals) {
+        auto ramp_pedal = [&](float cur, float target, float up_rate, float down_rate) {
+            if (cur < target) return std::min(target, cur + up_rate * dt);
+            if (cur > target) return std::max(target, cur - down_rate * dt);
+            return cur;
+        };
+        kb_throttle_ = ramp_pedal(kb_throttle_, target_throttle, 4.0f, 8.0f);
+        kb_brake_ = ramp_pedal(kb_brake_, target_brake, 5.0f, 10.0f);
+        kb_buttons[static_cast<size_t>(Rr3Button::R2)] = (!precision && kb_throttle_ >= 0.99f);
+        kb_buttons[static_cast<size_t>(Rr3Button::L2)] = (!precision && kb_brake_ >= 0.99f);
+        kb_buttons[static_cast<size_t>(Rr3Button::X)] = (!precision && kb_brake_ >= 0.99f);
+    } else {
+        kb_throttle_ = target_throttle;
+        kb_brake_ = target_brake;
+        kb_buttons[static_cast<size_t>(Rr3Button::R2)] = (throttle && !precision);
+        kb_buttons[static_cast<size_t>(Rr3Button::L2)] = (brake && !precision);
+        kb_buttons[static_cast<size_t>(Rr3Button::X)] = (brake && !precision);
+    }
     if (left || right) {
         // Gently decay mouse steering back to zero while keyboard steering keys take over.
         float decay = std::min(1.0f, cfg_.steer_return_rate * dt);

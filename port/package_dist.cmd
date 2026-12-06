@@ -55,6 +55,8 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo android_tv_mode=false
     echo steer_ramp_rate=4.5
     echo steer_return_rate=7.0
+    echo smooth_pedals=false
+    echo show_input_telemetry=false
     echo key_throttle=W
     echo key_throttle_2=Up
     echo key_brake=S

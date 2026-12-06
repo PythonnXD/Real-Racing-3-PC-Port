@@ -278,6 +278,8 @@ enum class HitKind {
     ToggleOnlineMode,
     ToggleDiscordRpc,
     ControlsSubTab,
+    ToggleSmoothPedals,
+    ToggleInputTelemetry,
     ToggleMouseScroll,
     ToggleMouseSteer,
     SliderMouseSens,
@@ -1739,6 +1741,8 @@ public:
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
     SpringState sp_ctrl_subtab;
+    SpringState sp_smooth_pedals;
+    SpringState sp_input_tel;
     SpringState sp_mouse_scroll;
     SpringState sp_mouse_steer;
     SpringState sp_rumble;
@@ -2030,6 +2034,8 @@ public:
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
         sp_ctrl_subtab.Snap(static_cast<float>(controls_subtab));
+        sp_smooth_pedals.Snap(cfg.smooth_pedals ? 1.0f : 0.0f);
+        sp_input_tel.Snap(cfg.show_input_telemetry ? 1.0f : 0.0f);
         sp_mouse_scroll.Snap(cfg.mouse_wheel_scroll ? 1.0f : 0.0f);
         sp_mouse_steer.Snap(cfg.mouse_steering ? 1.0f : 0.0f);
         sp_rumble.Snap(cfg.gamepad_rumble ? 1.0f : 0.0f);
@@ -2060,6 +2066,8 @@ public:
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
         moving |= sp_ctrl_subtab.Step(dt, 0.22f);
+        moving |= sp_smooth_pedals.Step(dt, 0.18f);
+        moving |= sp_input_tel.Step(dt, 0.18f);
         moving |= sp_mouse_scroll.Step(dt, 0.18f);
         moving |= sp_mouse_steer.Step(dt, 0.18f);
         moving |= sp_rumble.Step(dt, 0.18f);
@@ -3012,55 +3020,60 @@ public:
                        controls_subtab == 0 ? L"Reset keys" : L"Reset defaults", HitKind::BtnResetKeys);
 
             if (controls_subtab == 0) {
-                // Steering tuning row (y=92..136)
-                DrawGroupedContainer(g, kContentX, 92, kContentW, 44);
+                // Steering tuning + smooth pedals / input telemetry card (y=92..176)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 84, {136});
                 draw_txt(kContentX + 16, 92, 168, 44, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
                 DrawInputShell(g, 434, 99, 62, 30);
                 draw_txt(kContentX + 276, 92, 168, 44, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
                 DrawInputShell(g, 694, 99, 62, 30);
 
-                // Keybind table: Action | Primary | Secondary (y=146..406: 28px header + 7 rows x 33px)
-                std::vector<int> key_divs = {174, 207, 240, 273, 306, 339, 372};
-                DrawGroupedContainer(g, kContentX, 146, kContentW, 260, key_divs);
+                draw_txt(kContentX + 16, 136, 176, 40, L"Smooth pedals", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + 206, 144, sp_smooth_pedals.val, HitKind::ToggleSmoothPedals);
+                draw_txt(kContentX + 276, 136, 180, 40, L"Input bar (F4)", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 144, sp_input_tel.val, HitKind::ToggleInputTelemetry);
+
+                // Keybind table: Action | Primary | Secondary (y=184..416: 22px header + 7 rows x 30px)
+                std::vector<int> key_divs = {206, 236, 266, 296, 326, 356, 386};
+                DrawGroupedContainer(g, kContentX, 184, kContentW, 232, key_divs);
                 Gdiplus::StringFormat sf_center;
                 sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
                 sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                draw_txt(kContentX + 16,  146, 136, 28, L"Action",    f_sub_semi, br_card_sub);
-                draw_txt(kContentX + 164, 146, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
-                draw_txt(kContentX + 344, 146, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 16,  184, 136, 22, L"Action",    f_sub_semi, br_card_sub);
+                draw_txt(kContentX + 164, 184, 166, 22, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 344, 184, 166, 22, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
 
                 for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
-                    int ry = 174 + r * 33;
-                    draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
+                    int ry = 206 + r * 30;
+                    draw_txt(kContentX + 16, ry, 136, 30, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
 
                     const int pri_slot = r * 2;
                     const bool pri_wait = (listening_key_slot == pri_slot);
                     const std::string& pri_val = cfg.*(kKeyActions[r].primary);
                     std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
-                    DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 3, 166, 24,
                                      pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
 
                     const int sec_slot = r * 2 + 1;
                     const bool sec_wait = (listening_key_slot == sec_slot);
                     const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
                     std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
-                    DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 3, 166, 24,
                                      sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
                 }
 
-                // Gamepad layout quick reference (y=416..534)
-                draw_txt(kContentX, 416, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-                draw_txt(kContentX + 180, 416, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                // Precision hint + Gamepad layout quick reference (y=422..532)
+                draw_txt(kContentX, 422, 260, 18, L"Hold Shift for precision driving", f_sub, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 260, 422, kContentW - 260, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
 
-                DrawGroupedContainer(g, kContentX, 438, kContentW, 96, {470, 502});
+                DrawGroupedContainer(g, kContentX, 442, kContentW, 90, {472, 502});
                 auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                    draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
-                    draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
+                    draw_txt(x, y, 76, 30, act, f_sub_semi, br_card_sub);
+                    draw_txt(x + 76, y, 174, 30, bind, f_sub, br_card_txt);
                 };
-                draw_pad_cell(kContentX + 16,  438, L"Throttle",  L"A / Cross, RT / R2");
-                draw_pad_cell(kContentX + 276, 438, L"Camera",    L"LB / L1, Y / Triangle");
-                draw_pad_cell(kContentX + 16,  470, L"Brake",     L"X / Square, LT / L2");
-                draw_pad_cell(kContentX + 276, 470, L"Look back", L"RB / R1, B / Circle");
+                draw_pad_cell(kContentX + 16,  442, L"Throttle",  L"A / Cross, RT / R2");
+                draw_pad_cell(kContentX + 276, 442, L"Camera",    L"LB / L1, Y / Triangle");
+                draw_pad_cell(kContentX + 16,  472, L"Brake",     L"X / Square, LT / L2");
+                draw_pad_cell(kContentX + 276, 472, L"Look back", L"RB / R1, B / Circle");
                 draw_pad_cell(kContentX + 16,  502, L"Steer",     L"Left stick, D-Pad");
                 draw_pad_cell(kContentX + 276, 502, L"Pause",     L"Menu / Options");
             } else {
@@ -3490,6 +3503,20 @@ public:
                     StartAnimTimer();
                 }
                 break;
+            case HitKind::ToggleSmoothPedals:
+                cfg.smooth_pedals = !cfg.smooth_pedals;
+                sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleInputTelemetry:
+                cfg.show_input_telemetry = !cfg.show_input_telemetry;
+                sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ToggleMouseScroll:
                 cfg.mouse_wheel_scroll = !cfg.mouse_wheel_scroll;
                 sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
@@ -3539,6 +3566,10 @@ public:
                 if (controls_subtab == 0) {
                     cfg.steer_ramp_rate = def.steer_ramp_rate;
                     cfg.steer_return_rate = def.steer_return_rate;
+                    cfg.smooth_pedals = def.smooth_pedals;
+                    cfg.show_input_telemetry = def.show_input_telemetry;
+                    sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                    sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
                     cfg.key_throttle = def.key_throttle;
                     cfg.key_throttle_2 = def.key_throttle_2;
                     cfg.key_brake = def.key_brake;

@@ -72,6 +72,32 @@ void TestKeyboardSmoothSteeringRamp() {
     in.UpdateFrame(0.016f);
     CHECK(in.KeyboardThrottle() == 0.0f && in.KeyboardBrake() == 1.0f);
 
+    // Smooth pedals ramp + Shift precision modifier + telemetry snapshot
+    {
+        PcConfig sm_cfg = cfg;
+        sm_cfg.smooth_pedals = true;
+        PcInput sm;
+        sm.Init(sm_cfg);
+        sm.SetKeyState(SDLK_w, true);
+        sm.UpdateFrame(0.10f); // 4.0/s -> 0.40
+        CHECK(sm.KeyboardThrottle() > 0.35f && sm.KeyboardThrottle() < 0.45f);
+        sm.UpdateFrame(0.10f);
+        sm.UpdateFrame(0.10f);
+        CHECK(sm.KeyboardThrottle() > 0.99f);
+
+        // Hold Left Shift: steering clamps to 0.50 and throttle/brake target softens to 0.55.
+        sm.SetKeyState(SDLK_LSHIFT, true);
+        CHECK(sm.IsPrecisionHeld());
+        sm.SetKeyState(SDLK_d, true);
+        for (int i = 0; i < 6; ++i) sm.UpdateFrame(0.05f);
+        CHECK(std::fabs(sm.KeyboardSteer() - 0.50f) < 0.02f);
+        CHECK(std::fabs(sm.KeyboardThrottle() - 0.55f) < 0.02f);
+
+        float ts = 0.0f, tt = 0.0f, tb = 0.0f;
+        sm.CurrentTelemetry(ts, tt, tb);
+        CHECK(std::fabs(ts - 0.50f) < 0.02f && std::fabs(tt - 0.55f) < 0.02f && tb == 0.0f);
+    }
+
     // Verify SetButtonValueJNI ABI: (JNIEnv*, jclass, int deviceId, boolean pressed, int buttonOrdinal)
     {
         CpuRuntime cpu;
@@ -488,12 +514,16 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(std::fabs(out_cfg.sharpen) < 0.001f);
     CHECK(std::fabs(out_cfg.gamma - 1.0f) < 0.001f);
     CHECK(std::fabs(out_cfg.vibrance) < 0.001f);
+    CHECK(!out_cfg.smooth_pedals);
+    CHECK(!out_cfg.show_input_telemetry);
     out_cfg.show_fps_overlay = true;
     out_cfg.camera_fov = 115;
     out_cfg.fxaa = true;
     out_cfg.sharpen = 0.65f;
     out_cfg.gamma = 1.25f;
     out_cfg.vibrance = 0.35f;
+    out_cfg.smooth_pedals = true;
+    out_cfg.show_input_telemetry = true;
     out_cfg.fps_cap = 144;
     out_cfg.render_scale = 1.25f;
     out_cfg.anisotropy = 8;
@@ -510,6 +540,8 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(std::fabs(in_cfg.sharpen - 0.65f) < 0.01f);
     CHECK(std::fabs(in_cfg.gamma - 1.25f) < 0.01f);
     CHECK(std::fabs(in_cfg.vibrance - 0.35f) < 0.01f);
+    CHECK(in_cfg.smooth_pedals);
+    CHECK(in_cfg.show_input_telemetry);
     CHECK(in_cfg.fps_cap == 144);
     CHECK(std::fabs(in_cfg.render_scale - 1.25f) < 0.01f);
     CHECK(in_cfg.anisotropy == 8);

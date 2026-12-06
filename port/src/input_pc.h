@@ -170,6 +170,8 @@ public:
     float EffectiveSteer() const;
     float KeyboardThrottle() const { return kb_throttle_; }
     float KeyboardBrake() const { return kb_brake_; }
+    bool IsPrecisionHeld() const { return key_precision_left_ || key_precision_right_; }
+    void CurrentTelemetry(float& out_steer, float& out_throttle, float& out_brake) const;
     size_t ConnectedGamepadCount() const { return pads_.size(); }
     bool HasAnyControllerAnnounced() const { return !pads_.empty() || kb_announced_; }
     bool HasAnyKeyboardDriveInput() const;
@@ -257,6 +259,8 @@ private:
     bool key_rear_view_alt_ = false;
     bool key_pause_pri_ = false;
     bool key_pause_alt_ = false;
+    bool key_precision_left_ = false;
+    bool key_precision_right_ = false;
     float kb_steer_ = 0.0f;
     float kb_throttle_ = 0.0f;
     float kb_brake_ = 0.0f;

@@ -1153,13 +1153,34 @@ void GlesBridge::SetOverlayText(const std::string& text) {
     overlay_dirty_ = true;
 }
 
+void GlesBridge::SetInputTelemetry(bool visible, float steer, float throttle, float brake) {
+    steer = std::clamp(steer, -1.0f, 1.0f);
+    throttle = std::clamp(throttle, 0.0f, 1.0f);
+    brake = std::clamp(brake, 0.0f, 1.0f);
+    const bool changed = (visible != telemetry_visible_) ||
+                         (visible && (std::fabs(steer - telemetry_steer_) > 0.005f ||
+                                      std::fabs(throttle - telemetry_throttle_) > 0.005f ||
+                                      std::fabs(brake - telemetry_brake_) > 0.005f));
+    telemetry_visible_ = visible;
+    telemetry_steer_ = steer;
+    telemetry_throttle_ = throttle;
+    telemetry_brake_ = brake;
+    if (changed && visible) {
+        telemetry_dirty_ = true;
+    }
+}
+
 void GlesBridge::DestroyOverlay() {
     if (overlay_tex_) { glDeleteTextures(1, &overlay_tex_); overlay_tex_ = 0; }
+    if (telemetry_tex_) { glDeleteTextures(1, &telemetry_tex_); telemetry_tex_ = 0; }
     if (overlay_prog_) { glDeleteProgram(overlay_prog_); overlay_prog_ = 0; }
     if (overlay_vbo_) { glDeleteBuffers(1, &overlay_vbo_); overlay_vbo_ = 0; }
     overlay_tex_w_ = 0;
     overlay_tex_h_ = 0;
     overlay_last_scale_ = 0;
+    telemetry_tex_w_ = 0;
+    telemetry_tex_h_ = 0;
+    telemetry_last_scale_ = 0;
 }
 
 namespace {
@@ -1367,10 +1388,74 @@ void RasterizeOverlayPill(const std::string& text, int scale,
     }
 }
 
+void RasterizeTelemetryPill(float steer, float throttle, float brake, int scale,
+                            std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) {
+    out_w = 96 * scale;
+    out_h = 22 * scale;
+    out_rgba.assign(static_cast<size_t>(out_w) * out_h * 4, 0);
+
+    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x < 0 || y < 0 || x >= out_w || y >= out_h) return;
+        uint8_t* p = out_rgba.data() + (static_cast<size_t>(y) * out_w + x) * 4;
+        p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+    };
+    auto fill_rect = [&](int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        for (int y = std::max(0, y0); y < std::min(out_h, y1); ++y) {
+            for (int x = std::max(0, x0); x < std::min(out_w, x1); ++x) {
+                set_px(x, y, r, g, b, a);
+            }
+        }
+    };
+
+    const int radius = std::min(6 * scale / 2, out_h / 3);
+    for (int y = 0; y < out_h; ++y) {
+        for (int x = 0; x < out_w; ++x) {
+            int dx = 0, dy = 0;
+            if (x < radius) dx = radius - x;
+            else if (x >= out_w - radius) dx = x - (out_w - 1 - radius);
+            if (y < radius) dy = radius - y;
+            else if (y >= out_h - radius) dy = y - (out_h - 1 - radius);
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > radius * radius) continue;
+            const bool border = (x == 0 || y == 0 || x == out_w - 1 || y == out_h - 1 ||
+                                 (dx > 0 && dy > 0 && d2 >= (radius - 1) * (radius - 1)));
+            if (border) set_px(x, y, 255, 255, 255, 48);
+            else set_px(x, y, 10, 14, 22, 204);
+        }
+    }
+
+    // Horizontal center-zero steering bar.
+    const int sx0 = 8 * scale, sx1 = 64 * scale;
+    const int sy0 = 7 * scale, sy1 = 15 * scale;
+    const int scx = (sx0 + sx1) / 2;
+    fill_rect(sx0, sy0, sx1, sy1, 255, 255, 255, 34);
+    const int steer_px = static_cast<int>(std::lround(std::clamp(steer, -1.0f, 1.0f) * static_cast<float>(scx - sx0)));
+    if (steer_px > 0) {
+        fill_rect(scx, sy0, scx + steer_px, sy1, 56, 189, 248, 255);
+    } else if (steer_px < 0) {
+        fill_rect(scx + steer_px, sy0, scx, sy1, 56, 189, 248, 255);
+    }
+    fill_rect(scx - std::max(1, scale / 2), sy0 - scale, scx + std::max(1, scale / 2), sy1 + scale, 244, 248, 255, 220);
+
+    // Vertical brake (red) and throttle (green) pedal bars filling bottom-up.
+    const int py0 = 4 * scale, py1 = 18 * scale;
+    const int ph = py1 - py0;
+    const int bx0 = 71 * scale, bx1 = 78 * scale;
+    const int tx0 = 82 * scale, tx1 = 89 * scale;
+    fill_rect(bx0, py0, bx1, py1, 255, 255, 255, 34);
+    fill_rect(tx0, py0, tx1, py1, 255, 255, 255, 34);
+
+    const int bh = static_cast<int>(std::lround(std::clamp(brake, 0.0f, 1.0f) * static_cast<float>(ph)));
+    if (bh > 0) fill_rect(bx0, py1 - bh, bx1, py1, 239, 68, 68, 255);
+
+    const int th = static_cast<int>(std::lround(std::clamp(throttle, 0.0f, 1.0f) * static_cast<float>(ph)));
+    if (th > 0) fill_rect(tx0, py1 - th, tx1, py1, 34, 197, 94, 255);
+}
+
 } // namespace
 
 void GlesBridge::DrawOverlayToBackbuffer() {
-    if (!context_ || overlay_text_.empty()) return;
+    if (!context_ || (overlay_text_.empty() && !telemetry_visible_)) return;
 
     RECT client_rc{};
     if (hwnd_ && GetClientRect(hwnd_, &client_rc)) {
@@ -1386,6 +1471,9 @@ void GlesBridge::DrawOverlayToBackbuffer() {
     const int scale = (window_h_ >= 1440) ? 3 : 2;
     if (scale != overlay_last_scale_) {
         overlay_dirty_ = true;
+    }
+    if (scale != telemetry_last_scale_) {
+        telemetry_dirty_ = true;
     }
 
     static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
@@ -1463,36 +1551,64 @@ void GlesBridge::DrawOverlayToBackbuffer() {
         glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
     }
 
-    if (!overlay_tex_) {
-        glGenTextures(1, &overlay_tex_);
-        glBindTexture(GL_TEXTURE_2D, overlay_tex_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        overlay_dirty_ = true;
-    }
-
-    if (overlay_dirty_) {
-        std::vector<uint8_t> rgba;
-        int tw = 0, th = 0;
-        RasterizeOverlayPill(overlay_text_, scale, rgba, tw, th);
-        overlay_tex_w_ = tw;
-        overlay_tex_h_ = th;
-        overlay_last_scale_ = scale;
-        overlay_dirty_ = false;
-        if (tw > 0 && th > 0) {
+    if (!overlay_text_.empty()) {
+        if (!overlay_tex_) {
+            glGenTextures(1, &overlay_tex_);
             glBindTexture(GL_TEXTURE_2D, overlay_tex_);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-            glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            overlay_dirty_ = true;
+        }
+        if (overlay_dirty_) {
+            std::vector<uint8_t> rgba;
+            int tw = 0, th = 0;
+            RasterizeOverlayPill(overlay_text_, scale, rgba, tw, th);
+            overlay_tex_w_ = tw;
+            overlay_tex_h_ = th;
+            overlay_last_scale_ = scale;
+            overlay_dirty_ = false;
+            if (tw > 0 && th > 0) {
+                glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+            }
         }
     }
 
-    if (overlay_tex_w_ > 0 && overlay_tex_h_ > 0) {
+    if (telemetry_visible_) {
+        if (!telemetry_tex_) {
+            glGenTextures(1, &telemetry_tex_);
+            glBindTexture(GL_TEXTURE_2D, telemetry_tex_);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            telemetry_dirty_ = true;
+        }
+        if (telemetry_dirty_) {
+            std::vector<uint8_t> rgba;
+            int tw = 0, th = 0;
+            RasterizeTelemetryPill(telemetry_steer_, telemetry_throttle_, telemetry_brake_, scale, rgba, tw, th);
+            telemetry_tex_w_ = tw;
+            telemetry_tex_h_ = th;
+            telemetry_last_scale_ = scale;
+            telemetry_dirty_ = false;
+            if (tw > 0 && th > 0) {
+                glBindTexture(GL_TEXTURE_2D, telemetry_tex_);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+            }
+        }
+    }
+
+    const bool draw_text = !overlay_text_.empty() && overlay_tex_w_ > 0 && overlay_tex_h_ > 0;
+    const bool draw_tel = telemetry_visible_ && telemetry_tex_w_ > 0 && telemetry_tex_h_ > 0;
+    if (draw_text || draw_tel) {
         const int margin = (scale >= 3) ? 18 : 12;
-        const int vp_x = margin;
-        const int vp_y = std::max(0, window_h_ - margin - overlay_tex_h_);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
@@ -1503,14 +1619,26 @@ void GlesBridge::DrawOverlayToBackbuffer() {
         glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-        glViewport(vp_x, vp_y, overlay_tex_w_, overlay_tex_h_);
         glUseProgram(overlay_prog_);
-        glBindTexture(GL_TEXTURE_2D, overlay_tex_);
         glUniform1i(glGetUniformLocation(overlay_prog_, "uTex"), 0);
         glBindBuffer(GL_ARRAY_BUFFER, overlay_vbo_);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        if (draw_text) {
+            const int vp_x = margin;
+            const int vp_y = std::max(0, window_h_ - margin - overlay_tex_h_);
+            glViewport(vp_x, vp_y, overlay_tex_w_, overlay_tex_h_);
+            glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        if (draw_tel) {
+            const int vp_x = std::max(0, (window_w_ - telemetry_tex_w_) / 2);
+            const int vp_y = margin;
+            glViewport(vp_x, vp_y, telemetry_tex_w_, telemetry_tex_h_);
+            glBindTexture(GL_TEXTURE_2D, telemetry_tex_);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_va0_buf));
@@ -1541,7 +1669,7 @@ void GlesBridge::SwapBuffers() {
     if (scale_fbo_) {
         BlitScaleFboToBackbuffer();
     }
-    if (!overlay_text_.empty()) {
+    if (!overlay_text_.empty() || telemetry_visible_) {
         DrawOverlayToBackbuffer();
     }
     eglSwapBuffers(static_cast<EGLDisplay>(display_), static_cast<EGLSurface>(surface_));
@@ -1561,7 +1689,7 @@ bool GlesBridge::ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int&
         if (scale_fbo_) {
             BlitScaleFboToBackbuffer();
         }
-        if (include_overlay && !overlay_text_.empty()) {
+        if (include_overlay && (!overlay_text_.empty() || telemetry_visible_)) {
             DrawOverlayToBackbuffer();
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);

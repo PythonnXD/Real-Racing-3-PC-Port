@@ -1055,6 +1055,7 @@ int main(int argc, char** argv) {
     ScreenshotWorker screenshot_worker;
     bool pending_screenshot = false;
     bool show_fps_overlay = cfg.show_fps_overlay;
+    bool show_input_telemetry = cfg.show_input_telemetry;
     double overlay_ring[120] = {};
     size_t overlay_ring_n = 0;
     size_t overlay_ring_idx = 0;
@@ -1267,15 +1268,19 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
-                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F9 &&
-                       e.key.keysym.sym != SDLK_F10 && e.key.keysym.sym != SDLK_F11 &&
-                       e.key.keysym.sym != SDLK_F12) {
+                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F4 &&
+                       e.key.keysym.sym != SDLK_F9 && e.key.keysym.sym != SDLK_F10 &&
+                       e.key.keysym.sym != SDLK_F11 && e.key.keysym.sym != SDLK_F12) {
                 firemint.OnTextKeyDown(e.key.keysym.sym, e.key.keysym.mod);
             } else if (e.type == SDL_KEYUP && firemint.IsTextInputActive()) {
                 // Swallow key releases while typing in an in-game text box
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F3) {
                 show_fps_overlay = !show_fps_overlay;
                 refresh_fps_overlay(true);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F4) {
+                show_input_telemetry = !show_input_telemetry;
+                if (!show_input_telemetry) gles.SetInputTelemetry(false, 0.0f, 0.0f, 0.0f);
+                show_overlay_toast(show_input_telemetry ? "Input telemetry on" : "Input telemetry off", 1.8);
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && race_hud_hook.addr) {
                 hide_race_hud = !hide_race_hud;
                 apply_race_hud_visibility();
@@ -1681,6 +1686,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (show_input_telemetry) {
+            float tel_steer = 0.0f, tel_throttle = 0.0f, tel_brake = 0.0f;
+            input.CurrentTelemetry(tel_steer, tel_throttle, tel_brake);
+            gles.SetInputTelemetry(true, tel_steer, tel_throttle, tel_brake);
+        }
+
         gles.SwapBuffers();
 
         auto frame_end = std::chrono::steady_clock::now();
@@ -1719,7 +1730,7 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F9:HUD F10:Mode F11:FS F12:Shot",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F4:Input F9:HUD F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
                           fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");

@@ -396,6 +396,8 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
             else if (key == "steer_ramp_rate") cfg.steer_ramp_rate = std::clamp(std::stof(val), 0.5f, 20.0f);
             else if (key == "steer_return_rate") cfg.steer_return_rate = std::clamp(std::stof(val), 0.5f, 30.0f);
+            else if (key == "smooth_pedals") cfg.smooth_pedals = ParseBool(val);
+            else if (key == "show_input_telemetry") cfg.show_input_telemetry = ParseBool(val);
             else if (key == "mouse_wheel_scroll") cfg.mouse_wheel_scroll = ParseBool(val);
             else if (key == "mouse_steering") cfg.mouse_steering = ParseBool(val);
             else if (key == "mouse_steer_sensitivity") cfg.mouse_steer_sensitivity = std::clamp(std::stof(val), 0.2f, 3.0f);
@@ -494,6 +496,8 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "android_tv_mode=" << (cfg.android_tv_mode ? "true" : "false") << "\n"
         << "steer_ramp_rate=" << cfg.steer_ramp_rate << "\n"
         << "steer_return_rate=" << cfg.steer_return_rate << "\n"
+        << "smooth_pedals=" << (cfg.smooth_pedals ? "true" : "false") << "\n"
+        << "show_input_telemetry=" << (cfg.show_input_telemetry ? "true" : "false") << "\n"
         << "mouse_wheel_scroll=" << (cfg.mouse_wheel_scroll ? "true" : "false") << "\n"
         << "mouse_steering=" << (cfg.mouse_steering ? "true" : "false") << "\n"
         << "mouse_steer_sensitivity=" << cfg.mouse_steer_sensitivity << "\n"

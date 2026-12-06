@@ -48,6 +48,9 @@ public:
     void SetOverlayText(const std::string& text);
     const std::string& OverlayText() const { return overlay_text_; }
 
+    // Controls the bottom-center steering/throttle/brake telemetry pill (F4).
+    void SetInputTelemetry(bool visible, float steer, float throttle, float brake);
+
     // Registers all 142 static GLES2 + 3 EGL symbols into ElfLoader.
     void RegisterSymbols(ElfLoader& loader);
 
@@ -130,6 +133,15 @@ private:
     int overlay_last_scale_ = 0;
     std::string overlay_text_;
     bool overlay_dirty_ = false;
+    uint32_t telemetry_tex_ = 0;
+    int telemetry_tex_w_ = 0;
+    int telemetry_tex_h_ = 0;
+    int telemetry_last_scale_ = 0;
+    bool telemetry_visible_ = false;
+    bool telemetry_dirty_ = false;
+    float telemetry_steer_ = 0.0f;
+    float telemetry_throttle_ = 0.0f;
+    float telemetry_brake_ = 0.0f;
 
     std::string gl_vendor_;
     std::string gl_renderer_;

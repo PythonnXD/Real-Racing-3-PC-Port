@@ -52,6 +52,8 @@ struct PcConfig {
     bool android_tv_mode = false;
     float steer_ramp_rate = 4.5f;
     float steer_return_rate = 7.0f;
+    bool smooth_pedals = false;
+    bool show_input_telemetry = false;
     bool mouse_wheel_scroll = true;
     bool mouse_steering = false;
     float mouse_steer_sensitivity = 1.0f;

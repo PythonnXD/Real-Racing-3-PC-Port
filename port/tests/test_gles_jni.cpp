@@ -132,6 +132,23 @@ void test_angle_and_guest_gl() {
     const size_t corner = (static_cast<size_t>(22) * rw + 28) * 4;
     CHECK(rgba[corner + 0] == 0 && rgba[corner + 1] == 255 && rgba[corner + 2] == 0);
 
+    // Bottom-center input telemetry pill: cyan steering bar + red brake + green throttle.
+    gles.SetInputTelemetry(true, 0.75f, 1.0f, 0.50f);
+    CHECK(gles.ReadPixelsRgba(rgba, rw, rh, true, true));
+    int cyan_px = 0, red_px = 0, tel_dark_px = 0;
+    for (int y = rh - 64; y < rh - 8; ++y) {
+        for (int x = 40; x < rw - 40; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * rw + x) * 4;
+            if (rgba[idx + 2] > 200 && rgba[idx + 1] > 150 && rgba[idx + 0] < 100) ++cyan_px;
+            if (rgba[idx + 0] > 200 && rgba[idx + 1] < 100 && rgba[idx + 2] < 100) ++red_px;
+            if (rgba[idx + 0] < 40 && rgba[idx + 1] < 80 && rgba[idx + 2] < 60) ++tel_dark_px;
+        }
+    }
+    CHECK(cyan_px > 200);
+    CHECK(red_px > 60);
+    CHECK(tel_dark_px > 800);
+    gles.SetInputTelemetry(false, 0.0f, 0.0f, 0.0f);
+
     std::printf("  [PASS] test_angle_and_guest_gl (renderer='%s', aniso=%.0fx, clear_px=(%u,%u,%u), overlay_bg=%d, overlay_glyph=%d)\n",
                 renderer.c_str(), gles.AppliedAnisotropy(), rgba[mid], rgba[mid + 1], rgba[mid + 2],
                 dark_bg_px, bright_glyph_px);
