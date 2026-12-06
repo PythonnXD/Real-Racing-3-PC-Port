@@ -789,9 +789,9 @@ int main(int argc, char** argv) {
 
     // Scan libRealRacing3.so for patch sites so stock, modded, and older builds work without fixed offsets.
     const Rr3PatchSites patches = DiscoverRr3PatchSites(*mod_rr3);
-    if (cfg.unlock_menu_fps && patches.menu_usleep_lo && patches.menu_usleep_hi) {
-        bionic.SetSkipMenuUsleep(true);
+    if (patches.menu_usleep_lo && patches.menu_usleep_hi) {
         bionic.SetMenuUsleepRange(patches.menu_usleep_lo, patches.menu_usleep_hi);
+        bionic.SetSkipMenuUsleep(cfg.unlock_menu_fps);
     }
     int camera_fov = std::clamp(cfg.camera_fov, 70, 150);
     if (patches.race_fov_tanf_lo && patches.race_fov_tanf_hi) {
@@ -1035,14 +1035,12 @@ int main(int argc, char** argv) {
 
     std::fprintf(stdout, "[RR3] Entering render loop...\n");
     DiscordRpcClient discord_rpc;
+    Rr3PresenceState rpc_state = Rr3PresenceState::Menus;
+    std::string rpc_track;
+    uint64_t prev_race_cam_hits = bionic.RaceCamHitCount();
+    uint64_t prev_menu_usleep_hits = bionic.MenuUsleepHitCount();
     if (cfg.discord_rpc) {
-        DiscordActivity act_rpc;
-        act_rpc.details = "Real Racing 3 PC Port by paithon_xd";
-        act_rpc.large_image = kDefaultDiscordIconUrl;
-        act_rpc.large_text = "Real Racing 3 PC Port by paithon_xd";
-        act_rpc.button_label = "GitHub Repo";
-        act_rpc.button_url = kGithubRepoUrl;
-        discord_rpc.Start(cfg.discord_app_id, act_rpc);
+        discord_rpc.Start(cfg.discord_app_id, BuildRr3DiscordActivity(rpc_state, ""));
     }
     bool running = true;
     bool mouse_down = false;
@@ -1735,6 +1733,33 @@ int main(int argc, char** argv) {
                           fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
+            if (cfg.discord_rpc) {
+                const uint64_t cur_race_hits = bionic.RaceCamHitCount();
+                const uint64_t cur_menu_hits = bionic.MenuUsleepHitCount();
+                const bool race_active = (cur_race_hits != prev_race_cam_hits);
+                const bool menu_active = (cur_menu_hits != prev_menu_usleep_hits);
+                prev_race_cam_hits = cur_race_hits;
+                prev_menu_usleep_hits = cur_menu_hits;
+
+                const std::string scene = vfs.LastTrackScene();
+                Rr3PresenceState next_state = rpc_state;
+                if (race_active) {
+                    next_state = Rr3PresenceState::Racing;
+                } else if (scene == "garage") {
+                    next_state = Rr3PresenceState::Garage;
+                } else if (menu_active || scene == "menu") {
+                    next_state = Rr3PresenceState::Menus;
+                }
+                const std::string next_track =
+                    (next_state == Rr3PresenceState::Racing) ? vfs.LastRaceTrackSlug() : std::string();
+                if (next_state != rpc_state || next_track != rpc_track) {
+                    const bool reset_timer = (next_state == Rr3PresenceState::Racing) &&
+                                             (rpc_state != Rr3PresenceState::Racing || next_track != rpc_track);
+                    rpc_state = next_state;
+                    rpc_track = next_track;
+                    discord_rpc.UpdateActivity(BuildRr3DiscordActivity(rpc_state, rpc_track), reset_timer);
+                }
+            }
             if (IsVerboseLogging()) {
                 std::fprintf(stdout, "[RR3] t=%.1fs frame=%d fps=%.1f drawCalls=%llu\n",
                              elapsed_total, frame, fps, static_cast<unsigned long long>(gles.DrawCallCount()));

@@ -2407,13 +2407,16 @@ void BionicRuntime::RegisterAll() {
         const float x = c.GetS(0);
         float out = std::tanf(x);
         const int fov_deg = race_fov_deg_.load(std::memory_order_relaxed);
-        if (fov_deg != 90 && race_fov_tanf_lo_ != 0) {
+        if (race_fov_tanf_lo_ != 0) {
             const uint64_t lr = c.GetLR() & ~1ULL;
             if (lr >= race_fov_tanf_lo_ && lr <= race_fov_tanf_hi_) {
-                // Scale frustum tangent by tan(fov/2) / tan(45 deg) so 90 = stock and 70..150 matches FPS FOV.
-                const float clamped_deg = static_cast<float>(std::clamp(fov_deg, 70, 150));
-                const float tan_scale = std::tanf(clamped_deg * (3.1415926535f / 360.0f));
-                out = std::clamp(out * tan_scale, 0.10f, 5.0f);
+                race_cam_hits_.fetch_add(1, std::memory_order_relaxed);
+                if (fov_deg != 90) {
+                    // Scale frustum tangent by tan(fov/2) / tan(45 deg) so 90 = stock and 70..150 matches FPS FOV.
+                    const float clamped_deg = static_cast<float>(std::clamp(fov_deg, 70, 150));
+                    const float tan_scale = std::tanf(clamped_deg * (3.1415926535f / 360.0f));
+                    out = std::clamp(out * tan_scale, 0.10f, 5.0f);
+                }
             }
         }
         c.SetS(0, out);
@@ -3170,9 +3173,12 @@ void BionicRuntime::RegisterAll() {
     fn("usleep", [this](CpuContext& c) {
         uint32_t us = c.GetW(0);
         uint64_t lr = c.GetLR();
-        if (skip_menu_usleep_ && lr >= menu_usleep_lo_ && lr < menu_usleep_hi_) {
-            c.SetW(0, 0);
-            return;
+        if (menu_usleep_lo_ != 0 && lr >= menu_usleep_lo_ && lr < menu_usleep_hi_) {
+            menu_usleep_hits_.fetch_add(1, std::memory_order_relaxed);
+            if (skip_menu_usleep_) {
+                c.SetW(0, 0);
+                return;
+            }
         }
         if (us >= 1000) Sleep(us / 1000);
         else if (us > 0) std::this_thread::yield();

@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,8 +41,13 @@ public:
     const std::filesystem::path& ReadonlyFilesDir() const { return readonly_files_dir_; }
     const std::filesystem::path& UserdataDir() const { return userdata_dir_; }
 
+    // Last track folder and scene kind ("menu", "garage", "race") seen under .depot/tracks/.
+    std::string LastRaceTrackSlug() const;
+    std::string LastTrackScene() const;
+
 private:
     bool StripToRelative(std::string_view android_path, std::string& out_rel) const;
+    void ObserveTrackPath(std::string_view rel) const;
 
     std::filesystem::path readonly_files_dir_;
     std::filesystem::path userdata_dir_;
@@ -49,4 +55,7 @@ private:
     std::filesystem::path apk_path_;
     std::string preferred_gui_tier_;
     QualityPreset quality_preset_ = QualityPreset::Ultra;
+    mutable std::mutex scene_mtx_;
+    mutable std::string last_race_track_;
+    mutable std::string last_track_scene_;
 };

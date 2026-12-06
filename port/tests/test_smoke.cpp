@@ -104,6 +104,22 @@ int main(int, char**) {
     std::memcpy(&flen, frame.data() + 4, 4);
     assert(fop == 1 && flen == body.size() && frame.size() == 8 + body.size());
 
+    // Dynamic Discord Rich Presence track formatting & state transitions
+    assert(FormatRr3TrackName("lemans") == "Le Mans");
+    assert(FormatRr3TrackName("Spa") == "Spa-Francorchamps");
+    assert(FormatRr3TrackName("Laguna_Seca") == "Laguna Seca");
+    assert(FormatRr3TrackName("Nuerburgring") == "Nurburgring");
+    assert(FormatRr3TrackName("Bathurst") == "Mount Panorama");
+    assert(FormatRr3TrackName("custom_street_circuit") == "Custom Street Circuit");
+    auto act_menu = BuildRr3DiscordActivity(Rr3PresenceState::Menus, "Monza");
+    assert(act_menu.state == "In Menus");
+    auto act_garage = BuildRr3DiscordActivity(Rr3PresenceState::Garage, "Monza");
+    assert(act_garage.state == "In the Garage");
+    auto act_race = BuildRr3DiscordActivity(Rr3PresenceState::Racing, "Spa");
+    assert(act_race.state == "Racing at Spa-Francorchamps");
+    auto act_race_generic = BuildRr3DiscordActivity(Rr3PresenceState::Racing, "");
+    assert(act_race_generic.state == "In a Race");
+
     std::printf("test_smoke PASS (SDL %d.%d.%d, zlib %s, Dynarmic 19+23=%llu, Discord IPC OK)\n",
                 ver.major, ver.minor, ver.patch, zlibVersion(), static_cast<unsigned long long>(res));
     return 0;

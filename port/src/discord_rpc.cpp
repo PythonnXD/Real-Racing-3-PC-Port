@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -168,6 +170,83 @@ std::vector<uint8_t> EncodeDiscordIpcFrame(uint32_t opcode, const std::string& p
     return out;
 }
 
+std::string FormatRr3TrackName(const std::string& slug) {
+    if (slug.empty()) return {};
+    std::string low = slug;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    static const std::pair<const char*, const char*> kKnown[] = {
+        {"lemans",                 "Le Mans"},
+        {"spa",                    "Spa-Francorchamps"},
+        {"nuerburgring",           "Nurburgring"},
+        {"nurburgring",            "Nurburgring"},
+        {"bathurst",               "Mount Panorama"},
+        {"leipzig",                "Porsche Test Track"},
+        {"monza",                  "Monza"},
+        {"suzuka",                 "Suzuka Circuit"},
+        {"laguna_seca",            "Laguna Seca"},
+        {"brands_hatch",           "Brands Hatch"},
+        {"circuit_de_catalunya",   "Circuit de Catalunya"},
+        {"dubai_autodrome",        "Dubai Autodrome"},
+        {"hockenheim",             "Hockenheimring"},
+        {"indianapolis",           "Indianapolis"},
+        {"melbourne",              "Melbourne"},
+        {"richmond",               "Richmond"},
+        {"silverstone",            "Silverstone"},
+        {"yas_marina",             "Yas Marina"},
+        {"red_bull_ring",          "Red Bull Ring"},
+        {"cota",                   "Circuit of the Americas"},
+        {"circuit_of_the_americas","Circuit of the Americas"},
+        {"daytona",                "Daytona"},
+        {"monaco",                 "Monaco"},
+        {"singapore",              "Marina Bay"},
+        {"interlagos",             "Interlagos"},
+        {"tutorial",               "Tutorial"},
+    };
+    for (const auto& [k, v] : kKnown) {
+        if (low == k) return v;
+    }
+
+    std::string out;
+    out.reserve(slug.size());
+    bool cap_next = true;
+    for (unsigned char c : slug) {
+        if (c == '_' || c == '-') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            cap_next = true;
+        } else {
+            out.push_back(static_cast<char>(cap_next ? std::toupper(c) : std::tolower(c)));
+            cap_next = false;
+        }
+    }
+    return out;
+}
+
+DiscordActivity BuildRr3DiscordActivity(Rr3PresenceState mode, const std::string& track_slug) {
+    DiscordActivity act;
+    act.details = "Real Racing 3 PC Port by paithon_xd";
+    act.large_image = kDefaultDiscordIconUrl;
+    act.large_text = "Real Racing 3 PC Port by paithon_xd";
+    act.button_label = "GitHub Repo";
+    act.button_url = kGithubRepoUrl;
+    switch (mode) {
+        case Rr3PresenceState::Garage:
+            act.state = "In the Garage";
+            break;
+        case Rr3PresenceState::Racing: {
+            const std::string track = FormatRr3TrackName(track_slug);
+            act.state = track.empty() ? "In a Race" : ("Racing at " + track);
+            break;
+        }
+        case Rr3PresenceState::Menus:
+        default:
+            act.state = "In Menus";
+            break;
+    }
+    return act;
+}
+
 DiscordRpcClient::~DiscordRpcClient() {
     Shutdown();
 }
@@ -175,18 +254,40 @@ DiscordRpcClient::~DiscordRpcClient() {
 void DiscordRpcClient::Start(const std::string& app_id, const DiscordActivity& activity) {
     Shutdown();
     app_id_ = app_id.empty() ? std::string(kDefaultDiscordAppId) : app_id;
-    activity_ = activity;
+    {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        activity_ = activity;
+        start_epoch_ = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+        activity_ver_ = 1;
+    }
     if (app_id_.empty()) {
         if (IsVerboseLogging()) {
             std::fprintf(stdout, "[DISCORD] Rich Presence skipped (no discord_app_id configured).\n");
         }
         return;
     }
-    start_epoch_ = std::chrono::duration_cast<std::chrono::seconds>(
-                       std::chrono::system_clock::now().time_since_epoch())
-                       .count();
     stop_.store(false, std::memory_order_release);
     worker_ = std::thread([this]() { WorkerLoop(); });
+}
+
+void DiscordRpcClient::UpdateActivity(const DiscordActivity& activity, bool reset_timer) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    const bool same = (activity.details == activity_.details &&
+                       activity.state == activity_.state &&
+                       activity.large_image == activity_.large_image &&
+                       activity.large_text == activity_.large_text &&
+                       activity.button_label == activity_.button_label &&
+                       activity.button_url == activity_.button_url);
+    if (same && !reset_timer) return;
+    activity_ = activity;
+    if (reset_timer || start_epoch_ == 0) {
+        start_epoch_ = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    }
+    ++activity_ver_;
 }
 
 void DiscordRpcClient::Shutdown() {
@@ -216,11 +317,31 @@ void DiscordRpcClient::WorkerLoop() {
             ok = ReadIpcFrame(pipe, op, resp, stop_, 5000) && op == kIpcOpFrame;
         }
 
-        if (ok) {
+        uint64_t sent_ver = 0;
+        auto last_send = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+        auto send_latest_activity = [&]() -> bool {
+            DiscordActivity snap;
+            int64_t epoch = 0;
+            uint64_t ver = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                snap = activity_;
+                epoch = start_epoch_;
+                ver = activity_ver_;
+            }
             std::string nonce = "rr3-" + std::to_string(pid) + "-" + std::to_string(nonce_seq++);
             auto act_frame = EncodeDiscordIpcFrame(
-                kIpcOpFrame, BuildDiscordSetActivityJson(pid, nonce, start_epoch_, activity_));
-            ok = WriteAllPipe(pipe, act_frame.data(), act_frame.size());
+                kIpcOpFrame, BuildDiscordSetActivityJson(pid, nonce, epoch, snap));
+            if (!WriteAllPipe(pipe, act_frame.data(), act_frame.size())) {
+                return false;
+            }
+            sent_ver = ver;
+            last_send = std::chrono::steady_clock::now();
+            return true;
+        };
+
+        if (ok) {
+            ok = send_latest_activity();
             if (ok && IsVerboseLogging()) {
                 std::fprintf(stdout, "[DISCORD] Rich Presence connected (app_id=%s)\n", app_id_.c_str());
             }
@@ -228,8 +349,18 @@ void DiscordRpcClient::WorkerLoop() {
             std::fprintf(stderr, "[DISCORD] Handshake failed (op=%u): %s\n", op, resp.c_str());
         }
 
-        // Keep session alive, respond to Discord pings, and exit immediately on Shutdown().
+        // Keep session alive, push live activity updates, respond to pings, and exit on Shutdown().
         while (ok && !stop_.load(std::memory_order_acquire)) {
+            uint64_t cur_ver = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                cur_ver = activity_ver_;
+            }
+            if (cur_ver != sent_ver &&
+                std::chrono::steady_clock::now() - last_send >= std::chrono::milliseconds(1500)) {
+                if (!send_latest_activity()) break;
+            }
+
             DWORD avail = 0;
             if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
                 break; // Discord closed or restarted

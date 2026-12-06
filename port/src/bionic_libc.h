@@ -99,6 +99,10 @@ public:
     void SetRaceFovDegrees(int fov_deg) { race_fov_deg_.store(fov_deg, std::memory_order_relaxed); }
     int RaceFovDegrees() const { return race_fov_deg_.load(std::memory_order_relaxed); }
 
+    // Monotonic call counters used to detect live Menus vs Racing state across all RR3 versions.
+    uint64_t RaceCamHitCount() const { return race_cam_hits_.load(std::memory_order_relaxed); }
+    uint64_t MenuUsleepHitCount() const { return menu_usleep_hits_.load(std::memory_order_relaxed); }
+
     // Enables or disables real Winsock2 POSIX socket bridging (false = strict offline mode).
     void SetOnlineMode(bool enabled);
     bool IsOnlineMode() const { return online_mode_; }
@@ -121,5 +125,7 @@ private:
     uint64_t race_fov_tanf_lo_ = 0;
     uint64_t race_fov_tanf_hi_ = 0;
     std::atomic<int> race_fov_deg_{90};
+    std::atomic<uint64_t> race_cam_hits_{0};
+    std::atomic<uint64_t> menu_usleep_hits_{0};
     uint8_t* data_page_ = nullptr;
 };

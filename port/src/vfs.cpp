@@ -140,6 +140,7 @@ std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) con
 
     std::string rel;
     if (StripToRelative(p, rel)) {
+        ObserveTrackPath(rel);
         std::error_code ec;
         auto overlay = userdata_dir_ / std::filesystem::path(rel);
         if (std::filesystem::exists(overlay, ec)) {
@@ -198,6 +199,7 @@ std::vector<std::filesystem::path> LayeredVfs::ResolveReadDirs(std::string_view 
     std::string p = NormalizeSlashes(android_path);
     std::string rel;
     if (StripToRelative(p, rel)) {
+        ObserveTrackPath(rel);
         auto overlay = userdata_dir_ / std::filesystem::path(rel);
         std::error_code ec;
         if (std::filesystem::is_directory(overlay, ec)) dirs.push_back(overlay);
@@ -268,4 +270,40 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
     }
     // Strictly refuse writes anywhere outside userdata_dir_ (protects com.ea.games.r3_row and RR3 14.0.1.apk).
     return {};
+}
+
+void LayeredVfs::ObserveTrackPath(std::string_view rel) const {
+    static constexpr std::string_view kPrefix = ".depot/tracks/";
+    if (rel.size() <= kPrefix.size() || rel.compare(0, kPrefix.size(), kPrefix) != 0) {
+        return;
+    }
+    const size_t start = kPrefix.size();
+    const size_t slash = rel.find('/', start);
+    const std::string slug = std::string(rel.substr(start, slash == std::string_view::npos ? rel.size() - start : slash - start));
+    if (slug.empty()) return;
+
+    std::string low = slug;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "common") return;
+
+    std::lock_guard<std::mutex> lk(scene_mtx_);
+    if (low == "menu") {
+        last_track_scene_ = "menu";
+    } else if (low == "garage_customization") {
+        last_track_scene_ = "garage";
+    } else {
+        last_race_track_ = slug;
+        last_track_scene_ = "race";
+    }
+}
+
+std::string LayeredVfs::LastRaceTrackSlug() const {
+    std::lock_guard<std::mutex> lk(scene_mtx_);
+    return last_race_track_;
+}
+
+std::string LayeredVfs::LastTrackScene() const {
+    std::lock_guard<std::mutex> lk(scene_mtx_);
+    return last_track_scene_;
 }

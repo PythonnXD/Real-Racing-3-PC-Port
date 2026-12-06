@@ -70,6 +70,16 @@ void TestVfsReadOnlyIsolation() {
     // Subsequent read hits overlay
     CHECK(vfs.ResolveRead("/storage/rr3/doc/test_write.tmp") == wpath);
 
+    // Track & scene observer for Dynamic Discord Rich Presence
+    vfs.ResolveRead("/storage/rr3/.depot/tracks/Spa/layout.bin");
+    CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
+    vfs.ResolveRead("/storage/rr3/.depot/tracks/common/sky.pvr");
+    CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
+    vfs.ResolveRead("/storage/rr3/.depot/tracks/garage_customization/floor.pvr");
+    CHECK(vfs.LastTrackScene() == "garage" && vfs.LastRaceTrackSlug() == "Spa");
+    vfs.ResolveRead("/storage/rr3/.depot/tracks/Menu/bg.pvr");
+    CHECK(vfs.LastTrackScene() == "menu");
+
     std::filesystem::remove_all(tmp_ud);
     if (use_tmp_ro) std::filesystem::remove_all(tmp_ro);
     std::printf("  [PASS] test_vfs_read_only_isolation\n");
@@ -391,17 +401,21 @@ void TestAarch64StringMemStubsAndMergedDir() {
         std::memcpy(&out, &bits, 4);
         return out;
     };
-    // Outside range -> untouched tanf(0.5f)
+    // Outside range -> untouched tanf(0.5f) and hit count does not increment
+    const uint64_t hits_before = bionic.RaceCamHitCount();
     bionic.SetRaceFovTanfRange(fov_fn + 0x100, fov_fn + 0x120);
     bionic.SetRaceFovDegrees(120);
     CHECK(std::fabs(call_tanf_bits(0.5f) - std::tanf(0.5f)) < 1e-5f);
-    // Inside range -> 90 is stock (1.0x), 120 scales tangent by tan(60 deg)
+    CHECK(bionic.RaceCamHitCount() == hits_before);
+    // Inside range -> 90 is stock (1.0x) and still increments race_cam_hits for live RPC detection
     bionic.SetRaceFovTanfRange(fov_fn, fov_fn + 16);
     bionic.SetRaceFovDegrees(90);
     CHECK(std::fabs(call_tanf_bits(0.5f) - std::tanf(0.5f)) < 1e-5f);
+    CHECK(bionic.RaceCamHitCount() == hits_before + 1);
     bionic.SetRaceFovDegrees(120);
     const float expected_120 = std::tanf(0.5f) * std::tanf(120.0f * (3.1415926535f / 360.0f));
     CHECK(std::fabs(call_tanf_bits(0.5f) - expected_120) < 1e-5f);
+    CHECK(bionic.RaceCamHitCount() == hits_before + 2);
     // Extreme input clamps safely at 5.0 so frustum never explodes
     bionic.SetRaceFovDegrees(150);
     CHECK(std::fabs(call_tanf_bits(1.20f) - 5.0f) < 1e-5f);
