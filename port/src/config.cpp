@@ -276,6 +276,55 @@ const char* QualityPresetToAndroidStem(QualityPreset preset) {
     return "AndroidXtraHigh";
 }
 
+ScalingFilter ParseScalingFilter(const std::string& val, ScalingFilter fallback) {
+    std::string low = ToLower(Trim(val));
+    if (low == "bilinear" || low == "linear") return ScalingFilter::Bilinear;
+    if (low == "bicubic" || low == "cubic" || low == "catmull" || low == "catmull-rom") return ScalingFilter::Bicubic;
+    if (low == "lanczos" || low == "lanczos2" || low == "lanczos-2") return ScalingFilter::Lanczos;
+    if (low == "fsr" || low == "fsr1" || low == "fsr 1.0" || low == "easu") return ScalingFilter::Fsr;
+    if (low == "nearest" || low == "point" || low == "pixel") return ScalingFilter::Nearest;
+    return fallback;
+}
+
+const char* ScalingFilterToString(ScalingFilter filter) {
+    switch (filter) {
+        case ScalingFilter::Bilinear: return "bilinear";
+        case ScalingFilter::Bicubic:  return "bicubic";
+        case ScalingFilter::Lanczos:  return "lanczos";
+        case ScalingFilter::Fsr:      return "fsr";
+        case ScalingFilter::Nearest:  return "nearest";
+    }
+    return "bilinear";
+}
+
+const char* ScalingFilterToDisplayName(ScalingFilter filter) {
+    switch (filter) {
+        case ScalingFilter::Bilinear: return "Bilinear";
+        case ScalingFilter::Bicubic:  return "Bicubic";
+        case ScalingFilter::Lanczos:  return "Lanczos";
+        case ScalingFilter::Fsr:      return "FSR 1.0";
+        case ScalingFilter::Nearest:  return "Nearest";
+    }
+    return "Bilinear";
+}
+
+TonemapMode ParseTonemapMode(const std::string& val, TonemapMode fallback) {
+    std::string low = ToLower(Trim(val));
+    if (low == "off" || low == "none" || low == "0" || low == "false") return TonemapMode::Off;
+    if (low == "aces") return TonemapMode::Aces;
+    if (low == "filmic" || low == "uncharted2") return TonemapMode::Filmic;
+    return fallback;
+}
+
+const char* TonemapModeToString(TonemapMode mode) {
+    switch (mode) {
+        case TonemapMode::Off:    return "off";
+        case TonemapMode::Aces:   return "aces";
+        case TonemapMode::Filmic: return "filmic";
+    }
+    return "off";
+}
+
 WindowGeometry ComputeSafeWindowGeometry(WindowMode mode,
                                          int req_w, int req_h,
                                          int display_x, int display_y, int display_w, int display_h,
@@ -411,12 +460,18 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 cfg.camera_fov = std::clamp(std::stoi(val), 70, 150);
             } else if (key == "fxaa") {
                 cfg.fxaa = ParseBool(val);
+            } else if (key == "scaling_filter") {
+                cfg.scaling_filter = ParseScalingFilter(val, cfg.scaling_filter);
             } else if (key == "sharpen") {
                 cfg.sharpen = std::clamp(std::stof(val), 0.0f, 1.0f);
             } else if (key == "gamma") {
                 cfg.gamma = std::clamp(std::stof(val), 0.50f, 1.80f);
+            } else if (key == "contrast") {
+                cfg.contrast = std::clamp(std::stof(val), 0.50f, 1.50f);
             } else if (key == "vibrance") {
                 cfg.vibrance = std::clamp(std::stof(val), -0.50f, 1.0f);
+            } else if (key == "tonemap") {
+                cfg.tonemap = ParseTonemapMode(val, cfg.tonemap);
             } else if (key == "verbose_logs" || key == "verbose") {
                 cfg.verbose_logs = ParseBool(val);
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
@@ -529,9 +584,14 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "extended_draw_distance=" << (cfg.extended_draw_distance ? "true" : "false") << "\n"
         << "camera_fov=" << cfg.camera_fov << "\n"
         << "fxaa=" << (cfg.fxaa ? "true" : "false") << "\n"
+        << "# scaling_filter: bilinear | bicubic | lanczos | fsr | nearest\n"
+        << "scaling_filter=" << ScalingFilterToString(cfg.scaling_filter) << "\n"
         << "sharpen=" << cfg.sharpen << "\n"
         << "gamma=" << cfg.gamma << "\n"
+        << "contrast=" << cfg.contrast << "\n"
         << "vibrance=" << cfg.vibrance << "\n"
+        << "# tonemap: off | aces | filmic\n"
+        << "tonemap=" << TonemapModeToString(cfg.tonemap) << "\n"
         << "\n[logging]\n"
         << "# verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs\n"
         << "verbose_logs=" << (cfg.verbose_logs ? "true" : "false") << "\n"

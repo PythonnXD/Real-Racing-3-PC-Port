@@ -115,14 +115,22 @@ private:
     uint32_t scale_fbo_ = 0;
     uint32_t scale_color_tex_ = 0;
     uint32_t scale_depth_rb_ = 0;
+    uint32_t pp_fbo_ = 0;
+    uint32_t pp_color_tex_ = 0;
+    uint32_t fxaa_prog_ = 0;
+    int fxaa_u_tex_ = -1;
+    int fxaa_u_texel_ = -1;
     uint32_t blit_prog_ = 0;
     uint32_t blit_vbo_ = 0;
     int blit_u_tex_ = -1;
     int blit_u_texel_ = -1;
-    int blit_u_fxaa_ = -1;
+    int blit_u_src_size_ = -1;
+    int blit_u_scale_filter_ = -1;
     int blit_u_sharpen_ = -1;
     int blit_u_gamma_ = -1;
+    int blit_u_contrast_ = -1;
     int blit_u_vibrance_ = -1;
+    int blit_u_tonemap_ = -1;
 
     // Top-left FPS / status overlay resources
     uint32_t overlay_prog_ = 0;

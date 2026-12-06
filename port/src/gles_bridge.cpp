@@ -774,19 +774,25 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
         RebuildScaleFbo();
     }
 
-    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d%s%s)\n",
+    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d, filter=%s%s%s%s)\n",
                  major, minor, gl_vendor_.c_str(), gl_renderer_.c_str(), gl_version_.c_str(),
                  applied_anisotropy_, max_anisotropy_, scale, render_w_, render_h_,
+                 ScalingFilterToString(cfg_.scaling_filter),
                  cfg_.fxaa ? ", fxaa=on" : "",
-                 cfg_.sharpen > 0.001f ? ", cas=on" : "");
+                 cfg_.sharpen > 0.001f ? ", cas=on" : "",
+                 cfg_.tonemap != TonemapMode::Off ? (cfg_.tonemap == TonemapMode::Aces ? ", tm=aces" : ", tm=filmic") : "");
     return true;
 }
 
 bool GlesBridge::NeedsScaleFbo() const {
     const float scale = std::clamp(cfg_.render_scale, 0.25f, 4.0f);
     return fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f ||
-           cfg_.fxaa || cfg_.sharpen > 0.001f ||
-           std::fabs(cfg_.gamma - 1.0f) > 0.005f || std::fabs(cfg_.vibrance) > 0.005f;
+           cfg_.fxaa || cfg_.scaling_filter != ScalingFilter::Bilinear ||
+           cfg_.sharpen > 0.001f ||
+           std::fabs(cfg_.gamma - 1.0f) > 0.005f ||
+           std::fabs(cfg_.contrast - 1.0f) > 0.005f ||
+           std::fabs(cfg_.vibrance) > 0.005f ||
+           cfg_.tonemap != TonemapMode::Off;
 }
 
 void GlesBridge::Shutdown() {
@@ -812,14 +818,22 @@ void GlesBridge::DestroyScaleFbo() {
     if (scale_fbo_) { glDeleteFramebuffers(1, &scale_fbo_); scale_fbo_ = 0; }
     if (scale_color_tex_) { glDeleteTextures(1, &scale_color_tex_); scale_color_tex_ = 0; }
     if (scale_depth_rb_) { glDeleteRenderbuffers(1, &scale_depth_rb_); scale_depth_rb_ = 0; }
+    if (pp_fbo_) { glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0; }
+    if (pp_color_tex_) { glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0; }
+    if (fxaa_prog_) { glDeleteProgram(fxaa_prog_); fxaa_prog_ = 0; }
     if (blit_prog_) { glDeleteProgram(blit_prog_); blit_prog_ = 0; }
     if (blit_vbo_) { glDeleteBuffers(1, &blit_vbo_); blit_vbo_ = 0; }
+    fxaa_u_tex_ = -1;
+    fxaa_u_texel_ = -1;
     blit_u_tex_ = -1;
     blit_u_texel_ = -1;
-    blit_u_fxaa_ = -1;
+    blit_u_src_size_ = -1;
+    blit_u_scale_filter_ = -1;
     blit_u_sharpen_ = -1;
     blit_u_gamma_ = -1;
+    blit_u_contrast_ = -1;
     blit_u_vibrance_ = -1;
+    blit_u_tonemap_ = -1;
 }
 
 void GlesBridge::RebuildScaleFbo() {
@@ -827,6 +841,10 @@ void GlesBridge::RebuildScaleFbo() {
         glDeleteFramebuffers(1, &scale_fbo_); scale_fbo_ = 0;
         glDeleteTextures(1, &scale_color_tex_); scale_color_tex_ = 0;
         glDeleteRenderbuffers(1, &scale_depth_rb_); scale_depth_rb_ = 0;
+    }
+    if (pp_fbo_) {
+        glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0;
+        glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0;
     }
     GLint prev_fbo = 0, prev_tex = 0, prev_rb = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
@@ -858,118 +876,396 @@ void GlesBridge::RebuildScaleFbo() {
         DestroyScaleFbo();
         render_w_ = window_w_;
         render_h_ = window_h_;
-    } else if (!blit_prog_) {
+    } else {
+        // Intermediate post-process FBO isolates FXAA from CAS/scaling so sharpening reads post-AA neighbors.
+        if (cfg_.fxaa) {
+            glGenTextures(1, &pp_color_tex_);
+            glBindTexture(GL_TEXTURE_2D, pp_color_tex_);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, render_w_, render_h_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+            glGenFramebuffers(1, &pp_fbo_);
+            glBindFramebuffer(GL_FRAMEBUFFER, pp_fbo_);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pp_color_tex_, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0;
+                glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_);
+        }
+
+        auto compile_prog = [](const char* vs_src, const char* fs_src, const char* label) -> GLuint {
+            GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+            glShaderSource(vs, 1, &vs_src, nullptr);
+            glCompileShader(vs);
+            GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+            glShaderSource(fs, 1, &fs_src, nullptr);
+            glCompileShader(fs);
+            GLint fs_ok = 0;
+            glGetShaderiv(fs, GL_COMPILE_STATUS, &fs_ok);
+            if (!fs_ok) {
+                char log[512]{};
+                glGetShaderInfoLog(fs, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[GLES] %s FS compile failed: %s\n", label, log);
+            }
+            GLuint prog = glCreateProgram();
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glBindAttribLocation(prog, 0, "aPos");
+            glLinkProgram(prog);
+            GLint linked = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+            if (!linked) {
+                char log[512]{};
+                glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[GLES] %s shader link failed: %s\n", label, log);
+            }
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            return prog;
+        };
+
         static const char* kVs =
             "attribute vec2 aPos;\n"
             "varying vec2 vUv;\n"
             "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
-        static const char* kFs =
-            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
-            "precision highp float;\n"
-            "#else\n"
-            "precision mediump float;\n"
-            "#endif\n"
-            "varying vec2 vUv;\n"
-            "uniform sampler2D uTex;\n"
-            "uniform vec2 uTexelSize;\n"
-            "uniform float uFxaa;\n"
-            "uniform float uSharpen;\n"
-            "uniform float uGamma;\n"
-            "uniform float uVibrance;\n"
-            "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
-            "vec3 applyFxaa(vec2 uv, vec3 rgbM) {\n"
-            "    vec3 rgbNW = texture2D(uTex, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;\n"
-            "    vec3 rgbNE = texture2D(uTex, uv + vec2( 1.0, -1.0) * uTexelSize).rgb;\n"
-            "    vec3 rgbSW = texture2D(uTex, uv + vec2(-1.0,  1.0) * uTexelSize).rgb;\n"
-            "    vec3 rgbSE = texture2D(uTex, uv + vec2( 1.0,  1.0) * uTexelSize).rgb;\n"
-            "    float lumaNW = luma(rgbNW);\n"
-            "    float lumaNE = luma(rgbNE);\n"
-            "    float lumaSW = luma(rgbSW);\n"
-            "    float lumaSE = luma(rgbSE);\n"
-            "    float lumaM  = luma(rgbM);\n"
-            "    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));\n"
-            "    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));\n"
-            "    float lumaRange = lumaMax - lumaMin;\n"
-            "    if (lumaRange < max(0.0312, lumaMax * 0.125)) return rgbM;\n"
-            "    vec2 dir;\n"
-            "    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));\n"
-            "    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));\n"
-            "    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);\n"
-            "    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);\n"
-            "    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uTexelSize;\n"
-            "    vec3 rgbA = 0.5 * (\n"
-            "        texture2D(uTex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +\n"
-            "        texture2D(uTex, uv + dir * (2.0 / 3.0 - 0.5)).rgb);\n"
-            "    vec3 rgbB = rgbA * 0.5 + 0.25 * (\n"
-            "        texture2D(uTex, uv + dir * -0.5).rgb +\n"
-            "        texture2D(uTex, uv + dir *  0.5).rgb);\n"
-            "    float lumaB = luma(rgbB);\n"
-            "    return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;\n"
-            "}\n"
-            "vec3 applyCas(vec2 uv, vec3 c, float strength) {\n"
-            "    vec3 n = texture2D(uTex, uv + vec2( 0.0, -1.0) * uTexelSize).rgb;\n"
-            "    vec3 s = texture2D(uTex, uv + vec2( 0.0,  1.0) * uTexelSize).rgb;\n"
-            "    vec3 e = texture2D(uTex, uv + vec2( 1.0,  0.0) * uTexelSize).rgb;\n"
-            "    vec3 w = texture2D(uTex, uv + vec2(-1.0,  0.0) * uTexelSize).rgb;\n"
-            "    vec3 mn = min(c, min(min(n, s), min(e, w)));\n"
-            "    vec3 mx = max(c, max(max(n, s), max(e, w)));\n"
-            "    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0));\n"
-            "    vec3 weight = amp * (-0.125 * strength);\n"
-            "    return clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);\n"
-            "}\n"
-            "void main() {\n"
-            "    vec4 base = texture2D(uTex, vUv);\n"
-            "    vec3 col = base.rgb;\n"
-            "    if (uFxaa > 0.5) col = applyFxaa(vUv, col);\n"
-            "    if (uSharpen > 0.001) col = applyCas(vUv, col, uSharpen);\n"
-            "    if (abs(uVibrance) > 0.001) {\n"
-            "        float l = luma(col);\n"
-            "        float mx = max(col.r, max(col.g, col.b));\n"
-            "        float mn = min(col.r, min(col.g, col.b));\n"
-            "        float sat = mx - mn;\n"
-            "        float coeff = uVibrance * (1.0 - sat * step(0.0, uVibrance));\n"
-            "        col = clamp(mix(vec3(l), col, 1.0 + coeff), 0.0, 1.0);\n"
-            "    }\n"
-            "    if (abs(uGamma - 1.0) > 0.001) {\n"
-            "        vec3 invG = vec3(1.0 / max(uGamma, 0.25));\n"
-            "        col = pow(max(col, vec3(0.000001)), invG) * step(vec3(0.00001), col);\n"
-            "    }\n"
-            "    gl_FragColor = vec4(col, base.a);\n"
-            "}\n";
-        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
-        glShaderSource(vs, 1, &kVs, nullptr);
-        glCompileShader(vs);
-        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
-        glShaderSource(fs, 1, &kFs, nullptr);
-        glCompileShader(fs);
-        blit_prog_ = glCreateProgram();
-        glAttachShader(blit_prog_, vs);
-        glAttachShader(blit_prog_, fs);
-        glBindAttribLocation(blit_prog_, 0, "aPos");
-        glLinkProgram(blit_prog_);
-        GLint linked = 0;
-        glGetProgramiv(blit_prog_, GL_LINK_STATUS, &linked);
-        if (!linked) {
-            char log[512]{};
-            glGetProgramInfoLog(blit_prog_, sizeof(log), nullptr, log);
-            std::fprintf(stderr, "[GLES] Post-process blit shader link failed: %s\n", log);
-        }
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-        blit_u_tex_ = glGetUniformLocation(blit_prog_, "uTex");
-        blit_u_texel_ = glGetUniformLocation(blit_prog_, "uTexelSize");
-        blit_u_fxaa_ = glGetUniformLocation(blit_prog_, "uFxaa");
-        blit_u_sharpen_ = glGetUniformLocation(blit_prog_, "uSharpen");
-        blit_u_gamma_ = glGetUniformLocation(blit_prog_, "uGamma");
-        blit_u_vibrance_ = glGetUniformLocation(blit_prog_, "uVibrance");
 
-        static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
-        GLint prev_buf = 0;
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_buf);
-        glGenBuffers(1, &blit_vbo_);
-        glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_buf));
+        if (cfg_.fxaa && !fxaa_prog_) {
+            // Tuned FXAA 3.11 edge-search shader: inspects N/S/E/W first and limits subpixel smear
+            // so 3D edges smooth cleanly without chewing up thin 1px UI text.
+            static const char* kFxaaFs =
+                "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+                "precision highp float;\n"
+                "#else\n"
+                "precision mediump float;\n"
+                "#endif\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "uniform vec2 uTexelSize;\n"
+                "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+                "void main() {\n"
+                "    vec4 base = texture2D(uTex, vUv);\n"
+                "    float lumaM = luma(base.rgb);\n"
+                "    float lumaN = luma(texture2D(uTex, vUv + vec2(0.0, -uTexelSize.y)).rgb);\n"
+                "    float lumaS = luma(texture2D(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb);\n"
+                "    float lumaW = luma(texture2D(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb);\n"
+                "    float lumaE = luma(texture2D(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb);\n"
+                "    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));\n"
+                "    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));\n"
+                "    float lumaRange = lumaMax - lumaMin;\n"
+                "    if (lumaRange < max(0.0625, lumaMax * 0.166)) {\n"
+                "        gl_FragColor = base;\n"
+                "        return;\n"
+                "    }\n"
+                "    float lumaNW = luma(texture2D(uTex, vUv + vec2(-uTexelSize.x, -uTexelSize.y)).rgb);\n"
+                "    float lumaNE = luma(texture2D(uTex, vUv + vec2( uTexelSize.x, -uTexelSize.y)).rgb);\n"
+                "    float lumaSW = luma(texture2D(uTex, vUv + vec2(-uTexelSize.x,  uTexelSize.y)).rgb);\n"
+                "    float lumaSE = luma(texture2D(uTex, vUv + vec2( uTexelSize.x,  uTexelSize.y)).rgb);\n"
+                "    float lumaNS = lumaN + lumaS;\n"
+                "    float lumaWE = lumaW + lumaE;\n"
+                "    float lumaNWSW = lumaNW + lumaSW;\n"
+                "    float lumaNESE = lumaNE + lumaSE;\n"
+                "    float lumaNWNE = lumaNW + lumaNE;\n"
+                "    float lumaSWSE = lumaSW + lumaSE;\n"
+                "    float edgeHorz = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNESE);\n"
+                "    float edgeVert = abs(-2.0 * lumaN + lumaNWNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSWSE);\n"
+                "    bool isHorz = (edgeHorz >= edgeVert);\n"
+                "    float luma1 = isHorz ? lumaN : lumaW;\n"
+                "    float luma2 = isHorz ? lumaS : lumaE;\n"
+                "    float grad1 = abs(luma1 - lumaM);\n"
+                "    float grad2 = abs(luma2 - lumaM);\n"
+                "    bool is1Steepest = (grad1 >= grad2);\n"
+                "    float gradScaled = 0.25 * max(grad1, grad2);\n"
+                "    float stepLen = isHorz ? uTexelSize.y : uTexelSize.x;\n"
+                "    float lumaLocalAvg = 0.0;\n"
+                "    if (is1Steepest) {\n"
+                "        stepLen = -stepLen;\n"
+                "        lumaLocalAvg = 0.5 * (luma1 + lumaM);\n"
+                "    } else {\n"
+                "        lumaLocalAvg = 0.5 * (luma2 + lumaM);\n"
+                "    }\n"
+                "    vec2 curUv = vUv;\n"
+                "    if (isHorz) curUv.y += stepLen * 0.5;\n"
+                "    else        curUv.x += stepLen * 0.5;\n"
+                "    vec2 offset = isHorz ? vec2(uTexelSize.x, 0.0) : vec2(0.0, uTexelSize.y);\n"
+                "    vec2 uv1 = curUv - offset;\n"
+                "    vec2 uv2 = curUv + offset;\n"
+                "    float end1 = luma(texture2D(uTex, uv1).rgb) - lumaLocalAvg;\n"
+                "    float end2 = luma(texture2D(uTex, uv2).rgb) - lumaLocalAvg;\n"
+                "    bool reached1 = abs(end1) >= gradScaled;\n"
+                "    bool reached2 = abs(end2) >= gradScaled;\n"
+                "    for (int i = 0; i < 4; ++i) {\n"
+                "        if (!reached1) {\n"
+                "            uv1 -= offset * 1.5;\n"
+                "            end1 = luma(texture2D(uTex, uv1).rgb) - lumaLocalAvg;\n"
+                "            reached1 = abs(end1) >= gradScaled;\n"
+                "        }\n"
+                "        if (!reached2) {\n"
+                "            uv2 += offset * 1.5;\n"
+                "            end2 = luma(texture2D(uTex, uv2).rgb) - lumaLocalAvg;\n"
+                "            reached2 = abs(end2) >= gradScaled;\n"
+                "        }\n"
+                "    }\n"
+                "    float dist1 = isHorz ? (vUv.x - uv1.x) : (vUv.y - uv1.y);\n"
+                "    float dist2 = isHorz ? (uv2.x - vUv.x) : (uv2.y - vUv.y);\n"
+                "    bool isMLower = lumaM < lumaLocalAvg;\n"
+                "    bool good1 = (end1 < 0.0) != isMLower;\n"
+                "    bool good2 = (end2 < 0.0) != isMLower;\n"
+                "    bool use1 = (dist1 < dist2) || (dist1 == dist2 && good1 && !good2);\n"
+                "    float distFinal = use1 ? dist1 : dist2;\n"
+                "    float edgeLen = max(dist1 + dist2, 0.0001);\n"
+                "    bool goodSpan = use1 ? good1 : good2;\n"
+                "    float pixelOffset = goodSpan ? (-distFinal / edgeLen + 0.5) : 0.0;\n"
+                "    float lumaAvg = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE) / 12.0;\n"
+                "    float subpix = clamp(abs(lumaAvg - lumaM) / lumaRange, 0.0, 1.0);\n"
+                "    float subpixOff = (-2.0 * subpix + 3.0) * subpix * subpix;\n"
+                "    bool isThinStroke = (lumaM > max(luma1, luma2) + 0.15) || (lumaM < min(luma1, luma2) - 0.15);\n"
+                "    subpixOff = subpixOff * subpixOff * (isThinStroke ? 0.10 : 0.65);\n"
+                "    float finalOff = max(pixelOffset, subpixOff);\n"
+                "    vec2 finalUv = vUv;\n"
+                "    if (isHorz) finalUv.y += finalOff * stepLen;\n"
+                "    else        finalUv.x += finalOff * stepLen;\n"
+                "    gl_FragColor = vec4(texture2D(uTex, finalUv).rgb, base.a);\n"
+                "}\n";
+            fxaa_prog_ = compile_prog(kVs, kFxaaFs, "FXAA");
+            fxaa_u_tex_ = glGetUniformLocation(fxaa_prog_, "uTex");
+            fxaa_u_texel_ = glGetUniformLocation(fxaa_prog_, "uTexelSize");
+        }
+
+        if (!blit_prog_) {
+            static const char* kFs =
+                "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+                "precision highp float;\n"
+                "#else\n"
+                "precision mediump float;\n"
+                "#endif\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "uniform vec2 uTexelSize;\n"
+                "uniform vec2 uSrcSize;\n"
+                "uniform float uScaleFilter;\n"
+                "uniform float uSharpen;\n"
+                "uniform float uGamma;\n"
+                "uniform float uContrast;\n"
+                "uniform float uVibrance;\n"
+                "uniform float uTonemap;\n"
+                "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+                "vec4 catmullRomW(float f) {\n"
+                "    float f2 = f * f;\n"
+                "    float f3 = f2 * f;\n"
+                "    return vec4(\n"
+                "        -0.5 * f3 + f2 - 0.5 * f,\n"
+                "         1.5 * f3 - 2.5 * f2 + 1.0,\n"
+                "        -1.5 * f3 + 2.0 * f2 + 0.5 * f,\n"
+                "         0.5 * f3 - 0.5 * f2);\n"
+                "}\n"
+                "float lanczos2W(float x) {\n"
+                "    float ax = abs(x);\n"
+                "    if (ax < 0.0001) return 1.0;\n"
+                "    if (ax >= 2.0) return 0.0;\n"
+                "    float px = 3.14159265 * ax;\n"
+                "    return (sin(px) / px) * (sin(0.5 * px) / (0.5 * px));\n"
+                "}\n"
+                "vec3 sample4x4(vec2 uv, bool useLanczos) {\n"
+                "    vec2 pos = uv * uSrcSize - 0.5;\n"
+                "    vec2 base = floor(pos);\n"
+                "    vec2 f = pos - base;\n"
+                "    vec4 wx = useLanczos\n"
+                "        ? vec4(lanczos2W(f.x + 1.0), lanczos2W(f.x), lanczos2W(1.0 - f.x), lanczos2W(2.0 - f.x))\n"
+                "        : catmullRomW(f.x);\n"
+                "    vec4 wy = useLanczos\n"
+                "        ? vec4(lanczos2W(f.y + 1.0), lanczos2W(f.y), lanczos2W(1.0 - f.y), lanczos2W(2.0 - f.y))\n"
+                "        : catmullRomW(f.y);\n"
+                "    vec3 acc = vec3(0.0);\n"
+                "    float wSum = 0.0;\n"
+                "    vec3 minC = vec3(1.0);\n"
+                "    vec3 maxC = vec3(0.0);\n"
+                "    for (int j = 0; j < 4; ++j) {\n"
+                "        float wj = (j == 0) ? wy.x : ((j == 1) ? wy.y : ((j == 2) ? wy.z : wy.w));\n"
+                "        float sy = clamp((base.y + float(j) - 0.5) * uTexelSize.y, 0.5 * uTexelSize.y, 1.0 - 0.5 * uTexelSize.y);\n"
+                "        for (int i = 0; i < 4; ++i) {\n"
+                "            float wi = (i == 0) ? wx.x : ((i == 1) ? wx.y : ((i == 2) ? wx.z : wx.w));\n"
+                "            float sx = clamp((base.x + float(i) - 0.5) * uTexelSize.x, 0.5 * uTexelSize.x, 1.0 - 0.5 * uTexelSize.x);\n"
+                "            vec3 tap = texture2D(uTex, vec2(sx, sy)).rgb;\n"
+                "            float w = wi * wj;\n"
+                "            acc += tap * w;\n"
+                "            wSum += w;\n"
+                "            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {\n"
+                "                minC = min(minC, tap);\n"
+                "                maxC = max(maxC, tap);\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return clamp(acc / max(wSum, 0.0001), minC, maxC);\n"
+                "}\n"
+                "void fsrAccumDir(inout vec2 dir, inout float len, vec2 pp, float lB, float lD, float lE, float lF, float lH, float w) {\n"
+                "    float dc = lF - lD;\n"
+                "    float lX = max(abs(lF - lE), abs(lE - lD));\n"
+                "    float dirX = dc;\n"
+                "    float lenX = (lX > 0.0001) ? clamp(abs(dc) / lX, 0.0, 1.0) : 0.0;\n"
+                "    float dy = lH - lB;\n"
+                "    float lY = max(abs(lH - lE), abs(lE - lB));\n"
+                "    float dirY = dy;\n"
+                "    float lenY = (lY > 0.0001) ? clamp(abs(dy) / lY, 0.0, 1.0) : 0.0;\n"
+                "    dir += vec2(dirX, dirY) * w;\n"
+                "    len += (lenX * lenX + lenY * lenY) * 0.5 * w;\n"
+                "}\n"
+                "void fsrTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c) {\n"
+                "    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len2;\n"
+                "    float d2 = min(dot(v, v), clp);\n"
+                "    float wB = 0.4 * d2 - 1.0;\n"
+                "    float wA = lob * d2 - 1.0;\n"
+                "    wB *= wB; wA *= wA;\n"
+                "    wB = 1.5625 * wB - 0.5625;\n"
+                "    float w = wB * wA;\n"
+                "    aC += c * w;\n"
+                "    aW += w;\n"
+                "}\n"
+                "vec3 sampleFsrEasu(vec2 uv) {\n"
+                "    vec2 pp = uv * uSrcSize - 0.5;\n"
+                "    vec2 fp = floor(pp);\n"
+                "    vec2 f = pp - fp;\n"
+                "    vec2 p0 = (fp + 0.5) * uTexelSize;\n"
+                "    vec3 b = texture2D(uTex, p0 + vec2( 0.0, -1.0) * uTexelSize).rgb;\n"
+                "    vec3 c = texture2D(uTex, p0 + vec2( 1.0, -1.0) * uTexelSize).rgb;\n"
+                "    vec3 e = texture2D(uTex, p0 + vec2(-1.0,  0.0) * uTexelSize).rgb;\n"
+                "    vec3 F = texture2D(uTex, p0).rgb;\n"
+                "    vec3 g = texture2D(uTex, p0 + vec2( 1.0,  0.0) * uTexelSize).rgb;\n"
+                "    vec3 h = texture2D(uTex, p0 + vec2( 2.0,  0.0) * uTexelSize).rgb;\n"
+                "    vec3 i = texture2D(uTex, p0 + vec2(-1.0,  1.0) * uTexelSize).rgb;\n"
+                "    vec3 j = texture2D(uTex, p0 + vec2( 0.0,  1.0) * uTexelSize).rgb;\n"
+                "    vec3 k = texture2D(uTex, p0 + vec2( 1.0,  1.0) * uTexelSize).rgb;\n"
+                "    vec3 l = texture2D(uTex, p0 + vec2( 2.0,  1.0) * uTexelSize).rgb;\n"
+                "    vec3 n = texture2D(uTex, p0 + vec2( 0.0,  2.0) * uTexelSize).rgb;\n"
+                "    vec3 o = texture2D(uTex, p0 + vec2( 1.0,  2.0) * uTexelSize).rgb;\n"
+                "    float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(F);\n"
+                "    float gL = luma(g), hL = luma(h), iL = luma(i), jL = luma(j);\n"
+                "    float kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(o);\n"
+                "    vec2 dir = vec2(0.0);\n"
+                "    float len = 0.0;\n"
+                "    fsrAccumDir(dir, len, f, bL, eL, fL, gL, jL, (1.0 - f.x) * (1.0 - f.y));\n"
+                "    fsrAccumDir(dir, len, f, cL, fL, gL, hL, kL, f.x * (1.0 - f.y));\n"
+                "    fsrAccumDir(dir, len, f, fL, iL, jL, kL, nL, (1.0 - f.x) * f.y);\n"
+                "    fsrAccumDir(dir, len, f, gL, jL, kL, lL, oL, f.x * f.y);\n"
+                "    float dirR = dot(dir, dir);\n"
+                "    if (dirR < 0.00001) { dir = vec2(1.0, 0.0); } else { dir *= inversesqrt(dirR); }\n"
+                "    len = clamp(len, 0.0, 1.0);\n"
+                "    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));\n"
+                "    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+                "    float lob = 0.5 + (0.29 - 0.5) * len;\n"
+                "    float clp = 1.0 / lob;\n"
+                "    vec3 min4 = min(min(F, g), min(j, k));\n"
+                "    vec3 max4 = max(max(F, g), max(j, k));\n"
+                "    vec3 aC = vec3(0.0); float aW = 0.0;\n"
+                "    fsrTap(aC, aW, vec2( 0.0, -1.0) - f, dir, len2, lob, clp, b);\n"
+                "    fsrTap(aC, aW, vec2( 1.0, -1.0) - f, dir, len2, lob, clp, c);\n"
+                "    fsrTap(aC, aW, vec2(-1.0,  0.0) - f, dir, len2, lob, clp, e);\n"
+                "    fsrTap(aC, aW, vec2( 0.0,  0.0) - f, dir, len2, lob, clp, F);\n"
+                "    fsrTap(aC, aW, vec2( 1.0,  0.0) - f, dir, len2, lob, clp, g);\n"
+                "    fsrTap(aC, aW, vec2( 2.0,  0.0) - f, dir, len2, lob, clp, h);\n"
+                "    fsrTap(aC, aW, vec2(-1.0,  1.0) - f, dir, len2, lob, clp, i);\n"
+                "    fsrTap(aC, aW, vec2( 0.0,  1.0) - f, dir, len2, lob, clp, j);\n"
+                "    fsrTap(aC, aW, vec2( 1.0,  1.0) - f, dir, len2, lob, clp, k);\n"
+                "    fsrTap(aC, aW, vec2( 2.0,  1.0) - f, dir, len2, lob, clp, l);\n"
+                "    fsrTap(aC, aW, vec2( 0.0,  2.0) - f, dir, len2, lob, clp, n);\n"
+                "    fsrTap(aC, aW, vec2( 1.0,  2.0) - f, dir, len2, lob, clp, o);\n"
+                "    return clamp(aC / max(aW, 0.0001), min4, max4);\n"
+                "}\n"
+                "vec3 applySharpen(vec2 uv, vec3 baseCol, float strength, bool useRcas) {\n"
+                "    vec3 c0 = texture2D(uTex, uv).rgb;\n"
+                "    vec3 n  = texture2D(uTex, uv + vec2( 0.0, -1.0) * uTexelSize).rgb;\n"
+                "    vec3 s  = texture2D(uTex, uv + vec2( 0.0,  1.0) * uTexelSize).rgb;\n"
+                "    vec3 e  = texture2D(uTex, uv + vec2( 1.0,  0.0) * uTexelSize).rgb;\n"
+                "    vec3 w  = texture2D(uTex, uv + vec2(-1.0,  0.0) * uTexelSize).rgb;\n"
+                "    if (useRcas) {\n"
+                "        float bL = luma(n), dL = luma(w), eL = luma(c0), fL = luma(e), hL = luma(s);\n"
+                "        float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(max(bL, dL), max(eL, max(fL, hL))) - min(min(bL, dL), min(eL, min(fL, hL))), 0.0001), 0.0, 1.0);\n"
+                "        float mn4 = min(min(bL, dL), min(fL, hL));\n"
+                "        float mx4 = max(max(bL, dL), max(fL, hL));\n"
+                "        float hitMin = min(mn4, eL) / max(4.0 * mx4, 0.0001);\n"
+                "        float hitMax = (1.0 - max(mx4, eL)) / max(4.0 * mn4 - 4.0, -4.0);\n"
+                "        float lobe = max(-hitMin, hitMax);\n"
+                "        float sharp = clamp(lobe, -0.18, 0.0) * strength * (1.0 - 0.5 * nz);\n"
+                "        vec3 rcasC = clamp((c0 + (n + s + e + w) * sharp) / (1.0 + 4.0 * sharp), 0.0, 1.0);\n"
+                "        return clamp(baseCol + (rcasC - c0), 0.0, 1.0);\n"
+                "    }\n"
+                "    vec3 mn = min(c0, min(min(n, s), min(e, w)));\n"
+                "    vec3 mx = max(c0, max(max(n, s), max(e, w)));\n"
+                "    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0));\n"
+                "    vec3 weight = amp * (-0.125 * strength);\n"
+                "    vec3 casC = clamp((c0 + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);\n"
+                "    return clamp(baseCol + (casC - c0), 0.0, 1.0);\n"
+                "}\n"
+                "vec3 tonemapAces(vec3 c) {\n"
+                "    vec3 x = pow(max(c, vec3(0.0)), vec3(2.2)) * 1.15;\n"
+                "    x = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
+                "    return pow(x, vec3(1.0 / 2.2));\n"
+                "}\n"
+                "vec3 tonemapFilmic(vec3 c) {\n"
+                "    vec3 x = pow(max(c, vec3(0.0)), vec3(2.2)) * 2.2;\n"
+                "    vec3 curr = ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30;\n"
+                "    float w = 2.6;\n"
+                "    float ws = 1.0 / (((w * (0.15 * w + 0.05) + 0.004) / (w * (0.15 * w + 0.50) + 0.06)) - 0.02 / 0.30);\n"
+                "    return pow(clamp(curr * ws, 0.0, 1.0), vec3(1.0 / 2.2));\n"
+                "}\n"
+                "void main() {\n"
+                "    vec4 base = texture2D(uTex, vUv);\n"
+                "    vec3 col = base.rgb;\n"
+                "    if (uScaleFilter > 0.5 && uScaleFilter < 1.5) {\n"
+                "        col = sample4x4(vUv, false);\n"
+                "    } else if (uScaleFilter > 1.5 && uScaleFilter < 2.5) {\n"
+                "        col = sample4x4(vUv, true);\n"
+                "    } else if (uScaleFilter > 2.5 && uScaleFilter < 3.5) {\n"
+                "        col = sampleFsrEasu(vUv);\n"
+                "    }\n"
+                "    if (uSharpen > 0.001) {\n"
+                "        bool useRcas = (uScaleFilter > 2.5 && uScaleFilter < 3.5);\n"
+                "        col = applySharpen(vUv, col, uSharpen, useRcas);\n"
+                "    }\n"
+                "    if (abs(uContrast - 1.0) > 0.001) {\n"
+                "        col = clamp((col - 0.5) * uContrast + 0.5, 0.0, 1.0);\n"
+                "    }\n"
+                "    if (abs(uVibrance) > 0.001) {\n"
+                "        float l = luma(col);\n"
+                "        float mx = max(col.r, max(col.g, col.b));\n"
+                "        float mn = min(col.r, min(col.g, col.b));\n"
+                "        float sat = mx - mn;\n"
+                "        float coeff = uVibrance * (1.0 - sat * step(0.0, uVibrance));\n"
+                "        col = clamp(mix(vec3(l), col, 1.0 + coeff), 0.0, 1.0);\n"
+                "    }\n"
+                "    if (uTonemap > 0.5) {\n"
+                "        col = (uTonemap < 1.5) ? tonemapAces(col) : tonemapFilmic(col);\n"
+                "    }\n"
+                "    if (abs(uGamma - 1.0) > 0.001) {\n"
+                "        vec3 invG = vec3(1.0 / max(uGamma, 0.25));\n"
+                "        col = pow(max(col, vec3(0.000001)), invG) * step(vec3(0.00001), col);\n"
+                "    }\n"
+                "    gl_FragColor = vec4(col, base.a);\n"
+                "}\n";
+            blit_prog_ = compile_prog(kVs, kFs, "Post-process blit");
+            blit_u_tex_ = glGetUniformLocation(blit_prog_, "uTex");
+            blit_u_texel_ = glGetUniformLocation(blit_prog_, "uTexelSize");
+            blit_u_src_size_ = glGetUniformLocation(blit_prog_, "uSrcSize");
+            blit_u_scale_filter_ = glGetUniformLocation(blit_prog_, "uScaleFilter");
+            blit_u_sharpen_ = glGetUniformLocation(blit_prog_, "uSharpen");
+            blit_u_gamma_ = glGetUniformLocation(blit_prog_, "uGamma");
+            blit_u_contrast_ = glGetUniformLocation(blit_prog_, "uContrast");
+            blit_u_vibrance_ = glGetUniformLocation(blit_prog_, "uVibrance");
+            blit_u_tonemap_ = glGetUniformLocation(blit_prog_, "uTonemap");
+        }
+
+        if (!blit_vbo_) {
+            static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
+            GLint prev_buf = 0;
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_buf);
+            glGenBuffers(1, &blit_vbo_);
+            glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_buf));
+        }
     }
 
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
@@ -1061,7 +1357,6 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     int vx = 0, vy = 0, vw = window_w_, vh = window_h_;
     GetPresentRect(vx, vy, vw, vh);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
@@ -1069,6 +1364,31 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
+    glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
+    glEnableVertexAttribArray(0);
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+    const float texel_x = 1.0f / static_cast<float>(std::max(1, render_w_));
+    const float texel_y = 1.0f / static_cast<float>(std::max(1, render_h_));
+
+    // Pass 1: Tuned FXAA at render resolution into intermediate FBO so Pass 2 reads clean post-AA neighbors.
+    GLuint src_tex = scale_color_tex_;
+    if (cfg_.fxaa && pp_fbo_ && fxaa_prog_) {
+        glBindFramebuffer(GL_FRAMEBUFFER, pp_fbo_);
+        glViewport(0, 0, render_w_, render_h_);
+        glUseProgram(fxaa_prog_);
+        glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        if (fxaa_u_tex_ >= 0) glUniform1i(fxaa_u_tex_, 0);
+        if (fxaa_u_texel_ >= 0) glUniform2f(fxaa_u_texel_, texel_x, texel_y);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        src_tex = pp_color_tex_;
+    }
+
+    // Pass 2: Scaling filter, CAS/RCAS sharpening, contrast, vibrance, tonemap, and gamma to backbuffer.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (vx > 0 || vy > 0 || vw < window_w_ || vh < window_h_) {
         glViewport(0, 0, window_w_, window_h_);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1078,21 +1398,19 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     glViewport(vx, vy, vw, vh);
 
     glUseProgram(blit_prog_);
-    glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    const GLint filter_mode = (cfg_.scaling_filter == ScalingFilter::Nearest) ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter_mode);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter_mode);
     if (blit_u_tex_ >= 0) glUniform1i(blit_u_tex_, 0);
-    if (blit_u_texel_ >= 0) {
-        glUniform2f(blit_u_texel_,
-                    1.0f / static_cast<float>(std::max(1, render_w_)),
-                    1.0f / static_cast<float>(std::max(1, render_h_)));
-    }
-    if (blit_u_fxaa_ >= 0) glUniform1f(blit_u_fxaa_, cfg_.fxaa ? 1.0f : 0.0f);
+    if (blit_u_texel_ >= 0) glUniform2f(blit_u_texel_, texel_x, texel_y);
+    if (blit_u_src_size_ >= 0) glUniform2f(blit_u_src_size_, static_cast<float>(std::max(1, render_w_)), static_cast<float>(std::max(1, render_h_)));
+    if (blit_u_scale_filter_ >= 0) glUniform1f(blit_u_scale_filter_, static_cast<float>(static_cast<int>(cfg_.scaling_filter)));
     if (blit_u_sharpen_ >= 0) glUniform1f(blit_u_sharpen_, std::clamp(cfg_.sharpen, 0.0f, 1.0f));
     if (blit_u_gamma_ >= 0) glUniform1f(blit_u_gamma_, std::clamp(cfg_.gamma, 0.50f, 1.80f));
+    if (blit_u_contrast_ >= 0) glUniform1f(blit_u_contrast_, std::clamp(cfg_.contrast, 0.50f, 1.50f));
     if (blit_u_vibrance_ >= 0) glUniform1f(blit_u_vibrance_, std::clamp(cfg_.vibrance, -0.50f, 1.0f));
-    glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
-    glEnableVertexAttribArray(0);
-    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    if (blit_u_tonemap_ >= 0) glUniform1f(blit_u_tonemap_, static_cast<float>(static_cast<int>(cfg_.tonemap)));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     // Restore Vertex Attrib 0, VAO, and GL state

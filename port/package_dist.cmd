@@ -43,9 +43,14 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo extended_draw_distance=false
     echo camera_fov=90
     echo fxaa=false
+    echo # scaling_filter: bilinear ^| bicubic ^| lanczos ^| fsr ^| nearest
+    echo scaling_filter=bilinear
     echo sharpen=0
     echo gamma=1.0
+    echo contrast=1.0
     echo vibrance=0
+    echo # tonemap: off ^| aces ^| filmic
+    echo tonemap=off
     echo.
     echo [logging]
     echo # verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs

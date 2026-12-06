@@ -615,9 +615,99 @@ void test_post_process_fxaa_and_cas() {
     CHECK((vib_r - vib_g) > 70); // stock 153-102=51 boosted cleanly
     CHECK(std::abs(px_r(vib_buf, 64, 64) - 128) <= 2); // neutral gray stays neutral
 
-    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa=%d, cas=%d/%d vs %d/%d, gamma_mid=%d, vib_rg=%d/%d)\n",
+    // 4. FXAA + CAS 2-pass separation, scaling filters (Nearest/Bilinear/Bicubic/Lanczos/FSR), contrast, and tonemap.
+    auto run_ext = [&](float scale, bool fxaa, ScalingFilter sf, float sharpen, float contrast, TonemapMode tm,
+                       int scene_mode, std::vector<uint8_t>& out_rgba) {
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        PcConfig cfg{};
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.render_scale = scale;
+        cfg.vsync = false;
+        cfg.fxaa = fxaa;
+        cfg.scaling_filter = sf;
+        cfg.sharpen = sharpen;
+        cfg.contrast = contrast;
+        cfg.tonemap = tm;
+        CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
+        CHECK(gles.HasScaleFbo());
+        gles.RegisterSymbols(loader);
+        const uint64_t fn_clear_color = loader.FindHostSymbol("glClearColor");
+        const uint64_t fn_clear = loader.FindHostSymbol("glClear");
+        const uint64_t fn_enable = loader.FindHostSymbol("glEnable");
+        const uint64_t fn_disable = loader.FindHostSymbol("glDisable");
+        const uint64_t fn_scissor = loader.FindHostSymbol("glScissor");
+        auto set_color = [&](float r, float g, float b, float a) {
+            alignas(16) float rgba[4] = {r, g, b, a};
+            cpu.CallGuest(reinterpret_cast<uint64_t>(col_page),
+                          {fn_clear_color, reinterpret_cast<uint64_t>(rgba)});
+        };
+        const int rw = gles.RenderWidth();
+        const int rh = gles.RenderHeight();
+        if (scene_mode == 0) {
+            // Crisp 1px horizontal + vertical white cross (UI text stem) on dark gray background.
+            set_color(0.25f, 0.25f, 0.25f, 1.0f);
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            set_color(1.0f, 1.0f, 1.0f, 1.0f);
+            cpu.CallGuest(fn_enable, {0x0C11ULL});
+            cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(rw / 4), static_cast<uint64_t>(rh / 2),
+                                       static_cast<uint64_t>(rw / 2), 1ULL});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(rw / 2), static_cast<uint64_t>(rh / 4),
+                                       1ULL, static_cast<uint64_t>(rh / 2)});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_disable, {0x0C11ULL});
+        } else {
+            // Left = dark midtone (0.35), middle = bright highlight (0.95), right = midtone (0.70).
+            set_color(0.35f, 0.35f, 0.35f, 1.0f);
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_enable, {0x0C11ULL});
+            set_color(0.95f, 0.95f, 0.95f, 1.0f);
+            cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(rw / 3), 0ULL, static_cast<uint64_t>(rw / 3), static_cast<uint64_t>(rh)});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            set_color(0.70f, 0.70f, 0.70f, 1.0f);
+            cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(2 * rw / 3), 0ULL, static_cast<uint64_t>(rw - 2 * rw / 3), static_cast<uint64_t>(rh)});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_disable, {0x0C11ULL});
+        }
+        int ow = 0, oh = 0;
+        CHECK(gles.ReadPixelsRgba(out_rgba, ow, oh, true, false));
+        CHECK(ow == 128 && oh == 128);
+        gles.Shutdown();
+    };
+
+    // FXAA + CAS together must keep 1px axis-aligned white text strokes bright (no broken/darkened strokes).
+    std::vector<uint8_t> fxaa_cas_txt;
+    run_ext(1.0f, true, ScalingFilter::Bilinear, 1.0f, 1.0f, TonemapMode::Off, 0, fxaa_cas_txt);
+    CHECK(px_r(fxaa_cas_txt, 64, 63) > 200); // center of 1px cross stays crisp white
+
+    // All 5 scaling filters execute cleanly on 0.5x upscale + 1.5x downscale without black/NaN output.
+    for (ScalingFilter sf : {ScalingFilter::Nearest, ScalingFilter::Bilinear, ScalingFilter::Bicubic,
+                             ScalingFilter::Lanczos, ScalingFilter::Fsr}) {
+        std::vector<uint8_t> up_buf, dn_buf;
+        run_ext(0.5f, false, sf, 0.5f, 1.0f, TonemapMode::Off, 1, up_buf);
+        run_ext(1.5f, true, sf, 0.5f, 1.0f, TonemapMode::Off, 1, dn_buf);
+        CHECK(px_r(up_buf, 64, 64) > 220 && px_r(dn_buf, 64, 64) > 220);
+        CHECK(px_r(up_buf, 16, 64) > 60 && px_r(up_buf, 16, 64) < 120);
+    }
+
+    // Contrast widens dark vs bright split; ACES & Filmic smoothly compress near-white highlights.
+    std::vector<uint8_t> con_buf, aces_buf, film_buf;
+    run_ext(1.0f, false, ScalingFilter::Bilinear, 0.0f, 1.40f, TonemapMode::Off, 1, con_buf);
+    CHECK(px_r(con_buf, 16, 64) < 80);  // 0.35 pushed darker by contrast 1.4
+    CHECK(px_r(con_buf, 110, 64) > 190); // 0.70 pushed brighter by contrast 1.4
+    run_ext(1.0f, false, ScalingFilter::Bilinear, 0.0f, 1.0f, TonemapMode::Aces, 1, aces_buf);
+    run_ext(1.0f, false, ScalingFilter::Bilinear, 0.0f, 1.0f, TonemapMode::Filmic, 1, film_buf);
+    CHECK(px_r(aces_buf, 64, 64) > 190 && px_r(aces_buf, 64, 64) < 245);
+    CHECK(px_r(film_buf, 64, 64) > 180 && px_r(film_buf, 64, 64) < 245);
+
+    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa=%d, cas=%d/%d vs %d/%d, gamma_mid=%d, vib_rg=%d/%d, txt=%d, con=%d/%d, tm=%d/%d)\n",
                 fxaa_mid_grays, edge_left, edge_right, flat_left, flat_right,
-                px_r(gam_buf, 64, 64), vib_r, vib_g);
+                px_r(gam_buf, 64, 64), vib_r, vib_g,
+                px_r(fxaa_cas_txt, 64, 63), px_r(con_buf, 16, 64), px_r(con_buf, 110, 64),
+                px_r(aces_buf, 64, 64), px_r(film_buf, 64, 64));
 
     VirtualFree(col_page, 0, MEM_RELEASE);
     SDL_DestroyWindow(win);
