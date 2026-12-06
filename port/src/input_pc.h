@@ -202,12 +202,18 @@ public:
     float KeyboardBrake() const { return kb_brake_; }
     bool IsPrecisionHeld() const { return key_precision_left_ || key_precision_right_; }
     void CurrentTelemetry(float& out_steer, float& out_throttle, float& out_brake) const;
-    size_t ConnectedGamepadCount() const { return pads_.size(); }
-    bool HasAnyControllerAnnounced() const { return !pads_.empty() || kb_announced_; }
+    size_t ConnectedGamepadCount() const { return pads_.size() + wheels_.size(); }
+    size_t ConnectedWheelCount() const { return wheels_.size(); }
+    bool HasAnyControllerAnnounced() const { return !pads_.empty() || !wheels_.empty() || kb_announced_; }
     bool HasAnyKeyboardDriveInput() const;
     std::vector<std::string> ConnectedGamepadNames() const;
+    std::vector<std::string> ConnectedWheelNames() const;
 
     static std::string DetectControllerFamily(const std::string& name, SDL_GameControllerType type);
+    static bool IsWheelDeviceName(const std::string& name);
+    static float NormalizeWheelPedal(float raw, bool invert, float deadzone);
+    static void MapWheelCombinedPedal(float raw, bool invert, float deadzone,
+                                      float& out_throttle, float& out_brake);
     static PadInput ParsePadInputName(const std::string& name);
     static float ApplyStickCurve(float v, float deadzone, float sensitivity);
     static RumbleSoundKind ClassifyAudioAsset(const std::string& path);
@@ -233,6 +239,20 @@ private:
         std::array<bool, SDL_CONTROLLER_BUTTON_MAX> raw_buttons{};
         float raw_lt = 0.0f;
         float raw_rt = 0.0f;
+    };
+
+    struct WheelState {
+        SDL_Joystick* joy = nullptr;
+        SDL_JoystickID instance_id = -1;
+        int32_t device_id = 0;
+        std::string name;
+        std::string guid;
+        bool announced = false;
+        std::vector<float> raw_axes;
+        std::array<float, static_cast<size_t>(Rr3Axis::Count)> axes{};
+        std::array<float, static_cast<size_t>(Rr3Axis::Count)> prev_axes{};
+        std::array<bool, static_cast<size_t>(Rr3Button::Count)> buttons{};
+        std::array<bool, static_cast<size_t>(Rr3Button::Count)> prev_buttons{};
     };
 
     struct WheelScrollState {
@@ -265,9 +285,13 @@ private:
         float total = 0.0f;
     };
 
+    bool ShouldOpenAsWheel(int joystick_index) const;
     void OpenGamepad(int joystick_index);
     void CloseGamepad(SDL_JoystickID instance_id);
+    void OpenWheel(int joystick_index);
+    void CloseWheel(SDL_JoystickID instance_id);
     void ApplyPadBindings(PadState& p) const;
+    void ApplyWheelAxes(WheelState& w) const;
     void UpdateGamepadRumble(float dt);
     void StopAllPadRumble();
     void FireOneShotLocked(RumbleSoundKind kind, float volume);
@@ -324,4 +348,5 @@ private:
     std::vector<int32_t> pending_disconnects_;
 
     std::unordered_map<SDL_JoystickID, PadState> pads_;
+    std::unordered_map<SDL_JoystickID, WheelState> wheels_;
 };

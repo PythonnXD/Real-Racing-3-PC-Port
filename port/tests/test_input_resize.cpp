@@ -372,6 +372,82 @@ void TestVirtualGamepadProfilesAndDetection() {
     in.ProcessEvent(ev);
     CHECK(in.ConnectedGamepadCount() + 1 == before_detach);
 
+    // Racing wheel & pedal unit checks (DirectInput inverted split pedals, combined pedals, virtual wheel hotplug)
+    CHECK(PcInput::IsWheelDeviceName("Logitech G29 Driving Force Racing Wheel"));
+    CHECK(PcInput::IsWheelDeviceName("MOZA R5 Base"));
+    CHECK(!PcInput::IsWheelDeviceName("Xbox Wireless Controller"));
+    CHECK(PcInput::NormalizeWheelPedal(1.0f, true, 0.03f) == 0.0f);   // inverted resting (+32767)
+    CHECK(PcInput::NormalizeWheelPedal(-1.0f, true, 0.03f) == 1.0f);  // inverted full press (-32768)
+    CHECK(PcInput::NormalizeWheelPedal(-1.0f, false, 0.03f) == 0.0f); // non-inverted resting
+    CHECK(PcInput::NormalizeWheelPedal(1.0f, false, 0.03f) == 1.0f);  // non-inverted full press
+    {
+        float cg = 0.0f, cb = 0.0f;
+        PcInput::MapWheelCombinedPedal(-0.6f, true, 0.04f, cg, cb);
+        CHECK(cg > 0.55f && cb == 0.0f);
+        PcInput::MapWheelCombinedPedal(0.8f, true, 0.04f, cg, cb);
+        CHECK(cg == 0.0f && cb > 0.75f);
+    }
+    {
+        SDL_VirtualJoystickDesc wdesc{};
+        wdesc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+        wdesc.type = SDL_JOYSTICK_TYPE_WHEEL;
+        wdesc.naxes = 4;
+        wdesc.nbuttons = 8;
+        wdesc.nhats = 1;
+        wdesc.name = "Logitech G29 Racing Wheel";
+        int w_idx = SDL_JoystickAttachVirtualEx(&wdesc);
+        CHECK(w_idx >= 0);
+        SDL_PumpEvents();
+
+        PcConfig wcfg;
+        wcfg.wheel_enabled = true;
+        wcfg.wheel_steer_axis = 0;
+        wcfg.wheel_throttle_axis = 1;
+        wcfg.wheel_brake_axis = 2;
+        wcfg.wheel_invert_pedals = true;
+        wcfg.wheel_deadzone = 0.02f;
+        wcfg.wheel_linearity = 1.0f;
+        PcInput winp;
+        winp.Init(wcfg);
+        CHECK(winp.ConnectedWheelCount() == 1);
+
+        SDL_JoystickID wjid = SDL_JoystickGetDeviceInstanceID(w_idx);
+        SDL_Event je{};
+        je.type = SDL_JOYAXISMOTION;
+        je.jaxis.which = wjid;
+        je.jaxis.axis = 0; je.jaxis.value = 16384; // +0.50 steer right
+        winp.ProcessEvent(je);
+        je.jaxis.axis = 1; je.jaxis.value = -32767; // full inverted gas -> 1.0
+        winp.ProcessEvent(je);
+        je.jaxis.axis = 2; je.jaxis.value = 0; // half inverted brake -> 0.5
+        winp.ProcessEvent(je);
+        je.type = SDL_JOYHATMOTION;
+        je.jhat.which = wjid;
+        je.jhat.hat = 0;
+        je.jhat.value = SDL_HAT_RIGHT;
+        winp.ProcessEvent(je);
+
+        float ws = 0.0f, wt = 0.0f, wb = 0.0f;
+        winp.CurrentTelemetry(ws, wt, wb);
+        CHECK(ws > 0.45f && ws < 0.55f);
+        CHECK(wt > 0.98f);
+        CHECK(wb > 0.45f && wb < 0.55f);
+
+        pad_btns.clear();
+        winp.DispatchToGuest(cpu, loader, jvm, 0);
+        bool saw_hat_right = false;
+        for (auto [dev, ord] : pad_btns) {
+            if (ord == static_cast<int32_t>(Rr3Button::DpadRight)) saw_hat_right = true;
+        }
+        CHECK(saw_hat_right);
+
+        CHECK(SDL_JoystickDetachVirtual(w_idx) == 0);
+        je.type = SDL_JOYDEVICEREMOVED;
+        je.jdevice.which = wjid;
+        winp.ProcessEvent(je);
+        CHECK(winp.ConnectedWheelCount() == 0);
+    }
+
     std::printf("  [PASS] test_virtual_gamepad_profiles_and_detection (Xbox/DS4/DualSense/SwitchPro + SDL virtual hotplug)\n");
 }
 
@@ -582,6 +658,14 @@ void TestConfigQualityVerboseAndDistTools() {
     out_cfg.pad_brake_2 = "B";
     out_cfg.pad_camera_2 = "";
     out_cfg.pad_rear_view = "LB";
+    out_cfg.wheel_enabled = true;
+    out_cfg.wheel_steer_axis = 0;
+    out_cfg.wheel_throttle_axis = 2;
+    out_cfg.wheel_brake_axis = 3;
+    out_cfg.wheel_invert_pedals = false;
+    out_cfg.wheel_combined_pedals = true;
+    out_cfg.wheel_deadzone = 0.05f;
+    out_cfg.wheel_linearity = 1.25f;
     out_cfg.fps_cap = 144;
     out_cfg.render_scale = 1.25f;
     out_cfg.anisotropy = 8;
@@ -606,6 +690,14 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(in_cfg.pad_brake_2 == "B");
     CHECK(in_cfg.pad_camera_2.empty());
     CHECK(in_cfg.pad_rear_view == "LB");
+    CHECK(in_cfg.wheel_enabled);
+    CHECK(in_cfg.wheel_steer_axis == 0);
+    CHECK(in_cfg.wheel_throttle_axis == 2);
+    CHECK(in_cfg.wheel_brake_axis == 3);
+    CHECK(!in_cfg.wheel_invert_pedals);
+    CHECK(in_cfg.wheel_combined_pedals);
+    CHECK(std::fabs(in_cfg.wheel_deadzone - 0.05f) < 0.005f);
+    CHECK(std::fabs(in_cfg.wheel_linearity - 1.25f) < 0.01f);
     CHECK(in_cfg.fps_cap == 144);
     CHECK(std::fabs(in_cfg.render_scale - 1.25f) < 0.01f);
     CHECK(in_cfg.anisotropy == 8);

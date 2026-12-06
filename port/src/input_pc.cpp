@@ -51,10 +51,12 @@ void PcInput::Init(const PcConfig& cfg) {
     pad_keys_.rear_view_alt = ParsePadInputName(cfg_.pad_rear_view_2);
     pad_keys_.pause = ParsePadInputName(cfg_.pad_pause);
     initialized_ = true;
-    // Open any already-attached SDL GameControllers (Xbox/XInput, DS4, DualSense, Switch Pro, virtual).
+    // Open any already-attached racing wheels (if enabled) and SDL GameControllers.
     int num_joys = SDL_NumJoysticks();
     for (int i = 0; i < num_joys; ++i) {
-        if (SDL_IsGameController(i)) {
+        if (ShouldOpenAsWheel(i)) {
+            OpenWheel(i);
+        } else if (SDL_IsGameController(i)) {
             OpenGamepad(i);
         }
     }
@@ -69,6 +71,13 @@ void PcInput::Shutdown() {
         }
     }
     pads_.clear();
+    for (auto& [id, wh] : wheels_) {
+        if (wh.joy) {
+            SDL_JoystickClose(wh.joy);
+            wh.joy = nullptr;
+        }
+    }
+    wheels_.clear();
     {
         std::lock_guard<std::mutex> lk(fmod_mtx_);
         fmod_group_names_.clear();
@@ -115,6 +124,36 @@ std::string PcInput::DetectControllerFamily(const std::string& name, SDL_GameCon
     if (low.find("switch") != std::string::npos || low.find("pro controller") != std::string::npos) return "Switch Pro";
     if (low.find("xbox") != std::string::npos || low.find("xinput") != std::string::npos) return "Xbox/XInput";
     return "Gamepad";
+}
+
+bool PcInput::IsWheelDeviceName(const std::string& name) {
+    const std::string low = ToLowerAsciiStr(name);
+    static constexpr const char* kWheelTokens[] = {
+        "wheel", "g29", "g920", "g923", "g27", "g25", "driving force",
+        "t300", "t150", "t500", "tmx", "tx racing", "thrustmaster",
+        "fanatec", "moza", "simagic", "cammus", "pxn", "racing",
+    };
+    for (const char* tok : kWheelTokens) {
+        if (low.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
+float PcInput::NormalizeWheelPedal(float raw, bool invert, float deadzone) {
+    const float clamped = std::clamp(raw, -1.0f, 1.0f);
+    const float norm = invert ? ((1.0f - clamped) * 0.5f) : ((clamped + 1.0f) * 0.5f);
+    const float dz = std::clamp(deadzone, 0.0f, 0.25f);
+    if (norm <= dz) return 0.0f;
+    return std::clamp((norm - dz) / std::max(0.05f, 1.0f - dz), 0.0f, 1.0f);
+}
+
+void PcInput::MapWheelCombinedPedal(float raw, bool invert, float deadzone,
+                                    float& out_throttle, float& out_brake) {
+    const float s = std::clamp(invert ? -raw : raw, -1.0f, 1.0f);
+    const float dz = std::clamp(deadzone, 0.0f, 0.25f);
+    const float denom = std::max(0.05f, 1.0f - dz);
+    out_throttle = (s > dz) ? std::clamp((s - dz) / denom, 0.0f, 1.0f) : 0.0f;
+    out_brake = (s < -dz) ? std::clamp((-s - dz) / denom, 0.0f, 1.0f) : 0.0f;
 }
 
 PadInput PcInput::ParsePadInputName(const std::string& name) {
@@ -206,7 +245,16 @@ RumbleSoundKind PcInput::ClassifyAudioAsset(const std::string& path) {
     return RumbleSoundKind::None;
 }
 
+bool PcInput::ShouldOpenAsWheel(int joystick_index) const {
+    if (!cfg_.wheel_enabled) return false;
+    if (SDL_JoystickGetDeviceType(joystick_index) == SDL_JOYSTICK_TYPE_WHEEL) return true;
+    const char* nm = SDL_JoystickNameForIndex(joystick_index);
+    if (nm && IsWheelDeviceName(nm)) return true;
+    return !SDL_IsGameController(joystick_index);
+}
+
 void PcInput::OpenGamepad(int joystick_index) {
+    if (ShouldOpenAsWheel(joystick_index)) return;
     SDL_GameController* gc = SDL_GameControllerOpen(joystick_index);
     if (!gc) return;
     SDL_Joystick* joy = SDL_GameControllerGetJoystick(gc);
@@ -255,6 +303,59 @@ void PcInput::CloseGamepad(SDL_JoystickID instance_id) {
     pads_.erase(it);
 }
 
+void PcInput::OpenWheel(int joystick_index) {
+    SDL_Joystick* joy = SDL_JoystickOpen(joystick_index);
+    if (!joy) return;
+    SDL_JoystickID inst_id = SDL_JoystickInstanceID(joy);
+    if (inst_id < 0 || wheels_.count(inst_id) || pads_.count(inst_id)) {
+        SDL_JoystickClose(joy);
+        return;
+    }
+
+    WheelState st;
+    st.joy = joy;
+    st.instance_id = inst_id;
+    st.device_id = next_pad_dev_id_++;
+    const char* nm = SDL_JoystickName(joy);
+    st.name = nm ? nm : "PC Racing Wheel";
+    char guid_buf[64]{};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joy), guid_buf, sizeof(guid_buf));
+    st.guid = guid_buf;
+    const int naxes = std::max(0, SDL_JoystickNumAxes(joy));
+    st.raw_axes.assign(static_cast<size_t>(naxes), 0.0f);
+    for (int a = 0; a < naxes; ++a) {
+        st.raw_axes[static_cast<size_t>(a)] = std::clamp(
+            static_cast<float>(SDL_JoystickGetAxis(joy, a)) / 32767.0f, -1.0f, 1.0f);
+    }
+
+    std::fprintf(stdout, "[INPUT] Racing wheel connected: '%s' (devId=%d, axes=%d, btns=%d, guid=%s)\n",
+                 st.name.c_str(), st.device_id, naxes, SDL_JoystickNumButtons(joy), st.guid.c_str());
+    wheels_[inst_id] = std::move(st);
+}
+
+void PcInput::CloseWheel(SDL_JoystickID instance_id) {
+    auto it = wheels_.find(instance_id);
+    if (it == wheels_.end()) return;
+    std::fprintf(stdout, "[INPUT] Racing wheel disconnected: '%s' (devId=%d)\n",
+                 it->second.name.c_str(), it->second.device_id);
+    if (it->second.announced) {
+        pending_disconnects_.push_back(it->second.device_id);
+    }
+    if (it->second.joy) {
+        SDL_JoystickClose(it->second.joy);
+    }
+    wheels_.erase(it);
+}
+
+std::vector<std::string> PcInput::ConnectedWheelNames() const {
+    std::vector<std::string> out;
+    out.reserve(wheels_.size());
+    for (const auto& [id, w] : wheels_) {
+        out.push_back(w.name);
+    }
+    return out;
+}
+
 std::vector<std::string> PcInput::ConnectedGamepadNames() const {
     std::vector<std::string> out;
     out.reserve(pads_.size());
@@ -283,6 +384,10 @@ void PcInput::ResetAllInputs() {
         p.raw_buttons.fill(false);
         p.raw_lt = 0.0f;
         p.raw_rt = 0.0f;
+    }
+    for (auto& [id, w] : wheels_) {
+        w.axes.fill(0.0f);
+        w.buttons.fill(false);
     }
     {
         std::lock_guard<std::mutex> lk(fmod_mtx_);
@@ -324,6 +429,14 @@ void PcInput::CurrentTelemetry(float& out_steer, float& out_throttle, float& out
         if (std::fabs(ps) > std::fabs(out_steer)) out_steer = ps;
         if (pt > out_throttle) out_throttle = pt;
         if (pb > out_brake) out_brake = pb;
+    }
+    for (const auto& [id, w] : wheels_) {
+        const float ws = std::clamp(w.axes[static_cast<size_t>(Rr3Axis::LThumbX)], -1.0f, 1.0f);
+        const float wt = std::clamp(w.axes[static_cast<size_t>(Rr3Axis::RTrigger)], 0.0f, 1.0f);
+        const float wb = std::clamp(w.axes[static_cast<size_t>(Rr3Axis::LTrigger)], 0.0f, 1.0f);
+        if (std::fabs(ws) > std::fabs(out_steer)) out_steer = ws;
+        if (wt > out_throttle) out_throttle = wt;
+        if (wb > out_brake) out_brake = wb;
     }
 }
 
@@ -523,9 +636,53 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
     } else if (e.type == SDL_KEYUP) {
         SetKeyState(e.key.keysym.sym, false);
     } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-        OpenGamepad(e.cdevice.which);
+        if (!ShouldOpenAsWheel(e.cdevice.which)) {
+            OpenGamepad(e.cdevice.which);
+        }
     } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
         CloseGamepad(e.cdevice.which);
+    } else if (e.type == SDL_JOYDEVICEADDED) {
+        if (ShouldOpenAsWheel(e.jdevice.which)) {
+            OpenWheel(e.jdevice.which);
+        }
+    } else if (e.type == SDL_JOYDEVICEREMOVED) {
+        CloseWheel(e.jdevice.which);
+    } else if (e.type == SDL_JOYAXISMOTION) {
+        auto it = wheels_.find(e.jaxis.which);
+        if (it == wheels_.end()) return;
+        auto& w = it->second;
+        const size_t ax = static_cast<size_t>(e.jaxis.axis);
+        if (ax >= w.raw_axes.size()) w.raw_axes.resize(ax + 1, 0.0f);
+        w.raw_axes[ax] = std::clamp(static_cast<float>(e.jaxis.value) / 32767.0f, -1.0f, 1.0f);
+        ApplyWheelAxes(w);
+    } else if (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_JOYBUTTONUP) {
+        auto it = wheels_.find(e.jbutton.which);
+        if (it == wheels_.end()) return;
+        auto& w = it->second;
+        const bool down = (e.type == SDL_JOYBUTTONDOWN);
+        auto set_wb = [&](Rr3Button b) { w.buttons[static_cast<size_t>(b)] = down; };
+        switch (e.jbutton.button) {
+            case 0: set_wb(Rr3Button::A); break;     // Confirm / primary face button
+            case 1: set_wb(Rr3Button::B); break;     // Back / look back
+            case 2: set_wb(Rr3Button::X); break;     // Secondary face
+            case 3: set_wb(Rr3Button::Y); break;     // Camera
+            case 4: set_wb(Rr3Button::R1); break;    // Left paddle -> Camera
+            case 5: set_wb(Rr3Button::L1); break;    // Right paddle -> Look back
+            case 6:
+            case 7:
+            case 8:
+            case 9: set_wb(Rr3Button::Start); break; // Menu / pause
+            default: break;
+        }
+    } else if (e.type == SDL_JOYHATMOTION) {
+        auto it = wheels_.find(e.jhat.which);
+        if (it == wheels_.end()) return;
+        auto& w = it->second;
+        const uint8_t hv = e.jhat.value;
+        w.buttons[static_cast<size_t>(Rr3Button::DpadUp)]    = (hv & SDL_HAT_UP) != 0;
+        w.buttons[static_cast<size_t>(Rr3Button::DpadDown)]  = (hv & SDL_HAT_DOWN) != 0;
+        w.buttons[static_cast<size_t>(Rr3Button::DpadLeft)]  = (hv & SDL_HAT_LEFT) != 0;
+        w.buttons[static_cast<size_t>(Rr3Button::DpadRight)] = (hv & SDL_HAT_RIGHT) != 0;
     } else if (e.type == SDL_CONTROLLERAXISMOTION) {
         auto it = pads_.find(e.caxis.which);
         if (it == pads_.end()) return;
@@ -651,6 +808,32 @@ void PcInput::ApplyPadBindings(PadState& p) const {
         !is_remapped(PadInput::L3) && raw_btn(SDL_CONTROLLER_BUTTON_LEFTSTICK);
     p.buttons[static_cast<size_t>(Rr3Button::RThumbPress)] =
         !is_remapped(PadInput::R3) && raw_btn(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+}
+
+void PcInput::ApplyWheelAxes(WheelState& w) const {
+    auto axis_val = [&](int idx) -> float {
+        if (idx < 0 || static_cast<size_t>(idx) >= w.raw_axes.size()) return 0.0f;
+        return w.raw_axes[static_cast<size_t>(idx)];
+    };
+    const float raw_steer = axis_val(cfg_.wheel_steer_axis);
+    w.axes[static_cast<size_t>(Rr3Axis::LThumbX)] =
+        ApplyStickCurve(raw_steer, cfg_.wheel_deadzone, cfg_.wheel_linearity);
+
+    float gas = 0.0f;
+    float brk = 0.0f;
+    if (cfg_.wheel_combined_pedals) {
+        MapWheelCombinedPedal(axis_val(cfg_.wheel_throttle_axis),
+                              cfg_.wheel_invert_pedals, cfg_.wheel_deadzone, gas, brk);
+    } else {
+        gas = NormalizeWheelPedal(axis_val(cfg_.wheel_throttle_axis),
+                                  cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
+        brk = NormalizeWheelPedal(axis_val(cfg_.wheel_brake_axis),
+                                  cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
+    }
+    w.axes[static_cast<size_t>(Rr3Axis::RTrigger)] = gas;
+    w.axes[static_cast<size_t>(Rr3Axis::LTrigger)] = brk;
+    w.buttons[static_cast<size_t>(Rr3Button::R2)]  = (gas > 0.25f);
+    w.buttons[static_cast<size_t>(Rr3Button::L2)]  = (brk > 0.25f);
 }
 
 void PcInput::UpdateFrame(float dt_sec) {
@@ -1262,6 +1445,47 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
                         static_cast<uint64_t>(i)
                     });
                     pad.prev_buttons[i] = pad.buttons[i];
+                }
+            }
+        }
+    }
+
+    // 4b. Announce and dispatch physical racing wheels
+    for (auto& [inst_id, wh] : wheels_) {
+        if (!wh.announced && fn_conn && cm_cls) {
+            uint64_t jname = jvm.NewStringUtf(wh.name);
+            uint64_t jdesc = jvm.NewStringUtf(wh.guid);
+            cpu.CallGuest(fn_conn, {
+                env_ptr, cm_cls, jname, jdesc,
+                static_cast<uint64_t>(wh.device_id),
+                static_cast<uint64_t>(kFullControllerFlags)
+            });
+            wh.announced = true;
+        }
+        if (fn_axis && cm_cls) {
+            for (size_t i = 0; i < wh.axes.size(); ++i) {
+                if (std::fabs(wh.axes[i] - wh.prev_axes[i]) > 1e-4f) {
+                    cpu.CallGuestTyped(fn_axis, {
+                        GuestCallArg::Ptr(env_ptr),
+                        GuestCallArg::Ptr(cm_cls),
+                        GuestCallArg::I32(wh.device_id),
+                        GuestCallArg::F32(wh.axes[i]),
+                        GuestCallArg::I32(static_cast<int32_t>(i))
+                    });
+                    wh.prev_axes[i] = wh.axes[i];
+                }
+            }
+        }
+        if (fn_btn && cm_cls) {
+            for (size_t i = 0; i < wh.buttons.size(); ++i) {
+                if (wh.buttons[i] != wh.prev_buttons[i]) {
+                    cpu.CallGuest(fn_btn, {
+                        env_ptr, cm_cls,
+                        static_cast<uint64_t>(wh.device_id),
+                        wh.buttons[i] ? 1ULL : 0ULL,
+                        static_cast<uint64_t>(i)
+                    });
+                    wh.prev_buttons[i] = wh.buttons[i];
                 }
             }
         }

@@ -414,6 +414,14 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             else if (key == "pad_rear_view") cfg.pad_rear_view = parse_opt_key(val);
             else if (key == "pad_rear_view_2") cfg.pad_rear_view_2 = parse_opt_key(val);
             else if (key == "pad_pause") cfg.pad_pause = parse_opt_key(val);
+            else if (key == "wheel_enabled") cfg.wheel_enabled = ParseBool(val);
+            else if (key == "wheel_steer_axis") cfg.wheel_steer_axis = std::clamp(std::stoi(val), 0, 7);
+            else if (key == "wheel_throttle_axis") cfg.wheel_throttle_axis = std::clamp(std::stoi(val), 0, 7);
+            else if (key == "wheel_brake_axis") cfg.wheel_brake_axis = std::clamp(std::stoi(val), 0, 7);
+            else if (key == "wheel_invert_pedals") cfg.wheel_invert_pedals = ParseBool(val);
+            else if (key == "wheel_combined_pedals") cfg.wheel_combined_pedals = ParseBool(val);
+            else if (key == "wheel_deadzone") cfg.wheel_deadzone = std::clamp(std::stof(val), 0.0f, 0.25f);
+            else if (key == "wheel_linearity") cfg.wheel_linearity = std::clamp(std::stof(val), 0.5f, 2.0f);
             else if (key == "key_throttle") cfg.key_throttle = val;
             else if (key == "key_throttle_2") cfg.key_throttle_2 = parse_opt_key(val);
             else if (key == "key_brake") cfg.key_brake = val;
@@ -523,6 +531,14 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "pad_rear_view=" << (cfg.pad_rear_view.empty() ? "None" : cfg.pad_rear_view) << "\n"
         << "pad_rear_view_2=" << (cfg.pad_rear_view_2.empty() ? "None" : cfg.pad_rear_view_2) << "\n"
         << "pad_pause=" << (cfg.pad_pause.empty() ? "None" : cfg.pad_pause) << "\n"
+        << "wheel_enabled=" << (cfg.wheel_enabled ? "true" : "false") << "\n"
+        << "wheel_steer_axis=" << cfg.wheel_steer_axis << "\n"
+        << "wheel_throttle_axis=" << cfg.wheel_throttle_axis << "\n"
+        << "wheel_brake_axis=" << cfg.wheel_brake_axis << "\n"
+        << "wheel_invert_pedals=" << (cfg.wheel_invert_pedals ? "true" : "false") << "\n"
+        << "wheel_combined_pedals=" << (cfg.wheel_combined_pedals ? "true" : "false") << "\n"
+        << "wheel_deadzone=" << cfg.wheel_deadzone << "\n"
+        << "wheel_linearity=" << cfg.wheel_linearity << "\n"
         << "key_throttle=" << cfg.key_throttle << "\n"
         << "key_throttle_2=" << (cfg.key_throttle_2.empty() ? "None" : cfg.key_throttle_2) << "\n"
         << "key_brake=" << cfg.key_brake << "\n"

@@ -314,6 +314,7 @@ enum class HitKind {
     DropAniso,
     DropVersion,
     DropPadBind,
+    DropWheelAxis,
     ToggleVsync,
     ToggleMenuFps,
     ToggleFpsOverlay,
@@ -338,6 +339,11 @@ enum class HitKind {
     SliderGamepadSens,
     ToggleRumble,
     SliderRumbleStrength,
+    ToggleWheelEnabled,
+    ToggleWheelInvert,
+    ToggleWheelCombined,
+    SliderWheelDeadzone,
+    SliderWheelLinearity,
     SliderCameraFov,
     KeyBind,
     BtnResetKeys,
@@ -1797,6 +1803,9 @@ public:
     SpringState sp_mouse_scroll;
     SpringState sp_mouse_steer;
     SpringState sp_rumble;
+    SpringState sp_wheel_enabled;
+    SpringState sp_wheel_invert;
+    SpringState sp_wheel_combined;
     SpringState sp_auto_update;
     SpringState sp_press;
     SpringState sp_mascot_bounce;
@@ -2090,6 +2099,9 @@ public:
         sp_mouse_scroll.Snap(cfg.mouse_wheel_scroll ? 1.0f : 0.0f);
         sp_mouse_steer.Snap(cfg.mouse_steering ? 1.0f : 0.0f);
         sp_rumble.Snap(cfg.gamepad_rumble ? 1.0f : 0.0f);
+        sp_wheel_enabled.Snap(cfg.wheel_enabled ? 1.0f : 0.0f);
+        sp_wheel_invert.Snap(cfg.wheel_invert_pedals ? 1.0f : 0.0f);
+        sp_wheel_combined.Snap(cfg.wheel_combined_pedals ? 1.0f : 0.0f);
         sp_auto_update.Snap(cfg.auto_install_updates ? 1.0f : 0.0f);
         sp_press.Snap(1.0f);
         sp_mascot_bounce.Snap(1.0f);
@@ -2122,6 +2134,9 @@ public:
         moving |= sp_mouse_scroll.Step(dt, 0.18f);
         moving |= sp_mouse_steer.Step(dt, 0.18f);
         moving |= sp_rumble.Step(dt, 0.18f);
+        moving |= sp_wheel_enabled.Step(dt, 0.18f);
+        moving |= sp_wheel_invert.Step(dt, 0.18f);
+        moving |= sp_wheel_combined.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
         moving |= sp_mascot_bounce.Step(dt, 0.18f);
@@ -2610,6 +2625,7 @@ public:
     static bool IsSliderKind(HitKind k) {
         return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
                k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength ||
+               k == HitKind::SliderWheelDeadzone || k == HitKind::SliderWheelLinearity ||
                k == HitKind::SliderCameraFov || k == HitKind::SliderSharpen ||
                k == HitKind::SliderGamma || k == HitKind::SliderVibrance;
     }
@@ -2638,6 +2654,16 @@ public:
             }
             case HitKind::SliderRumbleStrength: {
                 cfg.gamepad_rumble_strength = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            case HitKind::SliderWheelDeadzone: {
+                float v = t * 0.25f;
+                cfg.wheel_deadzone = std::clamp(std::round(v * 100.0f) / 100.0f, 0.0f, 0.25f);
+                break;
+            }
+            case HitKind::SliderWheelLinearity: {
+                float v = 0.5f + t * (2.0f - 0.5f);
+                cfg.wheel_linearity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.5f, 2.0f);
                 break;
             }
             case HitKind::SliderCameraFov: {
@@ -3064,8 +3090,8 @@ public:
             }
         } else if (active_tab == 2) {
             // Controls sub-tab switcher + Reset button (y=54..84)
-            DrawSegmented(g, f_sub_semi, kContentX, 54, 300, 30,
-                          {L"Keyboard", L"Gamepad", L"Mouse"},
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 336, 30,
+                          {L"Keyboard", L"Gamepad", L"Mouse & Wheel"},
                           controls_subtab, sp_ctrl_subtab.val, HitKind::ControlsSubTab);
             DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
                        controls_subtab == 0 ? L"Reset keys" : L"Reset defaults", HitKind::BtnResetKeys);
@@ -3162,29 +3188,62 @@ public:
                 DrawSlider(g, f_mono, kContentX + 240, 460, kContentW - 256, 50,
                            cfg.gamepad_rumble_strength, val_buf, HitKind::SliderRumbleStrength, !cfg.gamepad_rumble);
             } else {
-                // Sub-tab 2: Mouse controls
-                draw_txt(kContentX, 94, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
-                DrawGroupedContainer(g, kContentX, 116, kContentW, 152, {168, 220});
+                // Sub-tab 2: Mouse & Steering wheel
+                draw_txt(kContentX, 92, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
+                DrawGroupedContainer(g, kContentX, 112, kContentW, 142, {160, 208});
 
-                draw_txt(kContentX + 16, 123, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
-                draw_txt(kContentX + 16, 143, 380, 18, L"Use the mouse wheel to scroll menus and the garage", f_sub, br_card_sub);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 130, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
+                draw_txt(kContentX + 16, 117, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 137, 380, 18, L"Scroll menus and the garage (Shift for sideways)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 124, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
 
-                draw_txt(kContentX + 16, 175, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
-                draw_txt(kContentX + 16, 195, 390, 18, L"Press M or middle-click in a race to steer with your mouse", f_sub, br_card_sub);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 182, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
+                draw_txt(kContentX + 16, 165, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 185, 390, 18, L"Press M or middle-click in a race (Esc unlocks)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 172, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
 
                 wchar_t val_buf[32]{};
                 swprintf_s(val_buf, L"%.2fx", cfg.mouse_steer_sensitivity);
-                draw_txt(kContentX + 16, 220, 200, 48, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
+                draw_txt(kContentX + 16, 208, 200, 46, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
                          cfg.mouse_steering ? br_card_txt : br_card_sub);
-                DrawSlider(g, f_mono, kContentX + 240, 220, kContentW - 256, 48,
+                DrawSlider(g, f_mono, kContentX + 240, 208, kContentW - 256, 46,
                            (cfg.mouse_steer_sensitivity - 0.2f) / (3.0f - 0.2f),
                            val_buf, HitKind::SliderMouseSens, !cfg.mouse_steering);
 
-                draw_txt(kContentX, 280, kContentW, 20,
-                         L"Hold Shift while scrolling to go sideways. Esc unlocks the mouse.",
-                         f_sub, pal.alt ? br_sec : br_mut);
+                draw_txt(kContentX, 264, 200, 18, L"Steering wheel & pedals", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 220, 264, kContentW - 220, 18, L"DirectInput · G29 · T300 · Moza", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                DrawGroupedContainer(g, kContentX, 284, kContentW, 234, {328, 376, 422, 470});
+
+                draw_txt(kContentX + 16, 284, 260, 44, L"Wheel support", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 294, sp_wheel_enabled.val, HitKind::ToggleWheelEnabled);
+
+                wchar_t ax_lbl[16]{};
+                auto draw_ax_drop = [&](int x, int lbl_w, int drop_w, const wchar_t* name, int ax_num, int slot, bool dim, bool combined_brake = false) {
+                    swprintf_s(ax_lbl, L"Axis %d", ax_num);
+                    draw_txt(x, 328, lbl_w, 48, name, f_sub_semi, dim ? br_card_sub : br_card_txt);
+                    DrawDropdownButton(g, f_sub, x + lbl_w + 2, 338, drop_w, 28,
+                                       combined_brake ? L"Combined" : ax_lbl, HitKind::DropWheelAxis, slot);
+                };
+                draw_ax_drop(kContentX + 16,  42, 110, L"Steer", cfg.wheel_steer_axis,    0, !cfg.wheel_enabled);
+                draw_ax_drop(kContentX + 190, 30, 110, L"Gas",   cfg.wheel_throttle_axis, 1, !cfg.wheel_enabled);
+                draw_ax_drop(kContentX + 354, 44, 112, L"Brake", cfg.wheel_brake_axis,    2, !cfg.wheel_enabled || cfg.wheel_combined_pedals, cfg.wheel_combined_pedals);
+
+                draw_txt(kContentX + 16, 376, 170, 46, L"Invert pedals", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawToggleSwitch(g, kContentX + 206, 387, sp_wheel_invert.val, HitKind::ToggleWheelInvert);
+                draw_txt(kContentX + 276, 376, 180, 46, L"Combined pedals", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 387, sp_wheel_combined.val, HitKind::ToggleWheelCombined);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.wheel_deadzone * 100.0f)));
+                draw_txt(kContentX + 16, 422, 200, 48, L"Wheel deadzone", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 422, kContentW - 256, 48,
+                           cfg.wheel_deadzone / 0.25f, val_buf, HitKind::SliderWheelDeadzone, !cfg.wheel_enabled);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.wheel_linearity * 100.0f)));
+                draw_txt(kContentX + 16, 470, 200, 48, L"Steering linearity", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 470, kContentW - 256, 48,
+                           (cfg.wheel_linearity - 0.5f) / (2.0f - 0.5f), val_buf, HitKind::SliderWheelLinearity, !cfg.wheel_enabled);
             }
         } else if (active_tab == 3) {
             // Pane 3: Files & saves
@@ -3579,6 +3638,43 @@ public:
                 }
                 break;
             }
+            case HitKind::DropWheelAxis: {
+                if (idx >= 0 && idx <= 2) {
+                    if (idx == 2 && cfg.wheel_combined_pedals) break;
+                    std::vector<std::wstring> items;
+                    for (int a = 0; a < 8; ++a) items.push_back(L"Axis " + std::to_wstring(a));
+                    int* field = (idx == 0) ? &cfg.wheel_steer_axis
+                                            : ((idx == 1) ? &cfg.wheel_throttle_axis : &cfg.wheel_brake_axis);
+                    int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind, idx), items, *field, pal);
+                    if (pick >= 0 && pick < 8 && pick != *field) {
+                        *field = pick;
+                        dirty = true;
+                        SetToast(L"Unsaved changes");
+                    }
+                }
+                break;
+            }
+            case HitKind::ToggleWheelEnabled:
+                cfg.wheel_enabled = !cfg.wheel_enabled;
+                sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleWheelInvert:
+                cfg.wheel_invert_pedals = !cfg.wheel_invert_pedals;
+                sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleWheelCombined:
+                cfg.wheel_combined_pedals = !cfg.wheel_combined_pedals;
+                sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ControlsSubTab:
                 if (controls_subtab != idx) {
                     ReadEditsToConfig();
@@ -3694,9 +3790,20 @@ public:
                     cfg.mouse_wheel_scroll = def.mouse_wheel_scroll;
                     cfg.mouse_steering = def.mouse_steering;
                     cfg.mouse_steer_sensitivity = def.mouse_steer_sensitivity;
+                    cfg.wheel_enabled = def.wheel_enabled;
+                    cfg.wheel_steer_axis = def.wheel_steer_axis;
+                    cfg.wheel_throttle_axis = def.wheel_throttle_axis;
+                    cfg.wheel_brake_axis = def.wheel_brake_axis;
+                    cfg.wheel_invert_pedals = def.wheel_invert_pedals;
+                    cfg.wheel_combined_pedals = def.wheel_combined_pedals;
+                    cfg.wheel_deadzone = def.wheel_deadzone;
+                    cfg.wheel_linearity = def.wheel_linearity;
                     sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
                     sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
-                    SetToast(L"Mouse reset", kColGreen);
+                    sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                    sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                    sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
+                    SetToast(L"Mouse & wheel reset", kColGreen);
                     StartAnimTimer();
                 }
                 dirty = true;

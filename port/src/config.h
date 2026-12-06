@@ -70,6 +70,14 @@ struct PcConfig {
     std::string pad_rear_view = "B";
     std::string pad_rear_view_2 = "RB";
     std::string pad_pause = "Start";
+    bool wheel_enabled = false;
+    int wheel_steer_axis = 0;
+    int wheel_throttle_axis = 1;
+    int wheel_brake_axis = 2;
+    bool wheel_invert_pedals = true;
+    bool wheel_combined_pedals = false;
+    float wheel_deadzone = 0.03f;
+    float wheel_linearity = 1.0f;
     std::string key_throttle = "W";
     std::string key_throttle_2 = "Up";
     std::string key_brake = "S";

@@ -66,6 +66,14 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo pad_rear_view=B
     echo pad_rear_view_2=RB
     echo pad_pause=Start
+    echo wheel_enabled=false
+    echo wheel_steer_axis=0
+    echo wheel_throttle_axis=1
+    echo wheel_brake_axis=2
+    echo wheel_invert_pedals=true
+    echo wheel_combined_pedals=false
+    echo wheel_deadzone=0.03
+    echo wheel_linearity=1.0
     echo key_throttle=W
     echo key_throttle_2=Up
     echo key_brake=S
