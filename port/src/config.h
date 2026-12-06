@@ -61,6 +61,15 @@ struct PcConfig {
     float gamepad_sensitivity = 1.0f;
     bool gamepad_rumble = true;
     float gamepad_rumble_strength = 0.80f;
+    std::string pad_throttle = "RT";
+    std::string pad_throttle_2 = "A";
+    std::string pad_brake = "LT";
+    std::string pad_brake_2 = "X";
+    std::string pad_camera = "Y";
+    std::string pad_camera_2 = "LB";
+    std::string pad_rear_view = "B";
+    std::string pad_rear_view_2 = "RB";
+    std::string pad_pause = "Start";
     std::string key_throttle = "W";
     std::string key_throttle_2 = "Up";
     std::string key_brake = "S";

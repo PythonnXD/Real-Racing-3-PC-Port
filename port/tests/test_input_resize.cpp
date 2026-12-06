@@ -311,6 +311,58 @@ void TestVirtualGamepadProfilesAndDetection() {
     }
     CHECK(pad_a && pad_x && pad_rb_rear && pad_lb_cam);
 
+    // Verify custom gamepad button & trigger remapping (including swapping LT/RT triggers and assigning triggers to actions)
+    CHECK(PcInput::ParsePadInputName("B") == PadInput::B);
+    CHECK(PcInput::ParsePadInputName("L1") == PadInput::LB);
+    CHECK(PcInput::ParsePadInputName("R1") == PadInput::RB);
+    CHECK(PcInput::ParsePadInputName("LT") == PadInput::LT);
+    CHECK(PcInput::ParsePadInputName("R2") == PadInput::RT);
+    CHECK(PcInput::ParsePadInputName("None") == PadInput::None);
+    {
+        in.ResetAllInputs();
+        in.DispatchToGuest(cpu, loader, jvm, 0);
+        pad_btns.clear();
+
+        PadBindings custom{};
+        custom.throttle = PadInput::LT;       // left-handed trigger swap: LT -> analog gas
+        custom.throttle_alt = PadInput::None;
+        custom.brake = PadInput::B;           // B -> digital brake
+        custom.brake_alt = PadInput::None;
+        custom.camera = PadInput::RT;         // RT trigger -> Camera (Y)
+        custom.camera_alt = PadInput::None;
+        custom.rear_view = PadInput::LB;      // LB -> Look back (B)
+        custom.rear_view_alt = PadInput::None;
+        custom.pause = PadInput::Start;
+        in.SetPadBindings(custom);
+
+        SDL_Event te{};
+        te.type = SDL_CONTROLLERAXISMOTION;
+        te.caxis.which = SDL_JoystickGetDeviceInstanceID(dev_idx);
+        te.caxis.axis = SDL_CONTROLLER_AXIS_TRIGGERLEFT;
+        te.caxis.value = 26214; // ~0.80 -> remapped to analog throttle (RTrigger)
+        in.ProcessEvent(te);
+        te.caxis.axis = SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+        te.caxis.value = 32767; // 1.00 -> remapped to Camera (Y)
+        in.ProcessEvent(te);
+        send_pad_btn(SDL_CONTROLLER_BUTTON_B);             // remapped -> Brake (Rr3Button::X)
+        send_pad_btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);  // remapped -> Look back (Rr3Button::B)
+        in.DispatchToGuest(cpu, loader, jvm, 0);
+
+        bool got_brake_x = false, got_cam_y = false, got_rear_b = false, got_old_l1 = false;
+        for (auto [dev, ord] : pad_btns) {
+            if (dev >= 2000) {
+                if (ord == static_cast<int32_t>(Rr3Button::X)) got_brake_x = true;
+                if (ord == static_cast<int32_t>(Rr3Button::Y)) got_cam_y = true;
+                if (ord == static_cast<int32_t>(Rr3Button::B)) got_rear_b = true;
+                if (ord == static_cast<int32_t>(Rr3Button::L1)) got_old_l1 = true;
+            }
+        }
+        CHECK(got_brake_x && got_cam_y && got_rear_b && !got_old_l1);
+        float ts = 0.0f, tt = 0.0f, tb = 0.0f;
+        in.CurrentTelemetry(ts, tt, tb);
+        CHECK(tt > 0.70f && tt < 0.90f && tb == 1.0f);
+    }
+
     // Detach virtual controller and process removal event
     const size_t before_detach = in.ConnectedGamepadCount();
     SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(dev_idx);
@@ -524,6 +576,12 @@ void TestConfigQualityVerboseAndDistTools() {
     out_cfg.vibrance = 0.35f;
     out_cfg.smooth_pedals = true;
     out_cfg.show_input_telemetry = true;
+    out_cfg.pad_throttle = "LT";
+    out_cfg.pad_throttle_2 = "";
+    out_cfg.pad_brake = "RT";
+    out_cfg.pad_brake_2 = "B";
+    out_cfg.pad_camera_2 = "";
+    out_cfg.pad_rear_view = "LB";
     out_cfg.fps_cap = 144;
     out_cfg.render_scale = 1.25f;
     out_cfg.anisotropy = 8;
@@ -542,6 +600,12 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(std::fabs(in_cfg.vibrance - 0.35f) < 0.01f);
     CHECK(in_cfg.smooth_pedals);
     CHECK(in_cfg.show_input_telemetry);
+    CHECK(in_cfg.pad_throttle == "LT");
+    CHECK(in_cfg.pad_throttle_2.empty());
+    CHECK(in_cfg.pad_brake == "RT");
+    CHECK(in_cfg.pad_brake_2 == "B");
+    CHECK(in_cfg.pad_camera_2.empty());
+    CHECK(in_cfg.pad_rear_view == "LB");
     CHECK(in_cfg.fps_cap == 144);
     CHECK(std::fabs(in_cfg.render_scale - 1.25f) < 0.01f);
     CHECK(in_cfg.anisotropy == 8);

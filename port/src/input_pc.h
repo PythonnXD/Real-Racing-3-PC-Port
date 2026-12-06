@@ -77,6 +77,34 @@ struct KeyBindings {
     SDL_Keycode select_btn = SDLK_TAB;
 };
 
+enum class PadInput : int {
+    None = -1,
+    A = 0,
+    B,
+    X,
+    Y,
+    LB,
+    RB,
+    LT,
+    RT,
+    L3,
+    R3,
+    Start,
+    Back,
+};
+
+struct PadBindings {
+    PadInput throttle = PadInput::RT;
+    PadInput throttle_alt = PadInput::A;
+    PadInput brake = PadInput::LT;
+    PadInput brake_alt = PadInput::X;
+    PadInput camera = PadInput::Y;
+    PadInput camera_alt = PadInput::LB;
+    PadInput rear_view = PadInput::B;
+    PadInput rear_view_alt = PadInput::RB;
+    PadInput pause = PadInput::Start;
+};
+
 enum class TouchSynthKind : uint8_t {
     Begin = 0,
     Move = 1,
@@ -116,6 +144,8 @@ public:
 
     void SetBindings(const KeyBindings& bindings) { keys_ = bindings; }
     const KeyBindings& Bindings() const { return keys_; }
+    void SetPadBindings(const PadBindings& bindings) { pad_keys_ = bindings; }
+    const PadBindings& GetPadBindings() const { return pad_keys_; }
     bool IsKeyBound(SDL_Keycode key) const;
 
     // Process SDL keyboard/controller events (call from SDL_PollEvent loop).
@@ -178,6 +208,7 @@ public:
     std::vector<std::string> ConnectedGamepadNames() const;
 
     static std::string DetectControllerFamily(const std::string& name, SDL_GameControllerType type);
+    static PadInput ParsePadInputName(const std::string& name);
     static float ApplyStickCurve(float v, float deadzone, float sensitivity);
     static RumbleSoundKind ClassifyAudioAsset(const std::string& path);
 
@@ -199,6 +230,9 @@ private:
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> prev_axes{};
         std::array<bool, static_cast<size_t>(Rr3Button::Count)> buttons{};
         std::array<bool, static_cast<size_t>(Rr3Button::Count)> prev_buttons{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> raw_buttons{};
+        float raw_lt = 0.0f;
+        float raw_rt = 0.0f;
     };
 
     struct WheelScrollState {
@@ -233,6 +267,7 @@ private:
 
     void OpenGamepad(int joystick_index);
     void CloseGamepad(SDL_JoystickID instance_id);
+    void ApplyPadBindings(PadState& p) const;
     void UpdateGamepadRumble(float dt);
     void StopAllPadRumble();
     void FireOneShotLocked(RumbleSoundKind kind, float volume);
@@ -240,6 +275,7 @@ private:
 
     PcConfig cfg_{};
     KeyBindings keys_{};
+    PadBindings pad_keys_{};
     bool initialized_ = false;
     bool kb_announced_ = false;
     int32_t next_pad_dev_id_ = 2000;

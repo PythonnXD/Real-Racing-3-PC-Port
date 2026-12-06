@@ -405,6 +405,15 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             else if (key == "gamepad_sensitivity") cfg.gamepad_sensitivity = std::clamp(std::stof(val), 0.5f, 2.5f);
             else if (key == "gamepad_rumble") cfg.gamepad_rumble = ParseBool(val);
             else if (key == "gamepad_rumble_strength") cfg.gamepad_rumble_strength = std::clamp(std::stof(val), 0.0f, 1.0f);
+            else if (key == "pad_throttle") cfg.pad_throttle = parse_opt_key(val);
+            else if (key == "pad_throttle_2") cfg.pad_throttle_2 = parse_opt_key(val);
+            else if (key == "pad_brake") cfg.pad_brake = parse_opt_key(val);
+            else if (key == "pad_brake_2") cfg.pad_brake_2 = parse_opt_key(val);
+            else if (key == "pad_camera") cfg.pad_camera = parse_opt_key(val);
+            else if (key == "pad_camera_2") cfg.pad_camera_2 = parse_opt_key(val);
+            else if (key == "pad_rear_view") cfg.pad_rear_view = parse_opt_key(val);
+            else if (key == "pad_rear_view_2") cfg.pad_rear_view_2 = parse_opt_key(val);
+            else if (key == "pad_pause") cfg.pad_pause = parse_opt_key(val);
             else if (key == "key_throttle") cfg.key_throttle = val;
             else if (key == "key_throttle_2") cfg.key_throttle_2 = parse_opt_key(val);
             else if (key == "key_brake") cfg.key_brake = val;
@@ -505,6 +514,15 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "gamepad_sensitivity=" << cfg.gamepad_sensitivity << "\n"
         << "gamepad_rumble=" << (cfg.gamepad_rumble ? "true" : "false") << "\n"
         << "gamepad_rumble_strength=" << cfg.gamepad_rumble_strength << "\n"
+        << "pad_throttle=" << (cfg.pad_throttle.empty() ? "None" : cfg.pad_throttle) << "\n"
+        << "pad_throttle_2=" << (cfg.pad_throttle_2.empty() ? "None" : cfg.pad_throttle_2) << "\n"
+        << "pad_brake=" << (cfg.pad_brake.empty() ? "None" : cfg.pad_brake) << "\n"
+        << "pad_brake_2=" << (cfg.pad_brake_2.empty() ? "None" : cfg.pad_brake_2) << "\n"
+        << "pad_camera=" << (cfg.pad_camera.empty() ? "None" : cfg.pad_camera) << "\n"
+        << "pad_camera_2=" << (cfg.pad_camera_2.empty() ? "None" : cfg.pad_camera_2) << "\n"
+        << "pad_rear_view=" << (cfg.pad_rear_view.empty() ? "None" : cfg.pad_rear_view) << "\n"
+        << "pad_rear_view_2=" << (cfg.pad_rear_view_2.empty() ? "None" : cfg.pad_rear_view_2) << "\n"
+        << "pad_pause=" << (cfg.pad_pause.empty() ? "None" : cfg.pad_pause) << "\n"
         << "key_throttle=" << cfg.key_throttle << "\n"
         << "key_throttle_2=" << (cfg.key_throttle_2.empty() ? "None" : cfg.key_throttle_2) << "\n"
         << "key_brake=" << cfg.key_brake << "\n"

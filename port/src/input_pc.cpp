@@ -41,6 +41,15 @@ PcInput::~PcInput() {
 
 void PcInput::Init(const PcConfig& cfg) {
     cfg_ = cfg;
+    pad_keys_.throttle = ParsePadInputName(cfg_.pad_throttle);
+    pad_keys_.throttle_alt = ParsePadInputName(cfg_.pad_throttle_2);
+    pad_keys_.brake = ParsePadInputName(cfg_.pad_brake);
+    pad_keys_.brake_alt = ParsePadInputName(cfg_.pad_brake_2);
+    pad_keys_.camera = ParsePadInputName(cfg_.pad_camera);
+    pad_keys_.camera_alt = ParsePadInputName(cfg_.pad_camera_2);
+    pad_keys_.rear_view = ParsePadInputName(cfg_.pad_rear_view);
+    pad_keys_.rear_view_alt = ParsePadInputName(cfg_.pad_rear_view_2);
+    pad_keys_.pause = ParsePadInputName(cfg_.pad_pause);
     initialized_ = true;
     // Open any already-attached SDL GameControllers (Xbox/XInput, DS4, DualSense, Switch Pro, virtual).
     int num_joys = SDL_NumJoysticks();
@@ -106,6 +115,24 @@ std::string PcInput::DetectControllerFamily(const std::string& name, SDL_GameCon
     if (low.find("switch") != std::string::npos || low.find("pro controller") != std::string::npos) return "Switch Pro";
     if (low.find("xbox") != std::string::npos || low.find("xinput") != std::string::npos) return "Xbox/XInput";
     return "Gamepad";
+}
+
+PadInput PcInput::ParsePadInputName(const std::string& name) {
+    const std::string low = ToLowerAsciiStr(name);
+    if (low.empty() || low == "none" || low == "off" || low == "-") return PadInput::None;
+    if (low == "a" || low == "cross") return PadInput::A;
+    if (low == "b" || low == "circle") return PadInput::B;
+    if (low == "x" || low == "square") return PadInput::X;
+    if (low == "y" || low == "triangle") return PadInput::Y;
+    if (low == "lb" || low == "l1" || low == "leftshoulder") return PadInput::LB;
+    if (low == "rb" || low == "r1" || low == "rightshoulder") return PadInput::RB;
+    if (low == "lt" || low == "l2" || low == "lefttrigger") return PadInput::LT;
+    if (low == "rt" || low == "r2" || low == "righttrigger") return PadInput::RT;
+    if (low == "l3" || low == "leftstick") return PadInput::L3;
+    if (low == "r3" || low == "rightstick") return PadInput::R3;
+    if (low == "start" || low == "menu" || low == "options") return PadInput::Start;
+    if (low == "back" || low == "select" || low == "view" || low == "share") return PadInput::Back;
+    return PadInput::None;
 }
 
 float PcInput::ApplyStickCurve(float v, float deadzone, float sensitivity) {
@@ -253,6 +280,9 @@ void PcInput::ResetAllInputs() {
     for (auto& [id, p] : pads_) {
         p.axes.fill(0.0f);
         p.buttons.fill(false);
+        p.raw_buttons.fill(false);
+        p.raw_lt = 0.0f;
+        p.raw_rt = 0.0f;
     }
     {
         std::lock_guard<std::mutex> lk(fmod_mtx_);
@@ -527,16 +557,14 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
                 break;
             case SDL_CONTROLLER_AXIS_TRIGGERLEFT: {
                 float t = std::clamp(v, 0.0f, 1.0f);
-                p.axes[static_cast<size_t>(Rr3Axis::LTrigger)] =
-                    t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
-                p.buttons[static_cast<size_t>(Rr3Button::L2)] = (t > 0.25f);
+                p.raw_lt = t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
+                ApplyPadBindings(p);
                 break;
             }
             case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: {
                 float t = std::clamp(v, 0.0f, 1.0f);
-                p.axes[static_cast<size_t>(Rr3Axis::RTrigger)] =
-                    t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
-                p.buttons[static_cast<size_t>(Rr3Button::R2)] = (t > 0.25f);
+                p.raw_rt = t <= trig_dz ? 0.0f : std::clamp((t - trig_dz) / (1.0f - trig_dz), 0.0f, 1.0f);
+                ApplyPadBindings(p);
                 break;
             }
             default: break;
@@ -545,33 +573,84 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
         auto it = pads_.find(e.cbutton.which);
         if (it == pads_.end()) return;
         auto& p = it->second;
-        bool down = (e.type == SDL_CONTROLLERBUTTONDOWN);
-        auto set_b = [&](Rr3Button b) { p.buttons[static_cast<size_t>(b)] = down; };
-        switch (e.cbutton.button) {
-            // Unified across Xbox (A/B/X/Y/LB/RB), PS4/PS5 (Cross/Circle/Square/Triangle/L1/R1), Switch Pro:
-            // [Android Gamepad Extended] (joystick_config.txt:382-399):
-            //   accel     = A (0), RT (axis 5), R2 (7)
-            //   brake     = X (2), LT (axis 4), L2 (6)
-            //   rear_view = B (1), L1 (4)  -> RB / R1 + B / Circle
-            //   camera    = Y (3), R1 (5)  -> LB / L1 + Y / Triangle
-            //   steering  = Left Stick (axis 0) + D-Pad Left/Right (8/9)
-            case SDL_CONTROLLER_BUTTON_A: set_b(Rr3Button::A); break;             // Xbox A / PS Cross -> Throttle + Select
-            case SDL_CONTROLLER_BUTTON_B: set_b(Rr3Button::B); break;             // Xbox B / PS Circle -> Look Back + Back
-            case SDL_CONTROLLER_BUTTON_X: set_b(Rr3Button::X); break;             // Xbox X / PS Square -> Brake
-            case SDL_CONTROLLER_BUTTON_Y: set_b(Rr3Button::Y); break;             // Xbox Y / PS Triangle -> Change Camera
-            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: set_b(Rr3Button::R1); break; // Xbox LB / PS L1 -> Change Camera (btn 5)
-            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: set_b(Rr3Button::L1); break;// Xbox RB / PS R1 -> Look Back (btn 4)
-            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: set_b(Rr3Button::DpadLeft); break;
-            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: set_b(Rr3Button::DpadRight); break;
-            case SDL_CONTROLLER_BUTTON_DPAD_UP: set_b(Rr3Button::DpadUp); break;
-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: set_b(Rr3Button::DpadDown); break;
-            case SDL_CONTROLLER_BUTTON_BACK: set_b(Rr3Button::Select); break;
-            case SDL_CONTROLLER_BUTTON_START: set_b(Rr3Button::Start); break;
-            case SDL_CONTROLLER_BUTTON_LEFTSTICK: set_b(Rr3Button::LThumbPress); break;
-            case SDL_CONTROLLER_BUTTON_RIGHTSTICK: set_b(Rr3Button::RThumbPress); break;
-            default: break;
+        const bool down = (e.type == SDL_CONTROLLERBUTTONDOWN);
+        const auto btn = static_cast<SDL_GameControllerButton>(e.cbutton.button);
+        if (btn >= 0 && btn < SDL_CONTROLLER_BUTTON_MAX) {
+            p.raw_buttons[static_cast<size_t>(btn)] = down;
         }
+        ApplyPadBindings(p);
     }
+}
+
+void PcInput::ApplyPadBindings(PadState& p) const {
+    auto btn_for = [](PadInput inp) -> SDL_GameControllerButton {
+        switch (inp) {
+            case PadInput::A:     return SDL_CONTROLLER_BUTTON_A;
+            case PadInput::B:     return SDL_CONTROLLER_BUTTON_B;
+            case PadInput::X:     return SDL_CONTROLLER_BUTTON_X;
+            case PadInput::Y:     return SDL_CONTROLLER_BUTTON_Y;
+            case PadInput::LB:    return SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
+            case PadInput::RB:    return SDL_CONTROLLER_BUTTON_RIGHTSHOULDER;
+            case PadInput::L3:    return SDL_CONTROLLER_BUTTON_LEFTSTICK;
+            case PadInput::R3:    return SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+            case PadInput::Start: return SDL_CONTROLLER_BUTTON_START;
+            case PadInput::Back:  return SDL_CONTROLLER_BUTTON_BACK;
+            default:              return SDL_CONTROLLER_BUTTON_INVALID;
+        }
+    };
+    auto raw_btn = [&](SDL_GameControllerButton b) {
+        return b >= 0 && b < SDL_CONTROLLER_BUTTON_MAX && p.raw_buttons[static_cast<size_t>(b)];
+    };
+    auto trigger_val = [&](PadInput inp) -> float {
+        if (inp == PadInput::LT) return p.raw_lt;
+        if (inp == PadInput::RT) return p.raw_rt;
+        return 0.0f;
+    };
+    auto input_down = [&](PadInput inp) -> bool {
+        if (inp == PadInput::LT) return p.raw_lt > 0.25f;
+        if (inp == PadInput::RT) return p.raw_rt > 0.25f;
+        return raw_btn(btn_for(inp));
+    };
+    auto btn_only_down = [&](PadInput inp) -> bool {
+        if (inp == PadInput::LT || inp == PadInput::RT) return false;
+        return raw_btn(btn_for(inp));
+    };
+    auto is_remapped = [&](PadInput inp) {
+        return inp == pad_keys_.throttle || inp == pad_keys_.throttle_alt ||
+               inp == pad_keys_.brake || inp == pad_keys_.brake_alt ||
+               inp == pad_keys_.camera || inp == pad_keys_.camera_alt ||
+               inp == pad_keys_.rear_view || inp == pad_keys_.rear_view_alt ||
+               inp == pad_keys_.pause;
+    };
+
+    // Analog trigger bindings keep smooth 0..1 modulation; digital bindings assert the face button.
+    const float gas_trig = std::max(trigger_val(pad_keys_.throttle), trigger_val(pad_keys_.throttle_alt));
+    const float brk_trig = std::max(trigger_val(pad_keys_.brake), trigger_val(pad_keys_.brake_alt));
+    p.axes[static_cast<size_t>(Rr3Axis::RTrigger)] = gas_trig;
+    p.axes[static_cast<size_t>(Rr3Axis::LTrigger)] = brk_trig;
+    p.buttons[static_cast<size_t>(Rr3Button::R2)]  = (gas_trig > 0.25f);
+    p.buttons[static_cast<size_t>(Rr3Button::L2)]  = (brk_trig > 0.25f);
+    p.buttons[static_cast<size_t>(Rr3Button::A)]   = btn_only_down(pad_keys_.throttle) || btn_only_down(pad_keys_.throttle_alt);
+    p.buttons[static_cast<size_t>(Rr3Button::X)]   = btn_only_down(pad_keys_.brake) || btn_only_down(pad_keys_.brake_alt);
+
+    // Camera, look back, and pause accept either buttons or triggers.
+    p.buttons[static_cast<size_t>(Rr3Button::Y)]     = input_down(pad_keys_.camera);
+    p.buttons[static_cast<size_t>(Rr3Button::R1)]    = input_down(pad_keys_.camera_alt);
+    p.buttons[static_cast<size_t>(Rr3Button::B)]     = input_down(pad_keys_.rear_view);
+    p.buttons[static_cast<size_t>(Rr3Button::L1)]    = input_down(pad_keys_.rear_view_alt);
+    p.buttons[static_cast<size_t>(Rr3Button::Start)] = input_down(pad_keys_.pause);
+
+    // Always keep D-Pad active, plus Select/L3/R3 when not reassigned to a driving action.
+    p.buttons[static_cast<size_t>(Rr3Button::DpadLeft)]  = raw_btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    p.buttons[static_cast<size_t>(Rr3Button::DpadRight)] = raw_btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    p.buttons[static_cast<size_t>(Rr3Button::DpadUp)]    = raw_btn(SDL_CONTROLLER_BUTTON_DPAD_UP);
+    p.buttons[static_cast<size_t>(Rr3Button::DpadDown)]  = raw_btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    p.buttons[static_cast<size_t>(Rr3Button::Select)] =
+        !is_remapped(PadInput::Back) && raw_btn(SDL_CONTROLLER_BUTTON_BACK);
+    p.buttons[static_cast<size_t>(Rr3Button::LThumbPress)] =
+        !is_remapped(PadInput::L3) && raw_btn(SDL_CONTROLLER_BUTTON_LEFTSTICK);
+    p.buttons[static_cast<size_t>(Rr3Button::RThumbPress)] =
+        !is_remapped(PadInput::R3) && raw_btn(SDL_CONTROLLER_BUTTON_RIGHTSTICK);
 }
 
 void PcInput::UpdateFrame(float dt_sec) {
