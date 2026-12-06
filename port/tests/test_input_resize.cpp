@@ -1372,6 +1372,37 @@ void TestUniversalPatchDiscoveryCrossVersion() {
             CHECK(b + 0xb3a8ccULL >= s.menu_usleep_lo && b + 0xb3a8ccULL <= s.menu_usleep_hi);
         });
 
+    // Screenshot path naming and opaque 24-bit RGB PNG encoding
+    {
+        const fs::path shot1 = MakeScreenshotPath(tmp);
+        CHECK(shot1.parent_path().filename() == "screenshots");
+        CHECK(shot1.extension() == ".png");
+        CHECK(shot1.filename().string().rfind("RR3_", 0) == 0);
+
+        const int w = 8, h = 4;
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0);
+        for (int i = 0; i < w * h; ++i) {
+            rgba[i * 4 + 0] = static_cast<uint8_t>(i * 7);
+            rgba[i * 4 + 1] = 128;
+            rgba[i * 4 + 2] = 255;
+            rgba[i * 4 + 3] = 0; // translucent alpha in framebuffer must not leak into saved PNG
+        }
+        CHECK(SaveRgbaPng(shot1, rgba.data(), w, h));
+        CHECK(fs::is_regular_file(shot1, ec));
+
+        std::ifstream f(shot1, std::ios::binary);
+        std::vector<uint8_t> png((std::istreambuf_iterator<char>(f)), {});
+        CHECK(png.size() > 40);
+        CHECK(png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+        CHECK(png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R');
+        CHECK(png[19] == w && png[23] == h);
+        CHECK(png[24] == 8 && png[25] == 2); // 8-bit truecolor RGB (opaque)
+
+        // Calling MakeScreenshotPath when a file already exists must never collide.
+        const fs::path shot2 = MakeScreenshotPath(tmp);
+        CHECK(shot2 != shot1);
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("  [PASS] test_universal_patch_discovery_cross_version (verified=%d binaries)\n", verified_binaries);
 }

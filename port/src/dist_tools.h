@@ -202,3 +202,9 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
 bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
                      const std::filesystem::path& userdata_dir,
                      std::string& out_status);
+
+// Writes top-down RGBA8 pixels as an opaque 24-bit PNG (drops framebuffer alpha so screenshots stay solid).
+bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h);
+
+// Builds a unique timestamped path under <base_dir>/screenshots/RR3_YYYYMMDD_HHMMSS_mmm.png.
+std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir);

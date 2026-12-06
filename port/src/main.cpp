@@ -29,12 +29,15 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,59 +87,61 @@ LONG WINAPI OnVehException(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void WriteU32BE(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(v & 0xFF));
-}
+// Background PNG encoder so pressing F12 mid-race does not hitch the render loop.
+class ScreenshotWorker {
+public:
+    ~ScreenshotWorker() { Shutdown(); }
 
-void WritePngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len) {
-    WriteU32BE(out, static_cast<uint32_t>(len));
-    size_t type_pos = out.size();
-    out.insert(out.end(), type, type + 4);
-    if (data && len) out.insert(out.end(), data, data + len);
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, out.data() + type_pos, static_cast<uInt>(4 + len));
-    WriteU32BE(out, static_cast<uint32_t>(crc));
-}
-
-bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h) {
-    if (!rgba || w <= 0 || h <= 0) return false;
-    std::vector<uint8_t> raw;
-    raw.reserve(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 4));
-    for (int y = 0; y < h; ++y) {
-        raw.push_back(0);
-        const uint8_t* row = rgba + static_cast<size_t>(y) * w * 4;
-        raw.insert(raw.end(), row, row + static_cast<size_t>(w) * 4);
+    bool Enqueue(std::filesystem::path path, std::vector<uint8_t> rgba, int w, int h) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_ || queue_.size() >= 4) return false;
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this]() { Run(); });
+        }
+        queue_.push_back({std::move(path), std::move(rgba), w, h});
+        cv_.notify_one();
+        return true;
     }
-    uLongf comp_len = compressBound(static_cast<uLong>(raw.size()));
-    std::vector<uint8_t> comp(comp_len);
-    if (compress2(comp.data(), &comp_len, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_SPEED) != Z_OK) {
-        return false;
+
+    void Shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
     }
-    comp.resize(comp_len);
 
-    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    std::vector<uint8_t> ihdr;
-    WriteU32BE(ihdr, static_cast<uint32_t>(w));
-    WriteU32BE(ihdr, static_cast<uint32_t>(h));
-    ihdr.push_back(8);
-    ihdr.push_back(6);
-    ihdr.push_back(0);
-    ihdr.push_back(0);
-    ihdr.push_back(0);
-    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
-    WritePngChunk(png, "IDAT", comp.data(), comp.size());
-    WritePngChunk(png, "IEND", nullptr, 0);
+private:
+    struct Job {
+        std::filesystem::path path;
+        std::vector<uint8_t> rgba;
+        int w = 0;
+        int h = 0;
+    };
 
-    std::error_code ec;
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary);
-    if (!out) return false;
-    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    return out.good();
-}
+    void Run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+                if (queue_.empty()) return;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            const bool ok = SaveRgbaPng(job.path, job.rgba.data(), job.w, job.h);
+            std::fprintf(stdout, "[RR3] Screenshot (%dx%d) -> %s (%s)\n",
+                         job.w, job.h, job.path.string().c_str(), ok ? "OK" : "FAILED");
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> queue_;
+    std::thread worker_;
+    bool stopping_ = false;
+};
 
 void EnableDpiAwareness() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -939,19 +944,46 @@ int main(int argc, char** argv) {
     auto fps_t0 = run_start;
     int fps_frames = 0;
     std::vector<double> steady_frame_ms; // frame durations after initial load (frame > 60)
+    ScreenshotWorker screenshot_worker;
+    bool pending_screenshot = false;
     bool show_fps_overlay = cfg.show_fps_overlay;
     double overlay_ring[120] = {};
     size_t overlay_ring_n = 0;
     size_t overlay_ring_idx = 0;
     auto overlay_t0 = run_start;
+    std::string overlay_fps_line;
+    std::string overlay_toast;
+    auto overlay_toast_until = run_start;
+    auto apply_overlay_text = [&]() {
+        const bool has_toast = !overlay_toast.empty() &&
+            std::chrono::steady_clock::now() < overlay_toast_until;
+        if (!has_toast) overlay_toast.clear();
+        if (show_fps_overlay && has_toast) {
+            gles.SetOverlayText(overlay_fps_line + "\n" + overlay_toast);
+        } else if (show_fps_overlay) {
+            gles.SetOverlayText(overlay_fps_line);
+        } else if (has_toast) {
+            gles.SetOverlayText(overlay_toast);
+        } else {
+            gles.SetOverlayText("");
+        }
+    };
+    auto show_overlay_toast = [&](const std::string& msg, double sec = 2.5) {
+        overlay_toast = msg;
+        overlay_toast_until = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(static_cast<int>(sec * 1000.0));
+        apply_overlay_text();
+    };
     auto refresh_fps_overlay = [&](bool force) {
         if (!show_fps_overlay) {
-            gles.SetOverlayText("");
+            overlay_fps_line.clear();
+            apply_overlay_text();
             return;
         }
         if (!force && overlay_ring_n == 0) return;
         if (overlay_ring_n == 0) {
-            gles.SetOverlayText("FPS -- | --.- ms | 1% --");
+            overlay_fps_line = "FPS -- | --.- ms | 1% --";
+            apply_overlay_text();
             return;
         }
         double samples[120];
@@ -968,7 +1000,8 @@ int main(int argc, char** argv) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "%.1f FPS | %.1f ms | 1%% %.1f",
                       1000.0 / avg_ms, avg_ms, 1000.0 / p99_ms);
-        gles.SetOverlayText(buf);
+        overlay_fps_line = buf;
+        apply_overlay_text();
     };
     if (show_fps_overlay) {
         refresh_fps_overlay(true);
@@ -1126,14 +1159,16 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
-                       e.key.keysym.sym != SDLK_F3 &&
-                       e.key.keysym.sym != SDLK_F10 && e.key.keysym.sym != SDLK_F11) {
+                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F10 &&
+                       e.key.keysym.sym != SDLK_F11 && e.key.keysym.sym != SDLK_F12) {
                 firemint.OnTextKeyDown(e.key.keysym.sym, e.key.keysym.mod);
             } else if (e.type == SDL_KEYUP && firemint.IsTextInputActive()) {
                 // Swallow key releases while typing in an in-game text box
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F3) {
                 show_fps_overlay = !show_fps_overlay;
                 refresh_fps_overlay(true);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F12) {
+                pending_screenshot = true;
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
                        (e.key.keysym.sym == SDLK_F11 ||
                         (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT)))) {
@@ -1500,6 +1535,21 @@ int main(int argc, char** argv) {
                 dump_now(td.path);
             }
         }
+        if (pending_screenshot) {
+            pending_screenshot = false;
+            std::vector<uint8_t> rgba;
+            int sw = 0, sh = 0;
+            if (gles.ReadPixelsRgba(rgba, sw, sh, false)) {
+                const auto shot_path = MakeScreenshotPath(GetPortBaseDir());
+                if (screenshot_worker.Enqueue(shot_path, std::move(rgba), sw, sh)) {
+                    show_overlay_toast("Saved " + shot_path.filename().string());
+                } else {
+                    show_overlay_toast("Screenshot queue busy");
+                }
+            } else {
+                show_overlay_toast("Screenshot failed");
+            }
+        }
 
         gles.SwapBuffers();
 
@@ -1530,6 +1580,8 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(frame_end - overlay_t0).count() >= 0.25) {
             refresh_fps_overlay(false);
             overlay_t0 = frame_end;
+        } else if (!overlay_toast.empty() && frame_end >= overlay_toast_until) {
+            apply_overlay_text();
         }
 
         double elapsed = std::chrono::duration<double>(frame_end - fps_t0).count();
@@ -1537,7 +1589,7 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F10:Mode F11:FS",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
                           fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
@@ -1574,6 +1626,7 @@ int main(int argc, char** argv) {
                  audio.SampleRate(), audio.Channels());
 
     SDL_SetRelativeMouseMode(SDL_FALSE);
+    screenshot_worker.Shutdown();
     discord_rpc.Shutdown();
     input.Shutdown();
     audio.Shutdown();

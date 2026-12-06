@@ -2861,12 +2861,14 @@ public:
             DrawToggleSwitch(g, kContentX + kContentW - 60, 426, sp_winter.val, HitKind::ToggleWinterTheme);
 
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 484, 28, L"F3");
-            draw_txt(kContentX + 36, 484, 118, 22, L"FPS overlay", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 162, 484, 34, L"F10");
-            draw_txt(kContentX + 204, 484, 134, 22, L"Window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 346, 484, 34, L"F11");
-            draw_txt(kContentX + 388, 484, 138, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 484, 26, L"F3");
+            draw_txt(kContentX + 32, 484, 48, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 82, 484, 34, L"F10");
+            draw_txt(kContentX + 122, 484, 102, 22, L"Window mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 230, 484, 34, L"F11");
+            draw_txt(kContentX + 270, 484, 78, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 356, 484, 34, L"F12");
+            draw_txt(kContentX + 396, 484, 96, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (y=68..284)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 216, {120, 172, 224});

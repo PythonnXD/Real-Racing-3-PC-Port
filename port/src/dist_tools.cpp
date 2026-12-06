@@ -2378,3 +2378,85 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     out_status += "\nYou can switch between builds anytime from the Version dropdown.";
     return true;
 }
+
+namespace {
+
+void WritePngU32BE(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void WritePngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len) {
+    WritePngU32BE(out, static_cast<uint32_t>(len));
+    const size_t type_pos = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (data && len) out.insert(out.end(), data, data + len);
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, out.data() + type_pos, static_cast<uInt>(4 + len));
+    WritePngU32BE(out, static_cast<uint32_t>(crc));
+}
+
+} // namespace
+
+bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0) return false;
+
+    // Store as 24-bit RGB so alpha written by the game's UI or bloom pass never makes PNGs translucent.
+    const size_t row_bytes = static_cast<size_t>(w) * 3;
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (1 + row_bytes));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0); // filter type: None
+        const uint8_t* src = rgba + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            raw.push_back(src[x * 4 + 0]);
+            raw.push_back(src[x * 4 + 1]);
+            raw.push_back(src[x * 4 + 2]);
+        }
+    }
+
+    uLongf comp_len = compressBound(static_cast<uLong>(raw.size()));
+    std::vector<uint8_t> comp(comp_len);
+    if (compress2(comp.data(), &comp_len, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_SPEED) != Z_OK) {
+        return false;
+    }
+    comp.resize(comp_len);
+
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13);
+    WritePngU32BE(ihdr, static_cast<uint32_t>(w));
+    WritePngU32BE(ihdr, static_cast<uint32_t>(h));
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(2); // color type: truecolor RGB
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    WritePngChunk(png, "IDAT", comp.data(), comp.size());
+    WritePngChunk(png, "IEND", nullptr, 0);
+
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    return out.good();
+}
+
+std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char stem[64];
+    std::snprintf(stem, sizeof(stem), "RR3_%04u%02u%02u_%02u%02u%02u_%03u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const std::filesystem::path dir = base_dir / "screenshots";
+    std::error_code ec;
+    std::filesystem::path candidate = dir / (std::string(stem) + ".png");
+    for (int n = 1; std::filesystem::exists(candidate, ec) && n < 1000; ++n) {
+        candidate = dir / (std::string(stem) + "_" + std::to_string(n) + ".png");
+    }
+    return candidate;
+}
