@@ -4,10 +4,12 @@
 
 #include <any>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -183,6 +185,45 @@ private:
         bool is_static = false;
     };
 
+    struct FastMemberKey {
+        uint64_t cls_handle = 0;
+        std::string name;
+        std::string sig;
+        bool is_static = false;
+    };
+    struct FastMemberKeyView {
+        uint64_t cls_handle = 0;
+        std::string_view name;
+        std::string_view sig;
+        bool is_static = false;
+    };
+    struct FastMemberHash {
+        using is_transparent = void;
+        static size_t Compute(uint64_t cls_h, std::string_view n, std::string_view s, bool st) {
+            size_t h = std::hash<uint64_t>{}(cls_h);
+            h ^= std::hash<std::string_view>{}(n) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<std::string_view>{}(s) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h ^ (st ? 0x55555555ULL : 0ULL);
+        }
+        size_t operator()(const FastMemberKey& k) const { return Compute(k.cls_handle, k.name, k.sig, k.is_static); }
+        size_t operator()(const FastMemberKeyView& k) const { return Compute(k.cls_handle, k.name, k.sig, k.is_static); }
+    };
+    struct FastMemberEq {
+        using is_transparent = void;
+        bool operator()(const FastMemberKey& a, const FastMemberKey& b) const {
+            return a.cls_handle == b.cls_handle && a.is_static == b.is_static && a.name == b.name && a.sig == b.sig;
+        }
+        bool operator()(const FastMemberKey& a, const FastMemberKeyView& b) const {
+            return a.cls_handle == b.cls_handle && a.is_static == b.is_static && a.name == b.name && a.sig == b.sig;
+        }
+        bool operator()(const FastMemberKeyView& a, const FastMemberKey& b) const {
+            return a.cls_handle == b.cls_handle && a.is_static == b.is_static && a.name == b.name && a.sig == b.sig;
+        }
+    };
+
+    const MethodIdInfo* LookupMethodLocked(uint64_t mid) const;
+    const FieldIdInfo* LookupFieldLocked(uint64_t fid) const;
+
     void InitBuiltinClasses();
     void InitTables();
 
@@ -214,20 +255,22 @@ private:
     uint64_t java_vm_ptr_ = 0;
 
     mutable std::mutex mtx_;
+    static constexpr uint64_t kMidBase = 0x75000001ULL;
+    static constexpr uint64_t kFidBase = 0x79000001ULL;
     // Keep opaque JNI handles above 0x70000000 so they fit in signed 32-bit int and never collide with Low4GbArena.
     uint64_t next_handle_ = 0x71000001ULL;
-    uint64_t next_mid_ = 0x75000001ULL;
-    uint64_t next_fid_ = 0x79000001ULL;
 
     std::unordered_map<uint64_t, std::shared_ptr<JniObject>> objects_;
     std::unordered_map<std::string, JniClassDef> classes_;
     std::unordered_map<std::string, uint64_t> class_handles_;
 
-    std::unordered_map<uint64_t, MethodIdInfo> method_ids_;
+    std::deque<MethodIdInfo> method_ids_;
     std::unordered_map<std::string, uint64_t> method_id_cache_;
+    std::unordered_map<FastMemberKey, uint64_t, FastMemberHash, FastMemberEq> fast_method_cache_;
 
-    std::unordered_map<uint64_t, FieldIdInfo> field_ids_;
+    std::deque<FieldIdInfo> field_ids_;
     std::unordered_map<std::string, uint64_t> field_id_cache_;
+    std::unordered_map<FastMemberKey, uint64_t, FastMemberHash, FastMemberEq> fast_field_cache_;
 
     // Native methods registered via RegisterNatives: "class:name:sig" -> guest fn ptr
     std::unordered_map<std::string, uint64_t> registered_natives_;

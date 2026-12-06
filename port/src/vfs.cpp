@@ -1,17 +1,28 @@
 #include "vfs.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 
 namespace {
 std::string NormalizeSlashes(std::string_view s) {
-    std::string out(s);
-    std::replace(out.begin(), out.end(), '\\', '/');
-    while (out.find("//") != std::string::npos) {
-        out.replace(out.find("//"), 2, "/");
+    std::string out;
+    out.reserve(s.size());
+    bool prev_slash = false;
+    for (char c : s) {
+        if (c == '\\') c = '/';
+        if (c == '/') {
+            if (prev_slash) continue;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push_back(c);
     }
     return out;
 }
@@ -19,6 +30,153 @@ std::string NormalizeSlashes(std::string_view s) {
 std::filesystem::path Utf8ViewToPath(std::string_view s) {
     std::u8string u8(reinterpret_cast<const char8_t*>(s.data()), s.size());
     return std::filesystem::path(u8);
+}
+
+int64_t FileTimeToUnixSec(const FILETIME& ft) {
+    const uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+    if (ticks <= kEpochDiff) return 0;
+    return static_cast<int64_t>((ticks - kEpochDiff) / 10000000ULL);
+}
+
+bool QueryWin32Stat(const std::wstring& wpath, VfsStatResult& out) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    out.host_path = std::filesystem::path(wpath);
+    out.exists = true;
+    out.is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out.size = out.is_dir
+                   ? 0
+                   : static_cast<int64_t>((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+    out.atime_sec = FileTimeToUnixSec(fad.ftLastAccessTime);
+    out.mtime_sec = FileTimeToUnixSec(fad.ftLastWriteTime);
+    out.ctime_sec = FileTimeToUnixSec(fad.ftCreationTime);
+    return true;
+}
+
+std::wstring MakeWidePrefix(const std::filesystem::path& dir) {
+    if (dir.empty()) return {};
+    std::wstring w = dir.wstring();
+    if (!w.empty() && w.back() != L'\\' && w.back() != L'/') {
+        w.push_back(L'\\');
+    }
+    return w;
+}
+
+std::wstring JoinWideRel(const std::wstring& prefix, std::string_view rel) {
+    std::wstring out;
+    bool ascii = true;
+    for (unsigned char c : rel) {
+        if (c >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) {
+        out.reserve(prefix.size() + rel.size());
+        out.assign(prefix);
+        for (char c : rel) {
+            out.push_back(c == '/' ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c)));
+        }
+        return out;
+    }
+    out.assign(prefix);
+    const int need = MultiByteToWideChar(CP_UTF8, 0, rel.data(), static_cast<int>(rel.size()), nullptr, 0);
+    if (need > 0) {
+        const size_t old = out.size();
+        out.resize(old + static_cast<size_t>(need));
+        MultiByteToWideChar(CP_UTF8, 0, rel.data(), static_cast<int>(rel.size()), out.data() + old, need);
+        for (size_t i = old; i < out.size(); ++i) {
+            if (out[i] == L'/') out[i] = L'\\';
+        }
+    }
+    return out;
+}
+
+bool StartsWithCi(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != static_cast<unsigned char>(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsDepotRel(std::string_view rel) {
+    return StartsWithCi(rel, ".depot/") || (rel.size() == 6 && StartsWithCi(rel, ".depot"));
+}
+
+bool IsCacheableRel(std::string_view rel) {
+    return StartsWithCi(rel, ".depot/") || StartsWithCi(rel, "apk/");
+}
+
+std::string ToLowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+std::string WideNameToLowerUtf8(const wchar_t* name) {
+    std::string out;
+    bool ascii = true;
+    size_t len = 0;
+    for (; name[len] != 0; ++len) {
+        if (name[len] >= 0x80) ascii = false;
+    }
+    if (ascii) {
+        out.resize(len);
+        for (size_t i = 0; i < len; ++i) {
+            char c = static_cast<char>(name[i]);
+            out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+        }
+        return out;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, name, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+    if (need > 0) {
+        out.resize(static_cast<size_t>(need));
+        WideCharToMultiByte(CP_UTF8, 0, name, static_cast<int>(len), out.data(), need, nullptr, nullptr);
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        }
+    }
+    return out;
+}
+
+VfsStatResult StatFromFindData(const std::wstring& full_wpath, const WIN32_FIND_DATAW& fd) {
+    VfsStatResult out;
+    out.host_path = std::filesystem::path(full_wpath);
+    out.exists = true;
+    out.is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out.size = out.is_dir
+                   ? 0
+                   : static_cast<int64_t>((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+    out.atime_sec = FileTimeToUnixSec(fd.ftLastAccessTime);
+    out.mtime_sec = FileTimeToUnixSec(fd.ftLastWriteTime);
+    out.ctime_sec = FileTimeToUnixSec(fd.ftCreationTime);
+    return out;
+}
+
+bool DirHasAnyEntries(const std::filesystem::path& dir) {
+    std::wstring pat = MakeWidePrefix(dir);
+    if (pat.empty()) return false;
+    pat.push_back(L'*');
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool non_empty = false;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") != 0 && std::wcscmp(fd.cFileName, L"..") != 0) {
+            non_empty = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return non_empty;
 }
 } // namespace
 
@@ -31,6 +189,8 @@ void LayeredVfs::Initialize(const std::filesystem::path& readonly_files_dir,
                               : std::filesystem::weakly_canonical(readonly_files_dir, ec);
     userdata_dir_ = std::filesystem::weakly_canonical(userdata_dir, ec);
     if (userdata_dir_.empty()) userdata_dir_ = userdata_dir;
+    readonly_wprefix_ = MakeWidePrefix(readonly_files_dir_);
+    userdata_wprefix_ = MakeWidePrefix(userdata_dir_);
     std::filesystem::create_directories(userdata_dir_, ec);
     std::filesystem::create_directories(userdata_dir_ / "cache", ec);
     std::filesystem::create_directories(userdata_dir_ / ".depot", ec);
@@ -82,6 +242,215 @@ void LayeredVfs::Initialize(const std::filesystem::path& readonly_files_dir,
         }
     }
     std::filesystem::create_directories(dst_doc, ec);
+
+    overlay_apk_populated_.store(DirHasAnyEntries(userdata_dir_ / "apk"), std::memory_order_relaxed);
+    InvalidateAll();
+}
+
+void LayeredVfs::InvalidateOverlay() const {
+    std::unique_lock<std::shared_mutex> lk(cache_mtx_);
+    read_cache_.clear();
+    overlay_depot_dirty_ = true;
+}
+
+void LayeredVfs::InvalidateAll() const {
+    std::unique_lock<std::shared_mutex> lk(cache_mtx_);
+    read_cache_.clear();
+    overlay_depot_entries_.clear();
+    overlay_depot_dirty_ = true;
+    overlay_depot_indexed_full_ = false;
+    ro_indexed_dirs_.clear();
+    ro_entries_.clear();
+}
+
+void LayeredVfs::InvalidatePath(std::string_view android_path) const {
+    std::string rel;
+    if (!StripToRelative(android_path, rel)) {
+        overlay_apk_populated_.store(true, std::memory_order_relaxed);
+        InvalidateOverlay();
+        return;
+    }
+    if (IsDepotRel(rel)) {
+        InvalidateOverlay();
+        return;
+    }
+    if (StartsWithCi(rel, "apk/") || (rel.size() == 3 && StartsWithCi(rel, "apk"))) {
+        overlay_apk_populated_.store(true, std::memory_order_relaxed);
+        InvalidateOverlay();
+    }
+}
+
+void LayeredVfs::EnsureOverlayDepotIndexedLocked() const {
+    if (!overlay_depot_dirty_) return;
+    overlay_depot_entries_.clear();
+    overlay_depot_dirty_ = false;
+    overlay_depot_indexed_full_ = false;
+    if (userdata_wprefix_.empty()) {
+        overlay_depot_indexed_full_ = true;
+        return;
+    }
+
+    constexpr size_t kMaxOverlayEntries = 512;
+    std::vector<std::pair<std::string, std::wstring>> stack;
+    stack.emplace_back(".depot", JoinWideRel(userdata_wprefix_, ".depot"));
+
+    while (!stack.empty()) {
+        auto [rel_dir, wdir] = std::move(stack.back());
+        stack.pop_back();
+        std::wstring dir_prefix = wdir;
+        if (!dir_prefix.empty() && dir_prefix.back() != L'\\' && dir_prefix.back() != L'/') {
+            dir_prefix.push_back(L'\\');
+        }
+        std::wstring pat = dir_prefix;
+        pat.push_back(L'*');
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                    FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        bool overflow = false;
+        do {
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) {
+                continue;
+            }
+            if (overlay_depot_entries_.size() >= kMaxOverlayEntries) {
+                overflow = true;
+                break;
+            }
+            std::string child_low = rel_dir;
+            child_low.push_back('/');
+            child_low += WideNameToLowerUtf8(fd.cFileName);
+            std::wstring full_w = dir_prefix + fd.cFileName;
+            VfsStatResult st = StatFromFindData(full_w, fd);
+            const bool is_dir = st.is_dir;
+            overlay_depot_entries_.emplace(child_low, std::move(st));
+            if (is_dir) {
+                stack.emplace_back(std::move(child_low), std::move(full_w));
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+
+        if (overflow) {
+            overlay_depot_entries_.clear();
+            overlay_depot_indexed_full_ = false;
+            return;
+        }
+    }
+    overlay_depot_indexed_full_ = true;
+}
+
+bool LayeredVfs::LookupCacheablePath(std::string_view rel, std::string_view rel_low, VfsStatResult& out) const {
+    while (!rel.empty() && rel.back() == '/') rel.remove_suffix(1);
+    while (!rel_low.empty() && rel_low.back() == '/') rel_low.remove_suffix(1);
+    if (rel.empty()) return false;
+
+    const std::string key_str(rel_low);
+    const bool is_depot = IsDepotRel(rel_low);
+
+    // 1. Check writable userdata overlay first (zero-syscall in-memory index for small .depot overlays).
+    if (is_depot) {
+        bool need_direct_overlay = false;
+        bool need_index_overlay = false;
+        {
+            std::shared_lock<std::shared_mutex> lk(cache_mtx_);
+            if (overlay_depot_dirty_) {
+                need_index_overlay = true;
+            } else if (overlay_depot_indexed_full_) {
+                auto it = overlay_depot_entries_.find(key_str);
+                if (it != overlay_depot_entries_.end()) {
+                    out = it->second;
+                    return true;
+                }
+            } else {
+                need_direct_overlay = true;
+            }
+        }
+        if (need_index_overlay) {
+            std::unique_lock<std::shared_mutex> lk(cache_mtx_);
+            EnsureOverlayDepotIndexedLocked();
+            if (overlay_depot_indexed_full_) {
+                auto it = overlay_depot_entries_.find(key_str);
+                if (it != overlay_depot_entries_.end()) {
+                    out = it->second;
+                    return true;
+                }
+            } else {
+                need_direct_overlay = true;
+            }
+        }
+        if (need_direct_overlay) {
+            std::wstring ov_w = JoinWideRel(userdata_wprefix_, rel);
+            if (QueryWin32Stat(ov_w, out)) return true;
+        }
+    } else if (overlay_apk_populated_.load(std::memory_order_relaxed)) {
+        std::wstring ov_w = JoinWideRel(userdata_wprefix_, rel);
+        if (QueryWin32Stat(ov_w, out)) return true;
+    }
+
+    // 2. Check immutable readonly_files_dir via lazy per-directory FindFirstFileExW index.
+    if (readonly_wprefix_.empty()) return false;
+    const size_t slash = rel_low.rfind('/');
+    if (slash == std::string_view::npos) {
+        std::wstring ro_w = JoinWideRel(readonly_wprefix_, rel);
+        return QueryWin32Stat(ro_w, out);
+    }
+
+    const std::string dir_low(rel_low.substr(0, slash));
+    {
+        std::shared_lock<std::shared_mutex> lk(cache_mtx_);
+        if (ro_indexed_dirs_.find(dir_low) != ro_indexed_dirs_.end()) {
+            auto it = ro_entries_.find(key_str);
+            if (it != ro_entries_.end()) {
+                out = it->second;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // Enumerate the parent directory once outside the lock so all sibling hits and misses are cached in RAM.
+    const std::string_view dir_rel = rel.substr(0, slash);
+    std::wstring dir_w = JoinWideRel(readonly_wprefix_, dir_rel);
+    if (!dir_w.empty() && dir_w.back() != L'\\' && dir_w.back() != L'/') {
+        dir_w.push_back(L'\\');
+    }
+    std::wstring pat = dir_w;
+    pat.push_back(L'*');
+
+    std::vector<std::pair<std::string, VfsStatResult>> batch;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h != INVALID_HANDLE_VALUE) {
+        batch.reserve(64);
+        do {
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) {
+                continue;
+            }
+            std::string entry_key = dir_low;
+            entry_key.push_back('/');
+            entry_key += WideNameToLowerUtf8(fd.cFileName);
+            std::wstring full_w = dir_w + fd.cFileName;
+            batch.emplace_back(std::move(entry_key), StatFromFindData(full_w, fd));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    std::unique_lock<std::shared_mutex> lk(cache_mtx_);
+    if (ro_indexed_dirs_.insert(dir_low).second) {
+        for (auto& kv : batch) {
+            ro_entries_.emplace(std::move(kv.first), std::move(kv.second));
+        }
+    }
+    auto it = ro_entries_.find(key_str);
+    if (it != ro_entries_.end()) {
+        out = it->second;
+        return true;
+    }
+    return false;
 }
 
 bool LayeredVfs::StripToRelative(std::string_view android_path, std::string& out_rel) const {
@@ -138,77 +507,114 @@ bool LayeredVfs::IsVirtualPath(std::string_view android_path) const {
     return StripToRelative(android_path, rel);
 }
 
-std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) const {
+VfsStatResult LayeredVfs::StatRead(std::string_view android_path) const {
+    VfsStatResult res;
     std::string p = NormalizeSlashes(android_path);
-    if (p == "/proc/cpuinfo") return proc_dir_ / "cpuinfo";
-    if (p == "/proc/meminfo") return proc_dir_ / "meminfo";
+    if (p == "/proc/cpuinfo") {
+        auto hp = proc_dir_ / "cpuinfo";
+        if (!QueryWin32Stat(hp.wstring(), res)) res.host_path = std::move(hp);
+        return res;
+    }
+    if (p == "/proc/meminfo") {
+        auto hp = proc_dir_ / "meminfo";
+        if (!QueryWin32Stat(hp.wstring(), res)) res.host_path = std::move(hp);
+        return res;
+    }
     if (p == "/storage/rr3/base.apk") {
-        std::error_code ec;
-        if (!apk_path_.empty() && std::filesystem::exists(apk_path_, ec)) {
-            return apk_path_;
+        if (!apk_path_.empty() && QueryWin32Stat(apk_path_.wstring(), res)) {
+            return res;
         }
         if (!readonly_files_dir_.empty()) {
             std::filesystem::path apk = readonly_files_dir_.parent_path().parent_path() / "RR3 14.0.1.apk";
-            if (std::filesystem::exists(apk, ec)) return apk;
+            if (QueryWin32Stat(apk.wstring(), res)) return res;
         }
     }
 
     std::string rel;
     if (StripToRelative(p, rel)) {
         ObserveTrackPath(rel);
-        std::error_code ec;
-        const auto rel_p = Utf8ViewToPath(rel);
-        auto overlay = userdata_dir_ / rel_p;
-        if (std::filesystem::exists(overlay, ec)) {
-            return overlay;
-        }
-        if (!readonly_files_dir_.empty()) {
-            auto ro = readonly_files_dir_ / rel_p;
-            if (std::filesystem::exists(ro, ec)) {
-                return ro;
+
+        const bool cacheable = IsCacheableRel(rel);
+        std::string cache_key;
+        if (cacheable) {
+            cache_key = ToLowerAscii(rel);
+            std::shared_lock<std::shared_mutex> lk(cache_mtx_);
+            auto it = read_cache_.find(cache_key);
+            if (it != read_cache_.end()) {
+                return it->second;
             }
         }
+
+        bool found = false;
+        if (cacheable) {
+            found = LookupCacheablePath(rel, cache_key, res);
+        } else {
+            std::wstring ov_w = JoinWideRel(userdata_wprefix_, rel);
+            found = QueryWin32Stat(ov_w, res);
+            if (!found && !readonly_wprefix_.empty()) {
+                std::wstring ro_w = JoinWideRel(readonly_wprefix_, rel);
+                found = QueryWin32Stat(ro_w, res);
+            }
+        }
+
         // Cross-tier GUI asset fallback: if a user's .depot only ships one gui_assets/<W>x<H>/ pack
         // (e.g. Project Resurrection's 2048x1536 pack or a 960x640 backup), fall back to the
         // installed tier so missing textures never return NULL or stall AssetDownloadService.
-        static constexpr const char* kGuiPrefixes[] = {
-            ".depot/gui_assets/",
-            "apk/res/gui_assets/",
-        };
-        for (const char* gpref : kGuiPrefixes) {
-            const size_t glen = std::strlen(gpref);
-            if (rel.rfind(gpref, 0) == 0 && rel.size() > glen) {
-                const size_t slash = rel.find('/', glen);
-                if (slash != std::string::npos && slash + 1 < rel.size()) {
-                    const std::string req_tier = rel.substr(glen, slash - glen);
-                    if (req_tier == "2048x1536" || req_tier == "960x640" || req_tier == "480x320") {
-                        const std::string rest = rel.substr(slash + 1);
-                        const char* candidates[] = {
-                            preferred_gui_tier_.empty() ? nullptr : preferred_gui_tier_.c_str(),
-                            "2048x1536",
-                            "960x640",
-                            "480x320",
-                        };
-                        for (const char* cand : candidates) {
-                            if (!cand || req_tier == cand) continue;
-                            std::string alt_rel = std::string(gpref) + cand + "/" + rest;
-                            const auto alt_p = Utf8ViewToPath(alt_rel);
-                            auto alt_ov = userdata_dir_ / alt_p;
-                            if (std::filesystem::exists(alt_ov, ec)) return alt_ov;
-                            if (!readonly_files_dir_.empty()) {
-                                auto alt_ro = readonly_files_dir_ / alt_p;
-                                if (std::filesystem::exists(alt_ro, ec)) return alt_ro;
+        if (!found) {
+            static constexpr const char* kGuiPrefixes[] = {
+                ".depot/gui_assets/",
+                "apk/res/gui_assets/",
+            };
+            for (const char* gpref : kGuiPrefixes) {
+                const size_t glen = std::strlen(gpref);
+                if (rel.rfind(gpref, 0) == 0 && rel.size() > glen) {
+                    const size_t slash = rel.find('/', glen);
+                    if (slash != std::string::npos && slash + 1 < rel.size()) {
+                        const std::string req_tier = rel.substr(glen, slash - glen);
+                        if (req_tier == "2048x1536" || req_tier == "960x640" || req_tier == "480x320") {
+                            const std::string rest = rel.substr(slash + 1);
+                            const char* candidates[] = {
+                                preferred_gui_tier_.empty() ? nullptr : preferred_gui_tier_.c_str(),
+                                "2048x1536",
+                                "960x640",
+                                "480x320",
+                            };
+                            for (const char* cand : candidates) {
+                                if (!cand || req_tier == cand) continue;
+                                std::string alt_rel = std::string(gpref) + cand + "/" + rest;
+                                if (LookupCacheablePath(alt_rel, ToLowerAscii(alt_rel), res)) {
+                                    found = true;
+                                    break;
+                                }
                             }
                         }
                     }
+                    break;
                 }
-                break;
             }
         }
-        // Default to overlay path if neither exists yet
-        return overlay;
+
+        if (!found) {
+            res.exists = false;
+            res.host_path = std::filesystem::path(JoinWideRel(userdata_wprefix_, rel));
+        }
+
+        if (cacheable) {
+            std::unique_lock<std::shared_mutex> lk(cache_mtx_);
+            read_cache_[std::move(cache_key)] = res;
+        }
+        return res;
     }
-    return Utf8ViewToPath(android_path);
+
+    std::filesystem::path direct = Utf8ViewToPath(android_path);
+    if (!QueryWin32Stat(direct.wstring(), res)) {
+        res.host_path = std::move(direct);
+    }
+    return res;
+}
+
+std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) const {
+    return StatRead(android_path).host_path;
 }
 
 std::vector<std::filesystem::path> LayeredVfs::ResolveReadDirs(std::string_view android_path) const {
@@ -261,6 +667,12 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
             std::error_code ec;
             std::filesystem::create_directories(candidate.parent_path(), ec);
         }
+        if (IsDepotRel(rel)) {
+            InvalidateOverlay();
+        } else if (StartsWithCi(rel, "apk/") || (rel.size() == 3 && StartsWithCi(rel, "apk"))) {
+            overlay_apk_populated_.store(true, std::memory_order_relaxed);
+            InvalidateOverlay();
+        }
         return candidate;
     }
     // Non-virtual host path: redirect read-only inputs into userdata_dir_, block writes outside userdata_dir_!
@@ -270,6 +682,8 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
             std::error_code ec;
             std::filesystem::create_directories(direct.parent_path(), ec);
         }
+        overlay_apk_populated_.store(true, std::memory_order_relaxed);
+        InvalidateOverlay();
         return direct;
     }
     if (!readonly_files_dir_.empty() && is_within(direct, readonly_files_dir_)) {
@@ -282,6 +696,8 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
                 if (redirected.has_parent_path()) {
                     std::filesystem::create_directories(redirected.parent_path(), ec);
                 }
+                overlay_apk_populated_.store(true, std::memory_order_relaxed);
+                InvalidateOverlay();
                 return redirected;
             }
         }

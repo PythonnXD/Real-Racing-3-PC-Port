@@ -11,6 +11,7 @@
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/halt_reason.h>
+#include <dynarmic/interface/optimization_flags.h>
 
 #include <algorithm>
 #include <atomic>
@@ -23,10 +24,13 @@
 
 namespace {
 
-thread_local CpuContext* tls_active_ctx = nullptr;
-thread_local CpuRuntime* tls_active_runtime = nullptr;
-thread_local const char* tls_last_svc_name = "(none)";
-thread_local uint64_t tls_last_svc_lr = 0;
+struct TlsSvcState {
+    CpuContext* active_ctx = nullptr;
+    CpuRuntime* active_runtime = nullptr;
+    const char* last_svc_name = "(none)";
+};
+
+thread_local TlsSvcState tls_svc;
 thread_local int tls_host_errno_fallback = 0;
 
 constexpr size_t kGuestStackSize64 = 4 * 1024 * 1024; // 4 MiB per thread (A64)
@@ -499,6 +503,10 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
         return true;
     }
 
+    bool IsReadOnlyMemory(Dynarmic::A64::VAddr vaddr) override {
+        return runtime->IsReadOnlyAddr(vaddr);
+    }
+
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
         if (!CheckAddr(vaddr, "ReadCode")) return std::nullopt;
         uint32_t val = 0;
@@ -701,6 +709,10 @@ struct GuestCallbacks32 final : Dynarmic::A32::UserCallbacks {
         return true;
     }
 
+    bool IsReadOnlyMemory(Dynarmic::A32::VAddr vaddr) override {
+        return runtime->IsReadOnlyAddr(static_cast<uint64_t>(vaddr));
+    }
+
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A32::VAddr vaddr) override {
         if (!CheckAddr(vaddr, "ReadCode")) return std::nullopt;
         uint32_t val = 0;
@@ -873,12 +885,6 @@ void CpuContext::SetX(int idx, uint64_t val) {
         return;
     }
     jit->SetRegister(static_cast<size_t>(idx), val);
-}
-uint32_t CpuContext::GetW(int idx) const {
-    return static_cast<uint32_t>(GetX(idx));
-}
-void CpuContext::SetW(int idx, uint32_t val) {
-    SetX(idx, static_cast<uint64_t>(val));
 }
 void CpuContext::SetU64Ret(uint64_t val) {
     if (arch == GuestArch::Arm32) {
@@ -1260,6 +1266,18 @@ void CpuRuntime::WriteGuestPtr(uint64_t addr, uint64_t val) const {
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &val, sizeof(val));
 }
 
+void CpuRuntime::AddReadOnlyRange(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
+    ro_ranges_.emplace_back(lo, hi);
+}
+
+bool CpuRuntime::IsReadOnlyAddr(uint64_t addr) const {
+    for (const auto& r : ro_ranges_) {
+        if (addr >= r.first && addr < r.second) return true;
+    }
+    return false;
+}
+
 uint64_t CpuRuntime::AllocateCodeStub(const std::vector<uint32_t>& insns) {
     std::lock_guard<std::mutex> lock(g_svc_mutex);
     size_t bytes = insns.size() * sizeof(uint32_t);
@@ -1391,6 +1409,11 @@ uint64_t CpuRuntime::CallGuestA64(uint64_t addr,
         cfg.recompile_on_fastmem_failure = true;
         cfg.fastmem_exclusive_access = true;
         cfg.recompile_on_exclusive_fastmem_failure = true;
+        cfg.unsafe_optimizations = true;
+        cfg.optimizations = Dynarmic::all_safe_optimizations |
+                            Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+                            Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue |
+                            Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
 
         slot->jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
         slot->cb->jit = slot->jit.get();
@@ -1421,13 +1444,14 @@ uint64_t CpuRuntime::CallGuestA64(uint64_t addr,
     }
 
     st.active_depth = depth + 1;
-    CpuRuntime* prev_rt = tls_active_runtime;
-    tls_active_runtime = this;
+    auto& tls = tls_svc;
+    CpuRuntime* prev_rt = tls.active_runtime;
+    tls.active_runtime = this;
 
     slot.jit->Run();
 
     uint64_t ret = slot.jit->GetRegister(0);
-    tls_active_runtime = prev_rt;
+    tls.active_runtime = prev_rt;
     st.active_depth = depth;
     return ret;
 }
@@ -1459,6 +1483,11 @@ uint64_t CpuRuntime::CallGuestA32(uint64_t addr, const uint32_t* words, size_t n
         cfg.recompile_on_fastmem_failure = true;
         cfg.fastmem_exclusive_access = true;
         cfg.recompile_on_exclusive_fastmem_failure = true;
+        cfg.unsafe_optimizations = true;
+        cfg.optimizations = Dynarmic::all_safe_optimizations |
+                            Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+                            Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue |
+                            Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
 
         slot->jit32 = std::make_unique<Dynarmic::A32::Jit>(cfg);
         slot->cb32->jit = slot->jit32.get();
@@ -1491,13 +1520,14 @@ uint64_t CpuRuntime::CallGuestA32(uint64_t addr, const uint32_t* words, size_t n
     slot.jit32->SetFpscr(0);
 
     st.active_depth = depth + 1;
-    CpuRuntime* prev_rt = tls_active_runtime;
-    tls_active_runtime = this;
+    auto& tls = tls_svc;
+    CpuRuntime* prev_rt = tls.active_runtime;
+    tls.active_runtime = this;
 
     slot.jit32->Run();
 
     uint64_t ret = static_cast<uint64_t>(slot.jit32->Regs()[0]);
-    tls_active_runtime = prev_rt;
+    tls.active_runtime = prev_rt;
     st.active_depth = depth;
     return ret;
 }
@@ -1663,6 +1693,8 @@ void CpuRuntime::ResetSvcProfile() {
     for (uint32_t i = 1; i < next_svc_id_; ++i) {
         svc_table_[i].prof_calls = 0;
         svc_table_[i].prof_ns = 0;
+        svc_table_[i].prof_worker_calls = 0;
+        svc_table_[i].prof_worker_ns = 0;
     }
 }
 
@@ -1671,10 +1703,12 @@ void CpuRuntime::DumpTopSvcs(int frame_num, double frame_ms, int top_n) const {
     uint64_t total_ns = 0;
     uint64_t total_calls = 0;
     for (uint32_t i = 1; i < next_svc_id_; ++i) {
-        if (svc_table_[i].prof_calls > 0) {
-            items.emplace_back(svc_table_[i].prof_ns, i);
-            total_ns += svc_table_[i].prof_ns;
-            total_calls += svc_table_[i].prof_calls;
+        const uint64_t ns = svc_table_[i].prof_ns + svc_table_[i].prof_worker_ns;
+        const uint64_t calls = svc_table_[i].prof_calls + svc_table_[i].prof_worker_calls;
+        if (calls > 0) {
+            items.emplace_back(ns, i);
+            total_ns += ns;
+            total_calls += calls;
         }
     }
     std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1685,10 +1719,51 @@ void CpuRuntime::DumpTopSvcs(int frame_num, double frame_ms, int top_n) const {
     int n = std::min<int>(top_n, static_cast<int>(items.size()));
     for (int k = 0; k < n; ++k) {
         uint32_t id = items[k].second;
+        const uint64_t ns = svc_table_[id].prof_ns + svc_table_[id].prof_worker_ns;
+        const uint64_t calls = svc_table_[id].prof_calls + svc_table_[id].prof_worker_calls;
         std::fprintf(stdout, "  #%d %-40s %8.2f ms (%llu calls)\n",
+                     k + 1, svc_table_[id].name.c_str(),
+                     ns / 1e6,
+                     static_cast<unsigned long long>(calls));
+    }
+}
+
+void CpuRuntime::DumpPhaseSvcs(const char* label, double wall_ms, int top_n) const {
+    std::vector<std::pair<uint64_t, uint32_t>> main_items, worker_items;
+    uint64_t main_ns = 0, main_calls = 0, worker_ns = 0, worker_calls = 0;
+    for (uint32_t i = 1; i < next_svc_id_; ++i) {
+        if (svc_table_[i].prof_calls > 0) {
+            main_items.emplace_back(svc_table_[i].prof_ns, i);
+            main_ns += svc_table_[i].prof_ns;
+            main_calls += svc_table_[i].prof_calls;
+        }
+        if (svc_table_[i].prof_worker_calls > 0) {
+            worker_items.emplace_back(svc_table_[i].prof_worker_ns, i);
+            worker_ns += svc_table_[i].prof_worker_ns;
+            worker_calls += svc_table_[i].prof_worker_calls;
+        }
+    }
+    auto by_ns = [](const auto& a, const auto& b) { return a.first > b.first; };
+    std::sort(main_items.begin(), main_items.end(), by_ns);
+    std::sort(worker_items.begin(), worker_items.end(), by_ns);
+    std::fprintf(stdout, "[PHASE %s] wall=%.1fms | main_svc=%.1fms (%llu calls) | worker_svc=%.1fms (%llu calls)\n",
+                 label, wall_ms, main_ns / 1e6, static_cast<unsigned long long>(main_calls),
+                 worker_ns / 1e6, static_cast<unsigned long long>(worker_calls));
+    int nm = std::min<int>(top_n, static_cast<int>(main_items.size()));
+    for (int k = 0; k < nm; ++k) {
+        uint32_t id = main_items[k].second;
+        std::fprintf(stdout, "  M#%02d %-38s %8.2f ms (%llu calls)\n",
                      k + 1, svc_table_[id].name.c_str(),
                      svc_table_[id].prof_ns / 1e6,
                      static_cast<unsigned long long>(svc_table_[id].prof_calls));
+    }
+    int nw = std::min<int>(top_n, static_cast<int>(worker_items.size()));
+    for (int k = 0; k < nw; ++k) {
+        uint32_t id = worker_items[k].second;
+        std::fprintf(stdout, "  W#%02d %-38s %8.2f ms (%llu calls)\n",
+                     k + 1, svc_table_[id].name.c_str(),
+                     svc_table_[id].prof_worker_ns / 1e6,
+                     static_cast<unsigned long long>(svc_table_[id].prof_worker_calls));
     }
 }
 
@@ -1712,26 +1787,32 @@ void CpuRuntime::DispatchSvc(uint32_t svc_id, Dynarmic::A64::Jit* jit, uint64_t 
     ctx.arch = GuestArch::Arm64;
     ctx.tpidr_el0 = tpidr_el0;
 
-    CpuContext* prev_ctx = tls_active_ctx;
-    CpuRuntime* prev_rt = tls_active_runtime;
-    tls_active_ctx = &ctx;
-    tls_active_runtime = this;
-    tls_last_svc_name = entry.name.c_str();
-    tls_last_svc_lr = jit->GetRegister(30);
+    auto& tls = tls_svc;
+    CpuContext* prev_ctx = tls.active_ctx;
+    CpuRuntime* prev_rt = tls.active_runtime;
+    tls.active_ctx = &ctx;
+    tls.active_runtime = this;
+    tls.last_svc_name = entry.name.c_str();
 
     if (profile_svc_enabled_) {
         auto t0 = std::chrono::steady_clock::now();
         entry.handler(ctx);
         auto t1 = std::chrono::steady_clock::now();
-        entry.prof_calls += 1;
-        entry.prof_ns += static_cast<uint64_t>(
+        const uint64_t dt = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        if (profile_main_tid_ == 0 || GetCurrentThreadId() == profile_main_tid_) {
+            entry.prof_calls += 1;
+            entry.prof_ns += dt;
+        } else {
+            entry.prof_worker_calls += 1;
+            entry.prof_worker_ns += dt;
+        }
     } else {
         entry.handler(ctx);
     }
 
-    tls_active_ctx = prev_ctx;
-    tls_active_runtime = prev_rt;
+    tls.active_ctx = prev_ctx;
+    tls.active_runtime = prev_rt;
 }
 
 void CpuRuntime::DispatchSvc32(uint32_t svc_id, Dynarmic::A32::Jit* jit32, uint64_t tpidr_el0) {
@@ -1752,32 +1833,40 @@ void CpuRuntime::DispatchSvc32(uint32_t svc_id, Dynarmic::A32::Jit* jit32, uint6
     ctx.arch = GuestArch::Arm32;
     ctx.tpidr_el0 = tpidr_el0;
 
-    CpuContext* prev_ctx = tls_active_ctx;
-    CpuRuntime* prev_rt = tls_active_runtime;
-    tls_active_ctx = &ctx;
-    tls_active_runtime = this;
-    tls_last_svc_name = entry.name.c_str();
-    tls_last_svc_lr = static_cast<uint64_t>(jit32->Regs()[14]);
+    auto& tls = tls_svc;
+    CpuContext* prev_ctx = tls.active_ctx;
+    CpuRuntime* prev_rt = tls.active_runtime;
+    tls.active_ctx = &ctx;
+    tls.active_runtime = this;
+    tls.last_svc_name = entry.name.c_str();
 
     if (profile_svc_enabled_) {
         auto t0 = std::chrono::steady_clock::now();
         entry.handler(ctx);
         auto t1 = std::chrono::steady_clock::now();
-        entry.prof_calls += 1;
-        entry.prof_ns += static_cast<uint64_t>(
+        const uint64_t dt = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        if (profile_main_tid_ == 0 || GetCurrentThreadId() == profile_main_tid_) {
+            entry.prof_calls += 1;
+            entry.prof_ns += dt;
+        } else {
+            entry.prof_worker_calls += 1;
+            entry.prof_worker_ns += dt;
+        }
     } else {
         entry.handler(ctx);
     }
 
-    tls_active_ctx = prev_ctx;
-    tls_active_runtime = prev_rt;
+    tls.active_ctx = prev_ctx;
+    tls.active_runtime = prev_rt;
 }
 
-CpuContext* CpuRuntime::CurrentContext() { return tls_active_ctx; }
-CpuRuntime* CpuRuntime::CurrentRuntime() { return tls_active_runtime; }
-const char* CpuRuntime::LastSvcName() { return tls_last_svc_name; }
-uint64_t CpuRuntime::LastSvcLR() { return tls_last_svc_lr; }
+CpuContext* CpuRuntime::CurrentContext() { return tls_svc.active_ctx; }
+CpuRuntime* CpuRuntime::CurrentRuntime() { return tls_svc.active_runtime; }
+const char* CpuRuntime::LastSvcName() { return tls_svc.last_svc_name; }
+uint64_t CpuRuntime::LastSvcLR() {
+    return tls_svc.active_ctx ? tls_svc.active_ctx->GetLR() : 0ULL;
+}
 
 void CpuRuntime::InvalidateCodeRange(uint64_t addr, size_t size) {
     if (!tls_thread_state || tls_thread_state->owner != this || size == 0) return;

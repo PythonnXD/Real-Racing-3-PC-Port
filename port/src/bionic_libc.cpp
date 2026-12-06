@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -590,7 +591,9 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
     const char* p = fmt;
     while (*p) {
         if (*p != '%') {
-            out.push_back(*p++);
+            const char* lit_start = p++;
+            while (*p && *p != '%') ++p;
+            out.append(lit_start, static_cast<size_t>(p - lit_start));
             continue;
         }
         const char* spec_start = p++;
@@ -600,10 +603,19 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
             continue;
         }
 
-        std::string spec = "%";
+        char spec[64];
+        size_t spec_len = 0;
+        auto push_spec = [&](char ch) {
+            if (spec_len + 4 < sizeof(spec)) spec[spec_len++] = ch;
+        };
+        auto append_spec = [&](const char* s) {
+            while (*s && spec_len + 1 < sizeof(spec)) spec[spec_len++] = *s++;
+        };
+        push_spec('%');
+
         // Flags
-        while (*p && std::strchr("-+ #0'", *p)) {
-            if (*p != '\'') spec.push_back(*p);
+        while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' || *p == '\'')) {
+            if (*p != '\'') push_spec(*p);
             ++p;
         }
         // Width
@@ -611,24 +623,24 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
         bool has_dyn_width = false;
         if (*p == '*') {
             width = static_cast<int>(args.NextPtr());
-            spec.push_back('*');
+            push_spec('*');
             has_dyn_width = true;
             ++p;
         } else {
-            while (*p >= '0' && *p <= '9') spec.push_back(*p++);
+            while (*p >= '0' && *p <= '9') push_spec(*p++);
         }
         // Precision
         int prec = -1;
         bool has_dyn_prec = false;
         if (*p == '.') {
-            spec.push_back(*p++);
+            push_spec(*p++);
             if (*p == '*') {
                 prec = static_cast<int>(args.NextPtr());
-                spec.push_back('*');
+                push_spec('*');
                 has_dyn_prec = true;
                 ++p;
             } else {
-                while (*p >= '0' && *p <= '9') spec.push_back(*p++);
+                while (*p >= '0' && *p <= '9') push_spec(*p++);
             }
         }
         // Length modifiers
@@ -677,8 +689,9 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
                 int64_t v = is64 ? static_cast<int64_t>(raw)
                                  : (is_hh ? static_cast<int8_t>(raw)
                                           : (is_h ? static_cast<int16_t>(raw) : static_cast<int32_t>(raw)));
-                spec += "lld";
-                fmt_one(spec.c_str(), static_cast<long long>(v));
+                append_spec("lld");
+                spec[spec_len] = '\0';
+                fmt_one(spec, static_cast<long long>(v));
                 break;
             }
             case 'u': case 'x': case 'X': case 'o': {
@@ -687,33 +700,38 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
                 uint64_t v = is64 ? raw
                                   : (is_hh ? static_cast<uint8_t>(raw)
                                            : (is_h ? static_cast<uint16_t>(raw) : static_cast<uint32_t>(raw)));
-                spec += "ll";
-                spec.push_back(conv);
-                fmt_one(spec.c_str(), static_cast<unsigned long long>(v));
+                append_spec("ll");
+                push_spec(conv);
+                spec[spec_len] = '\0';
+                fmt_one(spec, static_cast<unsigned long long>(v));
                 break;
             }
             case 'p': {
                 uint64_t raw = args.NextPtr();
-                spec.push_back('p');
-                fmt_one(spec.c_str(), reinterpret_cast<void*>(raw));
+                push_spec('p');
+                spec[spec_len] = '\0';
+                fmt_one(spec, reinterpret_cast<void*>(raw));
                 break;
             }
             case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
                 double d = args.NextDouble();
-                spec.push_back(conv);
-                fmt_one(spec.c_str(), d);
+                push_spec(conv);
+                spec[spec_len] = '\0';
+                fmt_one(spec, d);
                 break;
             }
             case 'c': {
                 int c = static_cast<int>(args.NextPtr());
-                spec.push_back('c');
-                fmt_one(spec.c_str(), c);
+                push_spec('c');
+                spec[spec_len] = '\0';
+                fmt_one(spec, c);
                 break;
             }
             case 's': {
                 const char* s = reinterpret_cast<const char*>(args.NextPtr());
-                spec.push_back('s');
-                fmt_one(spec.c_str(), s ? s : "(null)");
+                push_spec('s');
+                spec[spec_len] = '\0';
+                fmt_one(spec, s ? s : "(null)");
                 break;
             }
             case 'n': {
@@ -874,6 +892,400 @@ int SscanfAapcs64(const char* input, const char* fmt, ArgReader& args) {
     return assigned;
 }
 
+// Fast C-locale scanner for common fscanf/sscanf format strings without UCRT locale/format parser overhead.
+inline bool IsAsciiSpaceFast(int c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+inline bool IsSimpleScanfFormat(const char* fmt, int& out_nargs) {
+    int nargs = 0;
+    for (const char* p = fmt; *p; ) {
+        if (*p != '%') { ++p; continue; }
+        ++p;
+        if (!*p || *p == '%') return false;
+        bool suppress = false;
+        if (*p == '*') { suppress = true; ++p; }
+        while (*p >= '0' && *p <= '9') ++p;
+        if (*p == 'h') {
+            ++p;
+            if (*p == 'h') ++p;
+        } else if (*p == 'l') {
+            ++p;
+            if (*p == 'l') ++p;
+        }
+        char conv = *p;
+        if (conv == '[') {
+            ++p;
+            if (*p == '^') ++p;
+            if (*p == ']') ++p;
+            while (*p && *p != ']') ++p;
+            if (*p != ']') return false;
+            ++p;
+            if (!suppress) {
+                ++nargs;
+                if (nargs > 16) return false;
+            }
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' ||
+                   conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' || conv == 'G' ||
+                   conv == 's' || conv == 'c') {
+            ++p;
+            if (!suppress) {
+                ++nargs;
+                if (nargs > 16) return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    out_nargs = nargs;
+    return true;
+}
+
+struct StrScanSrc {
+    const char* p;
+    inline int Get() { return *p ? static_cast<unsigned char>(*p++) : EOF; }
+    inline void Unget(int ch) { if (ch != EOF) --p; }
+};
+
+struct FileScanSrc {
+    FILE* fp;
+    inline int Get() { return _fgetc_nolock(fp); }
+    inline void Unget(int ch) { if (ch != EOF) _ungetc_nolock(ch, fp); }
+};
+
+struct FileLockGuard {
+    FILE* fp;
+    explicit FileLockGuard(FILE* f) : fp(f) { _lock_file(fp); }
+    ~FileLockGuard() { _unlock_file(fp); }
+};
+
+template <typename Src>
+int FastScanImpl(Src& src, const char* fmt, bool is_arm32, void* const* args) {
+    int assigned = 0;
+    int arg_idx = 0;
+    const char* f = fmt;
+
+    auto skip_ws = [&]() {
+        int ch = src.Get();
+        while (IsAsciiSpaceFast(ch)) ch = src.Get();
+        if (ch != EOF) src.Unget(ch);
+    };
+
+    while (*f) {
+        if (IsAsciiSpaceFast(static_cast<unsigned char>(*f))) {
+            while (IsAsciiSpaceFast(static_cast<unsigned char>(*f))) ++f;
+            skip_ws();
+            continue;
+        }
+        if (*f != '%') {
+            int ch = src.Get();
+            if (ch == EOF) return assigned > 0 ? assigned : EOF;
+            if (ch != static_cast<unsigned char>(*f)) {
+                src.Unget(ch);
+                return assigned;
+            }
+            ++f;
+            continue;
+        }
+        ++f;
+        bool suppress = false;
+        if (*f == '*') { suppress = true; ++f; }
+        int width = 0;
+        while (*f >= '0' && *f <= '9') {
+            width = width * 10 + (*f - '0');
+            ++f;
+        }
+        int lcount = 0;
+        int hcount = 0;
+        if (*f == 'h') {
+            hcount = 1;
+            ++f;
+            if (*f == 'h') { hcount = 2; ++f; }
+        } else if (*f == 'l') {
+            lcount = 1;
+            ++f;
+            if (*f == 'l') { lcount = 2; ++f; }
+        }
+        const char conv = *f++;
+        void* dst = suppress ? nullptr : args[arg_idx++];
+
+        if (conv == 'c') {
+            const int want = width > 0 ? width : 1;
+            char* out = static_cast<char*>(dst);
+            int got = 0;
+            while (got < want) {
+                int ch = src.Get();
+                if (ch == EOF) return (got == 0 && assigned == 0) ? EOF : assigned;
+                if (out) out[got] = static_cast<char>(ch);
+                ++got;
+            }
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (conv == '[') {
+            bool invert = false;
+            if (*f == '^') { invert = true; ++f; }
+            uint8_t set[256]{};
+            bool first = true;
+            while (*f && (*f != ']' || first)) {
+                first = false;
+                unsigned char c1 = static_cast<unsigned char>(*f++);
+                if (*f == '-' && f[1] && f[1] != ']') {
+                    ++f;
+                    unsigned char c2 = static_cast<unsigned char>(*f++);
+                    if (c1 <= c2) {
+                        for (unsigned int c = c1; c <= c2; ++c) set[c] = 1;
+                    } else {
+                        set[c1] = 1; set['-'] = 1; set[c2] = 1;
+                    }
+                } else {
+                    set[c1] = 1;
+                }
+            }
+            if (*f == ']') ++f;
+
+            int ch = src.Get();
+            if (ch == EOF) return assigned > 0 ? assigned : EOF;
+            char* out = static_cast<char*>(dst);
+            int n = 0;
+            while (ch != EOF) {
+                const bool in = (set[static_cast<unsigned char>(ch)] != 0);
+                if (invert ? in : !in) break;
+                if (out) out[n] = static_cast<char>(ch);
+                ++n;
+                if (width > 0 && n >= width) {
+                    ch = EOF;
+                    break;
+                }
+                ch = src.Get();
+            }
+            if (ch != EOF) src.Unget(ch);
+            if (n == 0) return assigned;
+            if (out) out[n] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        skip_ws();
+
+        if (conv == 's') {
+            int ch = src.Get();
+            if (ch == EOF) return assigned > 0 ? assigned : EOF;
+            char* out = static_cast<char*>(dst);
+            int n = 0;
+            while (ch != EOF && !IsAsciiSpaceFast(ch)) {
+                if (out) out[n] = static_cast<char>(ch);
+                ++n;
+                if (width > 0 && n >= width) {
+                    ch = EOF;
+                    break;
+                }
+                ch = src.Get();
+            }
+            if (ch != EOF) src.Unget(ch);
+            if (out) out[n] = '\0';
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
+            int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o' ? 8 : (conv == 'i' ? 0 : 10));
+            const int limit = (width > 0 && width < 63) ? width : 63;
+            char buf[64];
+            int n = 0;
+            int ch = src.Get();
+            if (ch == EOF) return assigned > 0 ? assigned : EOF;
+            bool neg = false;
+            if (ch == '+' || ch == '-') {
+                neg = (ch == '-');
+                buf[n++] = static_cast<char>(ch);
+                if (n >= limit) return assigned;
+                ch = src.Get();
+            }
+            int digits = 0;
+            if ((base == 16 || base == 0) && ch == '0' && n < limit) {
+                buf[n++] = '0';
+                ++digits;
+                if (n < limit) {
+                    ch = src.Get();
+                    if (ch == 'x' || ch == 'X') {
+                        buf[n++] = static_cast<char>(ch);
+                        base = 16;
+                        digits = 0;
+                        if (n < limit) ch = src.Get();
+                        else ch = EOF;
+                    } else if (base == 0) {
+                        base = 8;
+                    }
+                } else {
+                    if (base == 0) base = 8;
+                    ch = EOF;
+                }
+            } else if (base == 0) {
+                base = 10;
+            }
+            auto is_dig = [base](int c) -> bool {
+                if (base == 8) return c >= '0' && c <= '7';
+                if (c >= '0' && c <= '9') return true;
+                if (base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return true;
+                return false;
+            };
+            while (ch != EOF && is_dig(ch)) {
+                if (n < 63) buf[n++] = static_cast<char>(ch);
+                ++digits;
+                if (width > 0 && n >= width) {
+                    ch = EOF;
+                    break;
+                }
+                ch = src.Get();
+            }
+            if (ch != EOF) src.Unget(ch);
+            if (digits == 0) return assigned;
+            buf[n] = '\0';
+
+            if (!suppress && dst) {
+                const bool is_64 = (lcount >= 2) || (!is_arm32 && lcount == 1);
+                const char* mp = buf;
+                if (*mp == '+' || *mp == '-') ++mp;
+                if (base == 16 && mp[0] == '0' && (mp[1] == 'x' || mp[1] == 'X')) mp += 2;
+                if (conv == 'd' || conv == 'i') {
+                    int64_t val = 0;
+                    if (base == 10) {
+                        const char* p0 = (buf[0] == '+') ? (buf + 1) : buf;
+                        auto res = std::from_chars(p0, buf + n, val, 10);
+                        if (res.ec == std::errc::result_out_of_range) {
+                            val = std::strtoll(buf, nullptr, 10);
+                        }
+                    } else {
+                        uint64_t uval = 0;
+                        auto res = std::from_chars(mp, buf + n, uval, base);
+                        if (res.ec == std::errc::result_out_of_range) {
+                            val = std::strtoll(buf, nullptr, base);
+                        } else {
+                            val = neg ? static_cast<int64_t>(~uval + 1ULL) : static_cast<int64_t>(uval);
+                        }
+                    }
+                    if (is_64) *static_cast<int64_t*>(dst) = val;
+                    else if (hcount >= 2) *static_cast<int8_t*>(dst) = static_cast<int8_t>(val);
+                    else if (hcount == 1) *static_cast<int16_t*>(dst) = static_cast<int16_t>(val);
+                    else *static_cast<int32_t*>(dst) = static_cast<int32_t>(val);
+                } else {
+                    uint64_t uval = 0;
+                    auto res = std::from_chars(mp, buf + n, uval, base);
+                    if (res.ec == std::errc::result_out_of_range) {
+                        uval = std::strtoull(buf, nullptr, base);
+                    } else if (neg) {
+                        uval = ~uval + 1ULL;
+                    }
+                    if (is_64) *static_cast<uint64_t*>(dst) = uval;
+                    else if (hcount >= 2) *static_cast<uint8_t*>(dst) = static_cast<uint8_t>(uval);
+                    else if (hcount == 1) *static_cast<uint16_t*>(dst) = static_cast<uint16_t>(uval);
+                    else *static_cast<uint32_t*>(dst) = static_cast<uint32_t>(uval);
+                }
+            }
+            if (!suppress) ++assigned;
+            continue;
+        }
+
+        // Float: %f / %e / %g / %E / %G
+        {
+            const int limit = (width > 0 && width < 127) ? width : 127;
+            char buf[128];
+            int n = 0;
+            int ch = src.Get();
+            if (ch == EOF) return assigned > 0 ? assigned : EOF;
+            if (ch == '+' || ch == '-') {
+                buf[n++] = static_cast<char>(ch);
+                if (n >= limit) return assigned;
+                ch = src.Get();
+            }
+            if (ch == 'i' || ch == 'I' || ch == 'n' || ch == 'N') {
+                while (ch != EOF && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) {
+                    if (n < 127) buf[n++] = static_cast<char>(ch);
+                    if (width > 0 && n >= width) { ch = EOF; break; }
+                    ch = src.Get();
+                }
+                if (ch != EOF) src.Unget(ch);
+                buf[n] = '\0';
+                char* endp = nullptr;
+                double dv = std::strtod(buf, &endp);
+                if (endp == buf) return assigned;
+                if (!suppress && dst) {
+                    if (lcount >= 1) *static_cast<double*>(dst) = dv;
+                    else *static_cast<float*>(dst) = static_cast<float>(dv);
+                }
+                if (!suppress) ++assigned;
+                continue;
+            }
+            int sig_digits = 0;
+            while (ch >= '0' && ch <= '9') {
+                if (n < 127) buf[n++] = static_cast<char>(ch);
+                ++sig_digits;
+                if (width > 0 && n >= width) { ch = EOF; break; }
+                ch = src.Get();
+            }
+            if (ch == '.' && (width == 0 || n < width)) {
+                if (n < 127) buf[n++] = '.';
+                if (width > 0 && n >= width) {
+                    ch = EOF;
+                } else {
+                    ch = src.Get();
+                    while (ch >= '0' && ch <= '9') {
+                        if (n < 127) buf[n++] = static_cast<char>(ch);
+                        ++sig_digits;
+                        if (width > 0 && n >= width) { ch = EOF; break; }
+                        ch = src.Get();
+                    }
+                }
+            }
+            if (sig_digits == 0) {
+                if (ch != EOF) src.Unget(ch);
+                return assigned;
+            }
+            if ((ch == 'e' || ch == 'E') && (width == 0 || n < width)) {
+                if (n < 127) buf[n++] = static_cast<char>(ch);
+                if (width > 0 && n >= width) return assigned;
+                ch = src.Get();
+                if ((ch == '+' || ch == '-') && (width == 0 || n < width)) {
+                    if (n < 127) buf[n++] = static_cast<char>(ch);
+                    if (width > 0 && n >= width) return assigned;
+                    ch = src.Get();
+                }
+                int exp_digits = 0;
+                while (ch >= '0' && ch <= '9') {
+                    if (n < 127) buf[n++] = static_cast<char>(ch);
+                    ++exp_digits;
+                    if (width > 0 && n >= width) { ch = EOF; break; }
+                    ch = src.Get();
+                }
+                if (ch != EOF) src.Unget(ch);
+                if (exp_digits == 0) return assigned;
+            } else if (ch != EOF) {
+                src.Unget(ch);
+            }
+            buf[n] = '\0';
+
+            if (!suppress && dst) {
+                const char* p0 = (buf[0] == '+') ? (buf + 1) : buf;
+                if (lcount >= 1) {
+                    double val = 0.0;
+                    auto res = std::from_chars(p0, buf + n, val);
+                    if (res.ec != std::errc{}) val = std::strtod(buf, nullptr);
+                    *static_cast<double*>(dst) = val;
+                } else {
+                    float val = 0.0f;
+                    auto res = std::from_chars(p0, buf + n, val);
+                    if (res.ec != std::errc{}) val = std::strtof(buf, nullptr);
+                    *static_cast<float*>(dst) = val;
+                }
+            }
+            if (!suppress) ++assigned;
+        }
+    }
+    return assigned;
+}
+
 // ---- Stat / Dir helpers ----
 void FillBionicStat(const struct _stat64& ws, BionicStat64& bs) {
     std::memset(&bs, 0, sizeof(bs));
@@ -908,6 +1320,35 @@ void FillBionicStat32(const struct _stat64& ws, BionicStat32& bs) {
     bs.st_atime_sec = static_cast<uint32_t>(ws.st_atime);
     bs.st_mtime_sec = static_cast<uint32_t>(ws.st_mtime);
     bs.st_ctime_sec = static_cast<uint32_t>(ws.st_ctime);
+}
+
+void FillBionicStatFromVfs(const VfsStatResult& st, BionicStat64& bs) {
+    std::memset(&bs, 0, sizeof(bs));
+    bs.st_dev = 1;
+    bs.st_ino = 1;
+    bs.st_mode = st.is_dir ? (0040000u | 0755u) : (0100000u | 0644u);
+    bs.st_nlink = 1;
+    bs.st_size = st.size;
+    bs.st_blksize = 4096;
+    bs.st_blocks = (st.size + 511) / 512;
+    bs.st_atime_sec = st.atime_sec;
+    bs.st_mtime_sec = st.mtime_sec;
+    bs.st_ctime_sec = st.ctime_sec;
+}
+
+void FillBionicStat32FromVfs(const VfsStatResult& st, BionicStat32& bs) {
+    std::memset(&bs, 0, sizeof(bs));
+    bs.st_dev = 1;
+    bs.__st_ino = 1u;
+    bs.st_ino = 1ULL;
+    bs.st_mode = st.is_dir ? (0040000u | 0755u) : (0100000u | 0644u);
+    bs.st_nlink = 1u;
+    bs.st_size = st.size;
+    bs.st_blksize = 4096;
+    bs.st_blocks = static_cast<uint64_t>((st.size + 511) / 512);
+    bs.st_atime_sec = static_cast<uint32_t>(st.atime_sec);
+    bs.st_mtime_sec = static_cast<uint32_t>(st.mtime_sec);
+    bs.st_ctime_sec = static_cast<uint32_t>(st.ctime_sec);
 }
 
 struct HostDir {
@@ -1520,8 +1961,18 @@ void BionicRuntime::RegisterAll() {
     static std::mutex s_aligned_mtx;
     static std::unordered_map<void*, size_t> s_aligned_allocs;
     static std::atomic<size_t> s_aligned_count{0};
+    // Lock-free counting filter: skips mutex+hash lookup on >99% of regular free/realloc calls.
+    static std::atomic<uint16_t> s_aligned_buckets[1024]{};
+    auto aligned_bucket_idx = [](const void* p) -> size_t {
+        return (reinterpret_cast<uintptr_t>(p) >> 5) & 1023u;
+    };
+    auto maybe_aligned_ptr = [aligned_bucket_idx](const void* p) -> bool {
+        if ((reinterpret_cast<uintptr_t>(p) & 31u) != 0u) return false;
+        if (s_aligned_count.load(std::memory_order_relaxed) == 0) return false;
+        return s_aligned_buckets[aligned_bucket_idx(p)].load(std::memory_order_acquire) != 0;
+    };
 
-    auto alloc_aligned_safe = [this](size_t align, size_t sz) -> void* {
+    auto alloc_aligned_safe = [this, aligned_bucket_idx](size_t align, size_t sz) -> void* {
         if (cpu_.IsArm32()) {
             return cpu_.AllocGuestMem(sz, align);
         }
@@ -1533,6 +1984,7 @@ void BionicRuntime::RegisterAll() {
         if (p) {
             std::lock_guard<std::mutex> lk(s_aligned_mtx);
             s_aligned_allocs[p] = req;
+            s_aligned_buckets[aligned_bucket_idx(p)].fetch_add(1, std::memory_order_release);
             s_aligned_count.fetch_add(1, std::memory_order_release);
         }
         return p;
@@ -1555,14 +2007,14 @@ void BionicRuntime::RegisterAll() {
         }
         c.SetX(0, reinterpret_cast<uint64_t>(std::calloc(n, s)));
     });
-    fn("realloc", [this](CpuContext& c) {
+    fn("realloc", [this, aligned_bucket_idx, maybe_aligned_ptr](CpuContext& c) {
         void* ptr = reinterpret_cast<void*>(c.GetX(0));
         size_t newsz = static_cast<size_t>(c.GetX(1));
         if (cpu_.IsArm32()) {
             c.SetX(0, reinterpret_cast<uint64_t>(cpu_.ReallocGuestMem(ptr, newsz)));
             return;
         }
-        if (ptr && s_aligned_count.load(std::memory_order_acquire) > 0) {
+        if (ptr && maybe_aligned_ptr(ptr)) {
             std::lock_guard<std::mutex> lk(s_aligned_mtx);
             auto it = s_aligned_allocs.find(ptr);
             if (it != s_aligned_allocs.end()) {
@@ -1572,6 +2024,7 @@ void BionicRuntime::RegisterAll() {
                     std::memcpy(np, ptr, std::min(oldsz, newsz));
                     _aligned_free(ptr);
                     s_aligned_allocs.erase(it);
+                    s_aligned_buckets[aligned_bucket_idx(ptr)].fetch_sub(1, std::memory_order_release);
                     s_aligned_count.fetch_sub(1, std::memory_order_release);
                 }
                 c.SetX(0, reinterpret_cast<uint64_t>(np));
@@ -1580,19 +2033,20 @@ void BionicRuntime::RegisterAll() {
         }
         c.SetX(0, reinterpret_cast<uint64_t>(std::realloc(ptr, newsz)));
     });
-    fn("free", [this](CpuContext& c) {
+    fn("free", [this, aligned_bucket_idx, maybe_aligned_ptr](CpuContext& c) {
         void* ptr = reinterpret_cast<void*>(c.GetX(0));
         if (!ptr) return;
         if (cpu_.IsArm32()) {
             cpu_.FreeGuestMem(ptr);
             return;
         }
-        if (s_aligned_count.load(std::memory_order_acquire) > 0) {
+        if (maybe_aligned_ptr(ptr)) {
             std::lock_guard<std::mutex> lk(s_aligned_mtx);
             auto it = s_aligned_allocs.find(ptr);
             if (it != s_aligned_allocs.end()) {
                 _aligned_free(ptr);
                 s_aligned_allocs.erase(it);
+                s_aligned_buckets[aligned_bucket_idx(ptr)].fetch_sub(1, std::memory_order_release);
                 s_aligned_count.fetch_sub(1, std::memory_order_release);
                 return;
             }
@@ -2504,61 +2958,129 @@ void BionicRuntime::RegisterAll() {
     });
     fn("puts", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::puts(reinterpret_cast<const char*>(c.GetX(0))))); });
     fn("perror", [](CpuContext& c) { std::perror(reinterpret_cast<const char*>(c.GetX(0))); });
-    auto translate_scanf_fmt = [a32](const char* fmt) -> std::pair<std::string, int> {
+    auto translate_scanf_fmt = [a32](const char* fmt, char* stack_buf, size_t stack_cap,
+                                     std::string& heap_buf, int& out_nargs) -> const char* {
         // On AArch64 (LP64), %ld/%lu/%lx/%zd are 64-bit, while on ARM32 (ILP32) they are 32-bit like MSVC.
-        std::string out;
+        out_nargs = 0;
+        if (!fmt) return "";
+        // Fast pass: count args and check if any specifier actually needs rewriting (zero copy/alloc).
+        bool needs_rewrite = false;
         int nargs = 0;
-        if (!fmt) return {out, 0};
         for (const char* p = fmt; *p; ) {
-            if (*p != '%') { out.push_back(*p++); continue; }
-            out.push_back(*p++);
-            if (*p == '%') { out.push_back(*p++); continue; }
+            if (*p != '%') { ++p; continue; }
+            ++p;
+            if (*p == '%') { ++p; continue; }
             bool suppress = false;
-            if (*p == '*') { suppress = true; out.push_back(*p++); }
-            while (*p >= '0' && *p <= '9') out.push_back(*p++);
+            if (*p == '*') { suppress = true; ++p; }
+            while (*p >= '0' && *p <= '9') ++p;
             if (!a32 && *p == 'l' && p[1] != 'l' &&
                 (p[1] == 'd' || p[1] == 'i' || p[1] == 'u' || p[1] == 'o' || p[1] == 'x' || p[1] == 'X')) {
-                out.append("ll");
+                needs_rewrite = true;
                 ++p;
-            } else if (*p == 'j' || (!a32 && (*p == 'z' || *p == 't'))) {
-                out.append("ll");
+            } else if (*p == 'j' || *p == 'z' || *p == 't') {
+                needs_rewrite = true;
                 ++p;
-            } else if (a32 && (*p == 'z' || *p == 't')) {
-                ++p; // 32-bit int on ARM32
             } else if (*p == 'l' && p[1] == 'l') {
-                out.append("ll");
                 p += 2;
             } else if (*p == 'h' && p[1] == 'h') {
-                out.append("hh");
                 p += 2;
             } else if (*p == 'h' || *p == 'l' || *p == 'L') {
-                out.push_back(*p++);
+                ++p;
             }
             if (*p == '[') {
-                out.push_back(*p++);
-                if (*p == '^') out.push_back(*p++);
-                if (*p == ']') out.push_back(*p++);
-                while (*p && *p != ']') out.push_back(*p++);
-                if (*p == ']') out.push_back(*p++);
+                ++p;
+                if (*p == '^') ++p;
+                if (*p == ']') ++p;
+                while (*p && *p != ']') ++p;
+                if (*p == ']') ++p;
             } else if (*p == 'p' && a32) {
-                out.push_back('x');
+                needs_rewrite = true;
                 ++p;
             } else if (*p) {
-                out.push_back(*p++);
+                ++p;
             }
             if (!suppress) ++nargs;
         }
-        return {out, nargs};
+        out_nargs = nargs;
+        if (!needs_rewrite) return fmt;
+
+        // Slow path: rewrite into caller's stack buffer (falls back to heap only for very long formats).
+        size_t pos = 0;
+        bool use_heap = false;
+        auto push_ch = [&](char ch) {
+            if (!use_heap) {
+                if (pos + 2 < stack_cap) {
+                    stack_buf[pos++] = ch;
+                    return;
+                }
+                heap_buf.assign(stack_buf, pos);
+                use_heap = true;
+            }
+            heap_buf.push_back(ch);
+        };
+        for (const char* p = fmt; *p; ) {
+            if (*p != '%') { push_ch(*p++); continue; }
+            push_ch(*p++);
+            if (*p == '%') { push_ch(*p++); continue; }
+            if (*p == '*') push_ch(*p++);
+            while (*p >= '0' && *p <= '9') push_ch(*p++);
+            if (!a32 && *p == 'l' && p[1] != 'l' &&
+                (p[1] == 'd' || p[1] == 'i' || p[1] == 'u' || p[1] == 'o' || p[1] == 'x' || p[1] == 'X')) {
+                push_ch('l'); push_ch('l');
+                ++p;
+            } else if (*p == 'j' || (!a32 && (*p == 'z' || *p == 't'))) {
+                push_ch('l'); push_ch('l');
+                ++p;
+            } else if (a32 && (*p == 'z' || *p == 't')) {
+                ++p;
+            } else if (*p == 'l' && p[1] == 'l') {
+                push_ch('l'); push_ch('l');
+                p += 2;
+            } else if (*p == 'h' && p[1] == 'h') {
+                push_ch('h'); push_ch('h');
+                p += 2;
+            } else if (*p == 'h' || *p == 'l' || *p == 'L') {
+                push_ch(*p++);
+            }
+            if (*p == '[') {
+                push_ch(*p++);
+                if (*p == '^') push_ch(*p++);
+                if (*p == ']') push_ch(*p++);
+                while (*p && *p != ']') push_ch(*p++);
+                if (*p == ']') push_ch(*p++);
+            } else if (*p == 'p' && a32) {
+                push_ch('x');
+                ++p;
+            } else if (*p) {
+                push_ch(*p++);
+            }
+        }
+        if (use_heap) return heap_buf.c_str();
+        stack_buf[pos] = '\0';
+        return stack_buf;
     };
     fn("sscanf", [translate_scanf_fmt](CpuContext& c) {
         const char* str = reinterpret_cast<const char*>(c.GetX(0));
         const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
         if (!str || !fmt) { c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        auto [wfmt, nargs] = translate_scanf_fmt(fmt);
+        int fast_nargs = 0;
+        if (IsSimpleScanfFormat(fmt, fast_nargs)) {
+            auto r = ArgReader::FromDirect(c, 2, 0);
+            void* a[16]{};
+            for (int i = 0; i < fast_nargs; ++i) a[i] = reinterpret_cast<void*>(r.NextPtr());
+            StrScanSrc src{str};
+            int rc = FastScanImpl(src, fmt, c.IsArm32(), a);
+            c.SetW(0, static_cast<uint32_t>(rc));
+            return;
+        }
+        char sbuf[256];
+        std::string hbuf;
+        int nargs = 0;
+        const char* wfmt = translate_scanf_fmt(fmt, sbuf, sizeof(sbuf), hbuf, nargs);
         auto r = ArgReader::FromDirect(c, 2, 0);
         void* a[16]{};
         for (int i = 0; i < std::min(nargs, 16); ++i) a[i] = reinterpret_cast<void*>(r.NextPtr());
-        int rc = std::sscanf(str, wfmt.c_str(),
+        int rc = std::sscanf(str, wfmt,
                              a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                              a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
         c.SetW(0, static_cast<uint32_t>(rc));
@@ -2567,11 +3089,14 @@ void BionicRuntime::RegisterAll() {
         const char* str = reinterpret_cast<const char*>(c.GetX(0));
         const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
         if (!str || !fmt) { c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        auto [wfmt, nargs] = translate_scanf_fmt(fmt);
+        char sbuf[256];
+        std::string hbuf;
+        int nargs = 0;
+        const char* wfmt = translate_scanf_fmt(fmt, sbuf, sizeof(sbuf), hbuf, nargs);
         auto r = ArgReader::FromVaList(c, c.GetX(2));
         void* a[16]{};
         for (int i = 0; i < std::min(nargs, 16); ++i) a[i] = reinterpret_cast<void*>(r.NextPtr());
-        int rc = std::sscanf(str, wfmt.c_str(),
+        int rc = std::sscanf(str, wfmt,
                              a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                              a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
         c.SetW(0, static_cast<uint32_t>(rc));
@@ -2580,11 +3105,25 @@ void BionicRuntime::RegisterAll() {
         FILE* fp = ResolveFilePtr(c.GetX(0));
         const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
         if (!fp || !fmt) { c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        auto [wfmt, nargs] = translate_scanf_fmt(fmt);
+        int fast_nargs = 0;
+        if (IsSimpleScanfFormat(fmt, fast_nargs)) {
+            auto r = ArgReader::FromDirect(c, 2, 0);
+            void* a[16]{};
+            for (int i = 0; i < fast_nargs; ++i) a[i] = reinterpret_cast<void*>(r.NextPtr());
+            FileLockGuard guard(fp);
+            FileScanSrc src{fp};
+            int rc = FastScanImpl(src, fmt, c.IsArm32(), a);
+            c.SetW(0, static_cast<uint32_t>(rc));
+            return;
+        }
+        char sbuf[256];
+        std::string hbuf;
+        int nargs = 0;
+        const char* wfmt = translate_scanf_fmt(fmt, sbuf, sizeof(sbuf), hbuf, nargs);
         auto r = ArgReader::FromDirect(c, 2, 0);
         void* a[16]{};
         for (int i = 0; i < std::min(nargs, 16); ++i) a[i] = reinterpret_cast<void*>(r.NextPtr());
-        int rc = std::fscanf(fp, wfmt.c_str(),
+        int rc = std::fscanf(fp, wfmt,
                              a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                              a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
         c.SetW(0, static_cast<uint32_t>(rc));
@@ -2727,25 +3266,44 @@ void BionicRuntime::RegisterAll() {
             if (host_p.empty()) { SetBionicErrno(13); c.SetX(0, 0); return; }
             std::error_code ex_ec;
             if ((std::strchr(m, '+') || std::strchr(m, 'a')) && !std::filesystem::exists(host_p, ex_ec)) {
-                auto ro = vfs_.ResolveRead(p);
-                std::error_code ro_ec;
-                if (!ro.empty() && ro != host_p && std::filesystem::exists(ro, ro_ec)) {
+                auto ro = vfs_.StatRead(p);
+                if (ro.exists && !ro.host_path.empty() && ro.host_path != host_p) {
                     std::error_code ec;
-                    std::filesystem::copy_file(ro, host_p, ec);
+                    std::filesystem::copy_file(ro.host_path, host_p, ec);
                 }
             }
         } else {
-            host_p = vfs_.ResolveRead(p);
+            auto st = vfs_.StatRead(p);
+            if (!st.exists || st.is_dir) {
+                SetBionicErrno(st.is_dir ? 21 : 2);
+                c.SetX(0, 0);
+                return;
+            }
+            host_p = std::move(st.host_path);
         }
-        std::string bin_mode;
-        for (const char* q = m; *q; ++q) {
-            if (*q == 'r' || *q == 'w' || *q == 'a' || *q == '+' || *q == 'b') bin_mode.push_back(*q);
+        wchar_t wmode[16]{};
+        size_t wn = 0;
+        bool has_b = false;
+        for (const char* q = m; *q && wn + 2 < sizeof(wmode) / sizeof(wchar_t); ++q) {
+            if (*q == 'r' || *q == 'w' || *q == 'a' || *q == '+' || *q == 'b') {
+                if (*q == 'b') has_b = true;
+                wmode[wn++] = static_cast<wchar_t>(*q);
+            }
         }
-        if (bin_mode.empty()) bin_mode = "rb";
-        if (bin_mode.find('b') == std::string::npos) bin_mode.push_back('b');
-        FILE* fp = _wfopen(host_p.c_str(), std::wstring(bin_mode.begin(), bin_mode.end()).c_str());
-        if (fp) RecordAudioPathIfRelevant(p);
-        else SyncErrno();
+        if (wn == 0) { wmode[0] = L'r'; wmode[1] = L'b'; wmode[2] = L'\0'; }
+        else {
+            if (!has_b) wmode[wn++] = L'b';
+            wmode[wn] = L'\0';
+        }
+        FILE* fp = _wfopen(host_p.c_str(), wmode);
+        if (fp) {
+            if (!write_mode) {
+                std::setvbuf(fp, nullptr, _IOFBF, 65536);
+            }
+            RecordAudioPathIfRelevant(p);
+        } else {
+            SyncErrno();
+        }
         c.SetX(0, WrapFilePtr(cpu_, fp));
     });
     fn("fdopen", [this](CpuContext& c) {
@@ -2823,15 +3381,25 @@ void BionicRuntime::RegisterAll() {
         if (!p) { SetBionicErrno(14); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         int acc = lflags & 3;
         bool write_mode = (acc == 1 || acc == 2 || (lflags & 0100) || (lflags & 01000) || (lflags & 02000));
-        std::filesystem::path host_p = write_mode ? vfs_.ResolveWrite(p) : vfs_.ResolveRead(p);
-        if (host_p.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        std::error_code ex_ec;
-        if ((acc == 2 || (lflags & 02000)) && !std::filesystem::exists(host_p, ex_ec)) {
-            auto ro = vfs_.ResolveRead(p);
-            std::error_code ro_ec;
-            if (!ro.empty() && ro != host_p && std::filesystem::exists(ro, ro_ec)) {
-                std::error_code ec; std::filesystem::copy_file(ro, host_p, ec);
+        std::filesystem::path host_p;
+        if (write_mode) {
+            host_p = vfs_.ResolveWrite(p);
+            if (host_p.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
+            std::error_code ex_ec;
+            if ((acc == 2 || (lflags & 02000)) && !std::filesystem::exists(host_p, ex_ec)) {
+                auto ro = vfs_.StatRead(p);
+                if (ro.exists && !ro.host_path.empty() && ro.host_path != host_p) {
+                    std::error_code ec; std::filesystem::copy_file(ro.host_path, host_p, ec);
+                }
             }
+        } else {
+            auto st = vfs_.StatRead(p);
+            if (!st.exists || st.is_dir) {
+                SetBionicErrno(st.is_dir ? 21 : 2);
+                c.SetW(0, static_cast<uint32_t>(-1));
+                return;
+            }
+            host_p = std::move(st.host_path);
         }
         int wflags = _O_BINARY;
         if (acc == 0) wflags |= _O_RDONLY;
@@ -2950,6 +3518,7 @@ void BionicRuntime::RegisterAll() {
         std::error_code ec;
         uintmax_t sz = c.IsArm32() ? static_cast<uintmax_t>(c.GetW(1)) : static_cast<uintmax_t>(c.GetX(1));
         std::filesystem::resize_file(hp, sz, ec);
+        if (!ec && p) vfs_.InvalidatePath(p);
         c.SetW(0, ec ? static_cast<uint32_t>(-1) : 0u);
     });
     fn("fcntl", [](CpuContext& c) {
@@ -3015,17 +3584,16 @@ void BionicRuntime::RegisterAll() {
         const char* p = reinterpret_cast<const char*>(c.GetX(0));
         uint64_t out_addr = c.GetX(1);
         if (!p || !out_addr) { SetBionicErrno(14); c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        auto hp = vfs_.ResolveRead(p);
-        struct _stat64 ws{};
-        if (_wstat64(hp.c_str(), &ws) != 0) {
-            SyncErrno();
+        auto st = vfs_.StatRead(p);
+        if (!st.exists) {
+            SetBionicErrno(2);
             c.SetW(0, static_cast<uint32_t>(-1));
             return;
         }
         if (c.IsArm32()) {
-            FillBionicStat32(ws, *reinterpret_cast<BionicStat32*>(out_addr));
+            FillBionicStat32FromVfs(st, *reinterpret_cast<BionicStat32*>(out_addr));
         } else {
-            FillBionicStat(ws, *reinterpret_cast<BionicStat64*>(out_addr));
+            FillBionicStatFromVfs(st, *reinterpret_cast<BionicStat64*>(out_addr));
         }
         c.SetW(0, 0);
     };
@@ -3113,11 +3681,9 @@ void BionicRuntime::RegisterAll() {
     });
     fn("access", [this](CpuContext& c) {
         const char* p = reinterpret_cast<const char*>(c.GetX(0));
-        auto hp = vfs_.ResolveRead(p ? p : "");
-        std::error_code ec;
-        bool ex = !hp.empty() && std::filesystem::exists(hp, ec);
-        if (!ex) SetBionicErrno(2);
-        c.SetW(0, ex ? 0u : static_cast<uint32_t>(-1));
+        auto st = vfs_.StatRead(p ? p : "");
+        if (!st.exists) SetBionicErrno(2);
+        c.SetW(0, st.exists ? 0u : static_cast<uint32_t>(-1));
     });
     fn("mkdir", [this](CpuContext& c) {
         const char* p = reinterpret_cast<const char*>(c.GetX(0));
@@ -3130,6 +3696,7 @@ void BionicRuntime::RegisterAll() {
         if (hp.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         std::error_code ec;
         std::filesystem::create_directories(hp, ec);
+        if (!ec && p) vfs_.InvalidatePath(p);
         c.SetW(0, ec ? static_cast<uint32_t>(-1) : 0u);
     });
     fn("rmdir", [this](CpuContext& c) {
@@ -3138,6 +3705,7 @@ void BionicRuntime::RegisterAll() {
         if (hp.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         std::error_code ec;
         bool ok = std::filesystem::remove(hp, ec);
+        if (ok && p) vfs_.InvalidatePath(p);
         c.SetW(0, (ok && !ec) ? 0u : static_cast<uint32_t>(-1));
     });
     fn("unlink", [this](CpuContext& c) {
@@ -3146,6 +3714,7 @@ void BionicRuntime::RegisterAll() {
         if (hp.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         std::error_code ec;
         bool ok = std::filesystem::remove(hp, ec);
+        if (ok && p) vfs_.InvalidatePath(p);
         if (!ok) SetBionicErrno(2);
         c.SetW(0, ok ? 0u : static_cast<uint32_t>(-1));
     });
@@ -3155,6 +3724,7 @@ void BionicRuntime::RegisterAll() {
         if (hp.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         std::error_code ec;
         bool ok = std::filesystem::remove(hp, ec);
+        if (ok && p) vfs_.InvalidatePath(p);
         if (!ok) SetBionicErrno(2);
         c.SetW(0, ok ? 0u : static_cast<uint32_t>(-1));
     });
@@ -3166,6 +3736,10 @@ void BionicRuntime::RegisterAll() {
         if (src.empty() || dst.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         std::error_code ec;
         std::filesystem::rename(src, dst, ec);
+        if (!ec) {
+            if (p0) vfs_.InvalidatePath(p0);
+            if (p1) vfs_.InvalidatePath(p1);
+        }
         if (ec) SetBionicErrno(2);
         c.SetW(0, ec ? static_cast<uint32_t>(-1) : 0u);
     });
@@ -3309,17 +3883,39 @@ void BionicRuntime::RegisterAll() {
         int clk = static_cast<int>(c.GetW(0));
         uint64_t addr = c.GetX(1);
         if (addr) {
-            int64_t ns = (clk == 0)
-                ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()
-                : std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t sec = 0, nsec = 0;
+            if (clk == 0) {
+                FILETIME ft{};
+                GetSystemTimeAsFileTime(&ft);
+                const uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+                constexpr uint64_t kEpoch = 116444736000000000ULL;
+                const uint64_t rel = ticks > kEpoch ? (ticks - kEpoch) : 0ULL;
+                sec = static_cast<int64_t>(rel / 10000000ULL);
+                nsec = static_cast<int64_t>((rel % 10000000ULL) * 100ULL);
+            } else {
+                static const int64_t kQpf = []() {
+                    LARGE_INTEGER f{};
+                    QueryPerformanceFrequency(&f);
+                    return f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+                }();
+                LARGE_INTEGER cnt{};
+                QueryPerformanceCounter(&cnt);
+                if (kQpf == 10000000LL) {
+                    sec = cnt.QuadPart / 10000000LL;
+                    nsec = (cnt.QuadPart % 10000000LL) * 100LL;
+                } else {
+                    sec = cnt.QuadPart / kQpf;
+                    nsec = ((cnt.QuadPart % kQpf) * 1000000000LL) / kQpf;
+                }
+            }
             if (c.IsArm32()) {
                 auto* ts = reinterpret_cast<int32_t*>(addr);
-                ts[0] = static_cast<int32_t>(ns / 1000000000LL);
-                ts[1] = static_cast<int32_t>(ns % 1000000000LL);
+                ts[0] = static_cast<int32_t>(sec);
+                ts[1] = static_cast<int32_t>(nsec);
             } else {
                 auto* ts = reinterpret_cast<int64_t*>(addr);
-                ts[0] = ns / 1000000000LL;
-                ts[1] = ns % 1000000000LL;
+                ts[0] = sec;
+                ts[1] = nsec;
             }
         }
         c.SetW(0, 0);
@@ -4744,7 +5340,14 @@ void BionicRuntime::RegisterAll() {
         const char* mode = reinterpret_cast<const char*>(c.GetX(1));
         if (!path || !mode) { c.SetX(0, 0); return; }
         bool writing = (std::strchr(mode, 'w') != nullptr || std::strchr(mode, 'a') != nullptr);
-        auto resolved = writing ? vfs_.ResolveWrite(path) : vfs_.ResolveRead(path);
+        std::filesystem::path resolved;
+        if (writing) {
+            resolved = vfs_.ResolveWrite(path);
+        } else {
+            auto st = vfs_.StatRead(path);
+            if (!st.exists || st.is_dir) { c.SetX(0, 0); return; }
+            resolved = std::move(st.host_path);
+        }
         if (resolved.empty()) { c.SetX(0, 0); return; }
         gzFile f = ::gzopen_w(resolved.c_str(), mode);
         c.SetX(0, WrapGzFile(cpu_, f));

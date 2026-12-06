@@ -158,6 +158,7 @@ struct ResolvedGlyph {
     uint16_t upem = 1000;
     uint16_t gid = 0;
     float advance = 0.0f;
+    DWRITE_GLYPH_METRICS gm{};
 };
 
 struct FontState {
@@ -262,7 +263,7 @@ struct FontState {
             out.reserve(cps.size());
             for (size_t i = 0; i < cps.size(); ++i) {
                 float adv = gms[i].advanceWidth * sc;
-                out.push_back({face, design_upem, primary_gids[i], adv});
+                out.push_back({face, design_upem, primary_gids[i], adv, gms[i]});
                 total += adv;
             }
             return total;
@@ -282,14 +283,14 @@ struct FontState {
                 DWRITE_GLYPH_METRICS gm{};
                 face->GetDesignGlyphMetrics(&gid, 1, &gm, FALSE);
                 float adv = gm.advanceWidth * sc;
-                out.push_back({face, design_upem, gid, adv});
+                out.push_back({face, design_upem, gid, adv, gm});
                 total += adv;
                 continue;
             }
             float ws_scale = WhitespaceAdvanceScale(cp);
             if (ws_scale > 0.0f) {
                 float adv = space_advance * ws_scale;
-                out.push_back({nullptr, design_upem, 0, adv});
+                out.push_back({nullptr, design_upem, 0, adv, {}});
                 total += adv;
                 continue;
             }
@@ -303,7 +304,7 @@ struct FontState {
                     fb.face->GetDesignGlyphMetrics(&fb_gid, 1, &gm, FALSE);
                     float fb_sc = (size / static_cast<float>(fb.design_upem)) * width_scale;
                     float adv = gm.advanceWidth * fb_sc;
-                    out.push_back({fb.face, fb.design_upem, fb_gid, adv});
+                    out.push_back({fb.face, fb.design_upem, fb_gid, adv, gm});
                     total += adv;
                     resolved = true;
                     break;
@@ -319,7 +320,7 @@ struct FontState {
         return ResolveGlyphs(cps, out);
     }
 
-    // Tight ink bounds (screen Y-down, baseline at y=0) via GetDesignGlyphMetrics without rasterizing.
+    // Tight ink bounds (screen Y-down, baseline at y=0) via cached GetDesignGlyphMetrics.
     bool MeasureTightBounds(const std::vector<uint32_t>& cps, std::vector<ResolvedGlyph>& out,
                             float& out_advance, RECT& out_bounds) const {
         out_advance = ResolveGlyphs(cps, out);
@@ -331,8 +332,7 @@ struct FontState {
 
         for (const auto& g : out) {
             if (g.face && g.gid != 0) {
-                DWRITE_GLYPH_METRICS gm{};
-                g.face->GetDesignGlyphMetrics(&g.gid, 1, &gm, FALSE);
+                const DWRITE_GLYPH_METRICS& gm = g.gm;
                 const float sy = g.upem ? (size / static_cast<float>(g.upem)) : 0.016f;
                 const float sx = sy * width_scale;
                 int32_t bw = static_cast<int32_t>(gm.advanceWidth) - gm.leftSideBearing - gm.rightSideBearing;
@@ -1123,7 +1123,8 @@ void FiremintRuntime::RegisterClasses() {
 
         // Matches GlyphVector.java:54-78: single-line tight ink bounds (matters for r3_symbols.ttf
         // where hhea.ascent=5628 and glyph height is ~2000).
-        d.methods["init"] = [](FakeJvm& j, uint64_t self, const auto& a) {
+        auto modern_gv_flag = std::make_shared<std::atomic<bool>>(false);
+        d.methods["init"] = [modern_gv_flag](FakeJvm& j, uint64_t self, const auto& a) {
             if (a.size() < 2) return JniVal::Void();
             auto obj = j.GetJniObject(self);
             auto fobj = j.GetJniObject(a[0].AsObj());
@@ -1154,9 +1155,13 @@ void FiremintRuntime::RegisterClasses() {
                 rb.right = std::max(1, static_cast<int>(std::ceil(lw)));
                 rb.bottom = std::max(1, static_cast<int>(std::ceil(gv->font->descent)));
             }
-            const bool modern_gv =
-                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelTopOffset", "F") ||
-                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelBoundsW", "F");
+            bool modern_gv = modern_gv_flag->load(std::memory_order_relaxed);
+            if (!modern_gv) {
+                modern_gv =
+                    j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelTopOffset", "F") ||
+                    j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelBoundsW", "F");
+                if (modern_gv) modern_gv_flag->store(true, std::memory_order_relaxed);
+            }
             gv->legacy_metrics = !modern_gv;
             gv->tight_bounds = rb;
             float bw = static_cast<float>(std::max<LONG>(1, rb.right - rb.left));

@@ -5,6 +5,7 @@
 #include "elf_loader.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -75,6 +76,10 @@ public:
     // Selects which GPU compressed texture extension RR3 should target (must be set before Init).
     void SetTargetGpuFormat(DepotGpuFormat fmt) { target_gpu_format_ = fmt; }
     DepotGpuFormat TargetGpuFormat() const { return target_gpu_format_; }
+
+    // Configures persistent ANGLE EGL_ANDROID_blob_cache disk storage (must be set before Init).
+    void SetShaderCachePath(const std::filesystem::path& path) { shader_cache_path_ = path; }
+    void FlushShaderCache();
 
     // Pure CPU compressed texture decoder (ATC, ETC1, DXT1/3/5, PVRTC1 4bpp/2bpp RGB/RGBA).
     static bool DecodeCompressedTextureToRgba(uint32_t gl_format, int width, int height,
@@ -179,9 +184,13 @@ private:
     std::string gl_extensions_;
     std::string guest_extensions_;
     std::string renderer_override_;
+    std::filesystem::path shader_cache_path_;
+    bool shader_cache_attached_ = false;
     DepotGpuFormat target_gpu_format_ = DepotGpuFormat::Atc;
     bool host_supports_s3tc_ = false;
     std::unordered_set<uint32_t> cpu_decoded_dxt_tex_;
+    std::vector<uint8_t> decode_scratch_;
+    int guest_unpack_align_ = 4;
     float max_anisotropy_ = 1.0f;
     float applied_anisotropy_ = 1.0f;
 

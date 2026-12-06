@@ -989,6 +989,150 @@ void test_batch3_gles_jni_and_text_regressions() {
     std::printf("  [PASS] test_batch3_gles_jni_and_text_regressions\n");
 }
 
+void test_atc_fast_decoder_and_shader_cache() {
+    // 1. Verify fast 32-bit ATC RGB / Explicit / Interpolated decoders match textbook reference bit-for-bit.
+    auto ref_atc_block = [](uint32_t fmt, const uint8_t* blk, uint8_t out_rgba[16][4]) {
+        const uint8_t* cblk = (fmt == 0x8C92u) ? blk : (blk + 8);
+        uint16_t c0 = static_cast<uint16_t>(cblk[0] | (cblk[1] << 8));
+        uint16_t c1 = static_cast<uint16_t>(cblk[2] | (cblk[3] << 8));
+        uint32_t idx = static_cast<uint32_t>(cblk[4]) | (static_cast<uint32_t>(cblk[5]) << 8) |
+                       (static_cast<uint32_t>(cblk[6]) << 16) | (static_cast<uint32_t>(cblk[7]) << 24);
+        int r0 = (c0 >> 10) & 0x1F; r0 = (r0 << 3) | (r0 >> 2);
+        int g0 = (c0 >> 5) & 0x1F;  g0 = (g0 << 3) | (g0 >> 2);
+        int b0 = c0 & 0x1F;         b0 = (b0 << 3) | (b0 >> 2);
+        int r1 = (c1 >> 11) & 0x1F; r1 = (r1 << 3) | (r1 >> 2);
+        int g1 = (c1 >> 5) & 0x3F;  g1 = (g1 << 2) | (g1 >> 4);
+        int b1 = c1 & 0x1F;         b1 = (b1 << 3) | (b1 >> 2);
+        auto clamp8 = [](int v) -> uint8_t { return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v)); };
+        uint8_t pal[4][3];
+        if ((c0 & 0x8000u) == 0) {
+            pal[0][0] = static_cast<uint8_t>(r0); pal[0][1] = static_cast<uint8_t>(g0); pal[0][2] = static_cast<uint8_t>(b0);
+            pal[3][0] = static_cast<uint8_t>(r1); pal[3][1] = static_cast<uint8_t>(g1); pal[3][2] = static_cast<uint8_t>(b1);
+            pal[1][0] = static_cast<uint8_t>((5 * r0 + 3 * r1) / 8);
+            pal[1][1] = static_cast<uint8_t>((5 * g0 + 3 * g1) / 8);
+            pal[1][2] = static_cast<uint8_t>((5 * b0 + 3 * b1) / 8);
+            pal[2][0] = static_cast<uint8_t>((3 * r0 + 5 * r1) / 8);
+            pal[2][1] = static_cast<uint8_t>((3 * g0 + 5 * g1) / 8);
+            pal[2][2] = static_cast<uint8_t>((3 * b0 + 5 * b1) / 8);
+        } else {
+            pal[0][0] = 0; pal[0][1] = 0; pal[0][2] = 0;
+            pal[1][0] = clamp8(r0 - (r1 >> 2));
+            pal[1][1] = clamp8(g0 - (g1 >> 2));
+            pal[1][2] = clamp8(b0 - (b1 >> 2));
+            pal[2][0] = static_cast<uint8_t>(r0); pal[2][1] = static_cast<uint8_t>(g0); pal[2][2] = static_cast<uint8_t>(b0);
+            pal[3][0] = static_cast<uint8_t>(r1); pal[3][1] = static_cast<uint8_t>(g1); pal[3][2] = static_cast<uint8_t>(b1);
+        }
+        uint8_t alpha[16];
+        if (fmt == 0x8C92u) {
+            std::memset(alpha, 255, 16);
+        } else if (fmt == 0x8C93u) {
+            uint64_t ab = 0;
+            std::memcpy(&ab, blk, 8);
+            for (int i = 0; i < 16; ++i) {
+                uint8_t a4 = static_cast<uint8_t>((ab >> (4 * i)) & 0xFu);
+                alpha[i] = static_cast<uint8_t>((a4 << 4) | a4);
+            }
+        } else {
+            uint8_t a[8];
+            a[0] = blk[0]; a[1] = blk[1];
+            if (a[0] > a[1]) {
+                for (int k = 1; k <= 6; ++k) a[k + 1] = static_cast<uint8_t>(((7 - k) * a[0] + k * a[1]) / 7);
+            } else {
+                for (int k = 1; k <= 4; ++k) a[k + 1] = static_cast<uint8_t>(((5 - k) * a[0] + k * a[1]) / 5);
+                a[6] = 0; a[7] = 255;
+            }
+            uint64_t ab = 0;
+            for (int b = 0; b < 6; ++b) ab |= static_cast<uint64_t>(blk[2 + b]) << (8 * b);
+            for (int i = 0; i < 16; ++i) alpha[i] = a[(ab >> (3 * i)) & 7u];
+        }
+        for (int i = 0; i < 16; ++i) {
+            uint32_t s = (idx >> (2 * i)) & 3u;
+            out_rgba[i][0] = pal[s][0];
+            out_rgba[i][1] = pal[s][1];
+            out_rgba[i][2] = pal[s][2];
+            out_rgba[i][3] = alpha[i];
+        }
+    };
+
+    const uint32_t fmts[3] = {0x8C92u, 0x8C93u, 0x87EEu};
+    const int dims[4][2] = {{1, 1}, {2, 3}, {7, 5}, {16, 12}};
+    uint32_t rng = 0x12345678u;
+    auto next_u8 = [&]() -> uint8_t {
+        rng = rng * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(rng >> 24);
+    };
+    for (uint32_t fmt : fmts) {
+        const size_t bsz = (fmt == 0x8C92u) ? 8 : 16;
+        for (const auto& d : dims) {
+            const int w = d[0], h = d[1];
+            const int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            std::vector<uint8_t> src(static_cast<size_t>(bw) * bh * bsz);
+            for (auto& b : src) b = next_u8();
+            std::vector<uint8_t> got;
+            CHECK(GlesBridge::DecodeCompressedTextureToRgba(fmt, w, h, src.data(), static_cast<int>(src.size()), got));
+            CHECK(got.size() == static_cast<size_t>(w) * h * 4);
+
+            std::vector<uint8_t> ref(got.size(), 0);
+            for (int by = 0; by < bh; ++by) {
+                for (int bx = 0; bx < bw; ++bx) {
+                    uint8_t blk_px[16][4];
+                    ref_atc_block(fmt, src.data() + (static_cast<size_t>(by) * bw + bx) * bsz, blk_px);
+                    for (int py = 0; py < 4; ++py) {
+                        int y = by * 4 + py;
+                        if (y >= h) continue;
+                        for (int px = 0; px < 4; ++px) {
+                            int x = bx * 4 + px;
+                            if (x >= w) continue;
+                            std::memcpy(ref.data() + (static_cast<size_t>(y) * w + x) * 4, blk_px[py * 4 + px], 4);
+                        }
+                    }
+                }
+            }
+            CHECK(got == ref);
+        }
+    }
+
+    // 2. Verify ANGLE persistent shader cache round-trip writes and reloads cleanly.
+    auto cache_file = std::filesystem::temp_directory_path() / "rr3_test_angle_shader_cache.bin";
+    std::error_code ec;
+    std::filesystem::remove(cache_file, ec);
+    {
+        SDL_SetMainReady();
+        CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+        SDL_Window* win = SDL_CreateWindow("RR3 Cache Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                           128, 128, SDL_WINDOW_HIDDEN);
+        CHECK(win != nullptr);
+        SDL_SysWMinfo wm{};
+        SDL_VERSION(&wm.version);
+        CHECK(SDL_GetWindowWMInfo(win, &wm));
+
+        PcConfig cfg{};
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.render_scale = 1.0f;
+        cfg.aa_mode = AntiAliasingMode::Fxaa;
+        cfg.vsync = false;
+
+        for (int pass = 0; pass < 2; ++pass) {
+            CpuRuntime cpu;
+            GlesBridge gles(cpu);
+            gles.SetShaderCachePath(cache_file);
+            CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
+            gles.SwapBuffers();
+            gles.Shutdown();
+            CHECK(std::filesystem::is_regular_file(cache_file, ec));
+            CHECK(std::filesystem::file_size(cache_file, ec) > 32);
+        }
+
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+    }
+    const auto cache_bytes = std::filesystem::file_size(cache_file, ec);
+    std::filesystem::remove(cache_file, ec);
+    std::printf("  [PASS] test_atc_fast_decoder_and_shader_cache (ATC bit-exact + ANGLE cache=%llu bytes)\n",
+                static_cast<unsigned long long>(cache_bytes));
+}
+
 } // namespace
 
 int main() {
@@ -1000,6 +1144,7 @@ int main() {
     test_keyboard_text_input();
     test_post_process_fxaa_and_cas();
     test_batch3_gles_jni_and_text_regressions();
+    test_atc_fast_decoder_and_shader_cache();
     std::printf("test_gles_jni ALL PASSED\n");
     return 0;
 }

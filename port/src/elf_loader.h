@@ -95,8 +95,9 @@ public:
     const LoadedModule* FindModuleByAddress(uint64_t addr) const;
     const std::deque<LoadedModule>& Modules() const { return modules_; }
 
-    // Computes SHA-256 hex digest of a file using Windows BCrypt.
+    // Computes SHA-256 hex digest of a file or memory buffer using Windows BCrypt.
     static std::string ComputeFileSha256(const std::filesystem::path& path);
+    static std::string ComputeBufferSha256(const uint8_t* data, size_t size);
 
 private:
     uint64_t ResolveSymbol(const std::string& name, bool is_weak, std::vector<std::string>* unresolved);

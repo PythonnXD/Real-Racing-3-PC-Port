@@ -55,14 +55,20 @@ bool ReadU64(const std::vector<AddrRange>& ranges, uint64_t va, uint64_t& out) {
 }
 
 uint64_t FindStringVa(const std::vector<AddrRange>& ranges, const char* needle, size_t len) {
+    if (!needle || len == 0) return 0;
+    const unsigned char first = static_cast<unsigned char>(needle[0]);
     for (const auto& r : ranges) {
-        const auto* begin = reinterpret_cast<const uint8_t*>(r.lo);
-        const auto* end = reinterpret_cast<const uint8_t*>(r.hi);
-        const auto* found = std::search(begin, end,
-                                        reinterpret_cast<const uint8_t*>(needle),
-                                        reinterpret_cast<const uint8_t*>(needle) + len);
-        if (found != end) {
-            return reinterpret_cast<uint64_t>(found);
+        const auto* base = reinterpret_cast<const uint8_t*>(r.lo);
+        const size_t sz = static_cast<size_t>(r.hi - r.lo);
+        size_t pos = 0;
+        while (pos + len <= sz) {
+            const void* hit = std::memchr(base + pos, first, sz - pos - len + 1);
+            if (!hit) break;
+            const size_t off = static_cast<size_t>(static_cast<const uint8_t*>(hit) - base);
+            if (len == 1 || std::memcmp(base + off + 1, needle + 1, len - 1) == 0) {
+                return r.lo + off;
+            }
+            pos = off + 1;
         }
     }
     return 0;
@@ -220,36 +226,6 @@ uint64_t FollowA64TailBranch(const std::vector<AddrRange>& exec_ranges, uint64_t
         if (w == 0xD65F03C0u) break; // ret
     }
     return fn_va;
-}
-
-std::vector<uint64_t> FindA64StringXrefs(const std::vector<AddrRange>& exec_ranges,
-                                         uint64_t str_va,
-                                         size_t max_hits = 8) {
-    std::vector<uint64_t> hits;
-    if (!str_va) return hits;
-    const uint64_t str_page = str_va & ~0xFFFULL;
-    const uint32_t str_lo = static_cast<uint32_t>(str_va & 0xFFFULL);
-
-    for (const auto& r : exec_ranges) {
-        for (uint64_t pc = r.lo; pc + 8 <= r.hi; pc += 4) {
-            uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
-            uint32_t rd = 0;
-            uint64_t page = 0;
-            if (!DecodeA64Adrp(pc, w, rd, page) || page != str_page) continue;
-            for (int k = 1; k <= 6 && pc + static_cast<uint64_t>(k * 4) + 4 <= r.hi; ++k) {
-                uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + static_cast<uint64_t>(k * 4));
-                // ADD Xd/Wd, Xn/Wn, #imm12 (sh=0)
-                if ((w2 & 0x7FC00000u) == 0x11000000u &&
-                    ((w2 >> 5) & 0x1Fu) == rd &&
-                    ((w2 >> 10) & 0xFFFu) == str_lo) {
-                    hits.push_back(pc);
-                    if (hits.size() >= max_hits) return hits;
-                    break;
-                }
-            }
-        }
-    }
-    return hits;
 }
 
 // Trace backwards in [lo, hi) for ADRP + LDR defining reg.
@@ -594,211 +570,116 @@ void DiscoverArm64(const LoadedModule& mod,
         }
     }
 
-    // Quality tier selection: callers of ApplyPlatformSettings / loadSettings.
-    {
-        std::unordered_set<uint64_t> apply_targets;
-        uint64_t load_sym = FindExportAddr(mod, "_ZN10ndActivity12loadSettingsE14DevicePlatform");
-        if (load_sym) apply_targets.insert(load_sym);
+    // Combined two-pass ARM64 scan over executable segments:
+    // Pass 1 collects all string xrefs (ADRP+ADD), PLT stubs, and the mtRenderGL FBO cache site.
+    // Pass 2 scans B/BL call sites for quality tier, FOV tanf(), and HUD opponent setup.
+    struct StrXrefQuery {
+        uint64_t page = 0;
+        uint32_t lo = 0;
+        uint32_t max_hits = 0;
+        std::vector<uint64_t> hits;
+    };
+    std::vector<StrXrefQuery> str_queries;
+    auto add_str_query = [&](uint64_t va, uint32_t max_hits) -> int {
+        if (!va) return -1;
+        int idx = static_cast<int>(str_queries.size());
+        str_queries.push_back({va & ~0xFFFULL, static_cast<uint32_t>(va & 0xFFFULL), max_hits, {}});
+        return idx;
+    };
 
-        static constexpr char kPlatStr[] = "======= platform %s";
-        const uint64_t plat_str_va = FindStringVa(all_ranges, kPlatStr, sizeof(kPlatStr) - 1);
-        for (uint64_t xref : FindA64StringXrefs(exec_ranges, plat_str_va, 4)) {
-            uint64_t entry = FindA64FuncPrologue(exec_ranges, xref);
-            if (entry) apply_targets.insert(entry);
+    static constexpr char kPlatStr[] = "======= platform %s";
+    static constexpr char kGuiAssets[] = "gui_assets";
+    static constexpr char kOptLogic[] = "enable_optimized_logic";
+    static constexpr char kHudStr[] = "GAMETEXT_TUTORIAL_REVERSE";
+    static constexpr char kPlanesStr[] = ".hudplanes";
+
+    const int q_plat = add_str_query(FindStringVa(all_ranges, kPlatStr, sizeof(kPlatStr) - 1), 4);
+    const int q_gui = add_str_query(FindStringVa(all_ranges, kGuiAssets, sizeof(kGuiAssets)), 4);
+    const int q_opt = add_str_query(FindStringVa(all_ranges, kOptLogic, sizeof(kOptLogic)), 4);
+    const int q_pix = add_str_query(FindStringVa(all_ranges, "PIXEL_THRESHOLD_NORMAL", 23), 2);
+    const int q_prop = add_str_query(FindStringVa(all_ranges, "PROP_MIN_COVERAGE", 18), 2);
+    const int q_opp = add_str_query(FindStringVa(all_ranges, "CAR_LOD_MAPPING_OPPONENT", 25), 2);
+    const int q_wheels = add_str_query(FindStringVa(all_ranges, "CAR_LOD_MAPPING_WHEELS", 23), 2);
+    const int q_driver = add_str_query(FindStringVa(all_ranges, "CAR_LOD_MAPPING_DRIVER", 23), 2);
+    const int q_mipmap = add_str_query(FindStringVa(all_ranges, "CAR_LOD_MAPPING_MIPMAP_OPPONENTS", 33), 2);
+    const int q_lemans = add_str_query(FindStringVa(all_ranges, "LOW_MEMORY_LEMANS_HACK", 23), 2);
+
+    out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
+    const int q_hud = out.fn_game_draw_hud
+                          ? -1
+                          : add_str_query(FindStringVa(all_ranges, kHudStr, sizeof(kHudStr)), 2);
+
+    out.fn_hud_layout_render = FindExportAddr(mod, "_ZN9HudLayout6RenderERK10RaceCamera");
+    out.fn_hud_setup_opponents = FindExportAddr(mod, "_ZN9HudLayout19SetupOpponentRenderERK10RaceCamera");
+    std::vector<int> q_planes;
+    if (!out.fn_hud_layout_render) {
+        for (const auto& r : all_ranges) {
+            const auto* base = reinterpret_cast<const uint8_t*>(r.lo);
+            const size_t sz = static_cast<size_t>(r.hi - r.lo);
+            size_t pos = 0;
+            while (pos + sizeof(kPlanesStr) <= sz) {
+                const void* hit = std::memchr(base + pos, '.', sz - pos - sizeof(kPlanesStr) + 1);
+                if (!hit) break;
+                size_t off = static_cast<size_t>(static_cast<const uint8_t*>(hit) - base);
+                if (std::memcmp(base + off, kPlanesStr, sizeof(kPlanesStr)) == 0) {
+                    q_planes.push_back(add_str_query(r.lo + off, 4));
+                }
+                pos = off + 1;
+            }
         }
-        // Also add any PLT stub targeting _ZN10ndActivity12loadSettingsE14DevicePlatform.
-        if (!apply_targets.empty()) {
-            for (const auto& r : exec_ranges) {
-                for (uint64_t pc = r.lo; pc + 16 <= r.hi; pc += 4) {
-                    uint32_t w0 = *reinterpret_cast<const uint32_t*>(pc);
-                    if ((w0 & 0x9F00001Fu) != 0x90000010u) continue;
+    }
+
+    uint64_t min_str_page = UINT64_MAX;
+    uint64_t max_str_page = 0;
+    for (const auto& q : str_queries) {
+        min_str_page = std::min(min_str_page, q.page);
+        max_str_page = std::max(max_str_page, q.page);
+    }
+
+    struct ResolvedPlt {
+        uint64_t pc = 0;
+        std::string sym;
+        uint64_t target = 0;
+    };
+    std::vector<ResolvedPlt> all_plts;
+    all_plts.reserve(256);
+
+    // Pass 1: ADRP string xrefs, PLT stubs, and mtRenderGL FBO cache offset.
+    for (const auto& r : exec_ranges) {
+        for (uint64_t pc = r.lo; pc + 4 <= r.hi; pc += 4) {
+            const uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
+            if ((w & 0x9F000000u) == 0x90000000u) {
+                // Fast pre-check for A64 PLT stub (adrp x16, ...; ldr x17, [x16, #off]; add; br x17).
+                if ((w & 0x1Fu) == 16u && pc + 16 <= r.hi &&
+                    *reinterpret_cast<const uint32_t*>(pc + 12) == 0xD61F0220u) {
                     std::string psym;
                     uint64_t ptgt = 0;
                     if (ResolveA64Plt(mod, exec_ranges, all_ranges, ridx, pc, psym, ptgt)) {
-                        if (psym == "_ZN10ndActivity12loadSettingsE14DevicePlatform" ||
-                            (ptgt && apply_targets.count(ptgt))) {
-                            apply_targets.insert(pc);
-                        }
+                        all_plts.push_back({pc, std::move(psym), ptgt});
                     }
                 }
-            }
-            for (const auto& r : exec_ranges) {
-                for (uint64_t pc = r.lo; pc + 4 <= r.hi; pc += 4) {
-                    uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
-                    bool is_link = false;
-                    uint64_t tgt = 0;
-                    if (!DecodeA64Branch(pc, w, is_link, tgt)) continue;
-                    if (!apply_targets.count(tgt)) continue;
-                    // Look back 1..5 instructions for mov w1, w0 (0x2A0003E1).
-                    for (uint64_t back = 4; back <= 20 && pc >= r.lo + back; back += 4) {
-                        uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
-                        if (wb == 0x2A0003E1u) {
-                            out.quality_tier_insns.push_back(pc - back);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // GuiResourceManager::Init 2048x1536 guard branch.
-    {
-        static constexpr char kGuiAssets[] = "gui_assets";
-        const uint64_t ga_va = FindStringVa(all_ranges, kGuiAssets, sizeof(kGuiAssets)); // includes NUL
-        for (uint64_t xref : FindA64StringXrefs(exec_ranges, ga_va, 4)) {
-            for (uint64_t off = 0x20; off < 0x400; off += 4) {
-                const uint64_t pc = xref + off;
-                uint32_t w0 = 0, w1 = 0;
-                if (!ReadU32(exec_ranges, pc, w0) || !ReadU32(exec_ranges, pc + 4, w1)) break;
-                if (w0 != 0x7100081Fu) continue; // cmp w0, #2
-                uint32_t c1 = 0;
-                uint64_t loop_tgt = 0;
-                if (!DecodeA64CondBranch(pc + 4, w1, c1, loop_tgt) || c1 != 1u) continue; // b.ne
-                bool saw_bls = false;
-                for (uint64_t f = 8; f < 0x80; f += 4) {
-                    uint32_t wf = 0;
-                    if (!ReadU32(exec_ranges, pc + f, wf)) break;
-                    uint32_t cf = 0;
-                    uint64_t ftgt = 0;
-                    if (!DecodeA64CondBranch(pc + f, wf, cf, ftgt)) continue;
-                    if (cf == 9u) { // b.ls
-                        saw_bls = true;
-                    } else if (cf == 8u && saw_bls && ftgt == loop_tgt) { // b.hi -> same loop target
-                        out.skip_2048_insn = pc + f;
-                        break;
-                    }
-                }
-                if (out.skip_2048_insn) break;
-            }
-            if (out.skip_2048_insn) break;
-        }
-    }
-
-    // enable_optimized_logic byte flag (present on v14.x+ LTS builds).
-    {
-        static constexpr char kOptLogic[] = "enable_optimized_logic";
-        const uint64_t opt_va = FindStringVa(all_ranges, kOptLogic, sizeof(kOptLogic));
-        for (uint64_t xref : FindA64StringXrefs(exec_ranges, opt_va, 4)) {
-            for (uint64_t off = 0; off < 0x80; off += 4) {
-                const uint64_t pc = xref + off;
-                uint32_t w0 = 0;
-                if (!ReadU32(exec_ranges, pc, w0)) break;
-                // and wA, w0, #1  ->  (w0 & 0xFFFFFFE0u) == 0x12000000u
-                if ((w0 & 0xFFFFFFE0u) != 0x12000000u) continue;
-                const uint32_t reg_val = w0 & 0x1Fu;
-                for (uint64_t f = 4; f <= 12; f += 4) {
-                    uint32_t ws = 0;
-                    if (!ReadU32(exec_ranges, pc + f, ws)) break;
-                    // strb wVal, [xPtr]  ->  (ws & 0xFFFFFC00u) == 0x39000000u
-                    if ((ws & 0xFFFFFC00u) == 0x39000000u && (ws & 0x1Fu) == reg_val) {
-                        const uint32_t ptr_reg = (ws >> 5) & 0x1Fu;
-                        const uint64_t got_va = TraceA64GotLoad(exec_ranges, xref, pc + f, ptr_reg);
-                        if (got_va) {
-                            // Prefer the relocated GOT entry; fall back to static rela_dyn.
-                            uint64_t target_flag = 0;
-                            if (ReadU64(all_ranges, got_va, target_flag) &&
-                                target_flag >= mod.load_bias &&
-                                target_flag < mod.load_bias + mod.map_size) {
-                                out.optimized_logic_flag = target_flag;
-                            } else {
-                                auto it = ridx.dyn_got_to_va.find(got_va);
-                                if (it != ridx.dyn_got_to_va.end()) {
-                                    out.optimized_logic_flag = it->second;
+                if (!str_queries.empty() && pc + 8 <= r.hi) {
+                    uint32_t rd = w & 0x1Fu;
+                    int64_t imm = static_cast<int64_t>((((w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u));
+                    if (imm & (1LL << 20)) imm -= (1LL << 21);
+                    const uint64_t page = (pc & ~0xFFFULL) + static_cast<uint64_t>(imm << 12);
+                    if (page >= min_str_page && page <= max_str_page) {
+                        for (auto& q : str_queries) {
+                            if (q.page != page || q.hits.size() >= q.max_hits) continue;
+                            for (int k = 1; k <= 6 && pc + static_cast<uint64_t>(k * 4) + 4 <= r.hi; ++k) {
+                                const uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + static_cast<uint64_t>(k * 4));
+                                if ((w2 & 0x7FC00000u) == 0x11000000u &&
+                                    ((w2 >> 5) & 0x1Fu) == rd &&
+                                    ((w2 >> 10) & 0xFFFu) == q.lo) {
+                                    q.hits.push_back(pc);
+                                    break;
                                 }
                             }
                         }
-                        break;
                     }
                 }
-                if (out.optimized_logic_flag) break;
-            }
-            if (out.optimized_logic_flag) break;
-        }
-    }
-
-    // DeviceSettings field offsets from DeviceSettings::Init string refs.
-    {
-        auto find_str_u32_store = [&](const char* key) -> uint32_t {
-            const uint64_t sva = FindStringVa(all_ranges, key, std::strlen(key) + 1);
-            for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 2)) {
-                for (uint64_t off = 0; off < 0x60; off += 4) {
-                    uint32_t w = 0;
-                    if (!ReadU32(exec_ranges, xref + off, w)) break;
-                    // str w0, [x19..x28, #uimm*4]
-                    if ((w & 0xFFC0001Fu) == 0xB9000000u) {
-                        const uint32_t rn = (w >> 5) & 0x1Fu;
-                        const uint32_t field = ((w >> 10) & 0xFFFu) * 4u;
-                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
-                    }
-                }
-            }
-            return 0;
-        };
-        auto find_str_f32_store = [&](const char* key) -> uint32_t {
-            const uint64_t sva = FindStringVa(all_ranges, key, std::strlen(key) + 1);
-            for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 2)) {
-                for (uint64_t off = 0; off < 0xB0; off += 4) {
-                    uint32_t w = 0;
-                    if (!ReadU32(exec_ranges, xref + off, w)) break;
-                    // str s0, [x19..x28, #uimm*4]
-                    if ((w & 0xFFC0001Fu) == 0xBD000000u) {
-                        const uint32_t rn = (w >> 5) & 0x1Fu;
-                        const uint32_t field = ((w >> 10) & 0xFFFu) * 4u;
-                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
-                    }
-                }
-            }
-            return 0;
-        };
-        auto find_lod_add = [&](const char* key) -> uint32_t {
-            const uint64_t sva = FindStringVa(all_ranges, key, std::strlen(key) + 1);
-            for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 2)) {
-                const uint64_t lo = (xref > 0x18) ? (xref - 0x18) : xref;
-                for (uint64_t pc = lo; pc < xref + 0x44; pc += 4) {
-                    uint32_t w = 0;
-                    if (!ReadU32(exec_ranges, pc, w)) break;
-                    // add xD, x19..x28, #imm12
-                    if ((w & 0xFFC00000u) == 0x91000000u) {
-                        const uint32_t rn = (w >> 5) & 0x1Fu;
-                        const uint32_t imm = (w >> 10) & 0xFFFu;
-                        if (rn >= 19u && rn <= 28u && imm >= 0x40u && imm < 0x400u) return imm;
-                    }
-                }
-            }
-            return 0;
-        };
-        auto find_bool_store = [&](const char* key) -> uint32_t {
-            const uint64_t sva = FindStringVa(all_ranges, key, std::strlen(key) + 1);
-            for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 2)) {
-                for (uint64_t off = 0; off < 0x60; off += 4) {
-                    uint32_t w0 = 0, w1 = 0;
-                    if (!ReadU32(exec_ranges, xref + off, w0) || !ReadU32(exec_ranges, xref + off + 4, w1)) break;
-                    if ((w0 & 0xFFFFFFE0u) == 0x12000000u && (w1 & 0xFFC00000u) == 0x39000000u &&
-                        (w1 & 0x1Fu) == (w0 & 0x1Fu)) {
-                        const uint32_t rn = (w1 >> 5) & 0x1Fu;
-                        const uint32_t field = (w1 >> 10) & 0xFFFu;
-                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
-                    }
-                }
-            }
-            return 0;
-        };
-
-        out.dev_pix_thresh_off = find_str_u32_store("PIXEL_THRESHOLD_NORMAL");
-        out.dev_prop_cov_off = find_str_f32_store("PROP_MIN_COVERAGE");
-        out.dev_opp_lod_off = find_lod_add("CAR_LOD_MAPPING_OPPONENT");
-        out.dev_wheels_lod_off = find_lod_add("CAR_LOD_MAPPING_WHEELS");
-        out.dev_driver_lod_off = find_lod_add("CAR_LOD_MAPPING_DRIVER");
-        out.dev_mipmap_lod_off = find_lod_add("CAR_LOD_MAPPING_MIPMAP_OPPONENTS");
-        out.dev_lemans_hack_off = find_bool_store("LOW_MEMORY_LEMANS_HACK");
-    }
-
-    // mtRenderGL FBO cache offset (GL_FRAMEBUFFER 0x8D40 + bl + cache writes).
-    {
-        for (const auto& r : exec_ranges) {
-            for (uint64_t pc = r.lo; pc + 44 <= r.hi; pc += 4) {
-                if (*reinterpret_cast<const uint32_t*>(pc) != 0x5291A800u) continue; // mov w0, #0x8d40
+            } else if (w == 0x5291A800u && !out.gfx_fbo_cache_off && pc + 44 <= r.hi) {
+                // mtRenderGL FBO cache offset (mov w0, #0x8d40 + bl + cache writes).
                 bool saw_bl = false;
                 for (uint64_t f = 4; f <= 40; f += 4) {
                     uint32_t wf = *reinterpret_cast<const uint32_t*>(pc + f);
@@ -808,7 +689,6 @@ void DiscoverArm64(const LoadedModule& mod,
                         if (DecodeA64Branch(pc + f, wf, is_link, tgt) && is_link) saw_bl = true;
                         continue;
                     }
-                    // v14.0.1 shape: str xR, [xB, #off]; str xR, [xB, #off+8]; str wzr, [xB, #off+16]
                     if ((wf & 0xFFC00000u) == 0xF9000000u && f + 8 <= 40) {
                         const uint32_t rt = wf & 0x1Fu;
                         const uint32_t rn = (wf >> 5) & 0x1Fu;
@@ -825,7 +705,6 @@ void DiscoverArm64(const LoadedModule& mod,
                             break;
                         }
                     }
-                    // v7.6.0 shape: add xT, xB, #off; movi v0.2d, #0
                     if ((wf & 0xFFC00000u) == 0x91000000u && f + 4 <= 40) {
                         const uint32_t off = (wf >> 10) & 0xFFFu;
                         uint32_t wf2 = *reinterpret_cast<const uint32_t*>(pc + f + 4);
@@ -835,212 +714,337 @@ void DiscoverArm64(const LoadedModule& mod,
                         }
                     }
                 }
-                if (out.gfx_fbo_cache_off) break;
-            }
-            if (out.gfx_fbo_cache_off) break;
-        }
-    }
-
-    // RaceCamera::CreateProjection tanf() call site for adjustable race FOV.
-    {
-        std::unordered_set<uint64_t> tanf_plts;
-        for (const auto& r : exec_ranges) {
-            for (uint64_t pc = r.lo; pc + 16 <= r.hi; pc += 4) {
-                uint32_t w0 = *reinterpret_cast<const uint32_t*>(pc);
-                if ((w0 & 0x9F00001Fu) != 0x90000010u) continue;
-                std::string psym;
-                uint64_t ptgt = 0;
-                if (ResolveA64Plt(mod, exec_ranges, all_ranges, ridx, pc, psym, ptgt) && psym == "tanf") {
-                    tanf_plts.insert(pc);
-                }
-            }
-        }
-        if (!tanf_plts.empty()) {
-            for (const auto& r : exec_ranges) {
-                for (uint64_t pc = r.lo + 40; pc + 4 <= r.hi; pc += 4) {
-                    uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
-                    bool is_link = false;
-                    uint64_t tgt = 0;
-                    if (!DecodeA64Branch(pc, w, is_link, tgt) || !is_link || !tanf_plts.count(tgt)) continue;
-                    // Near/far clamping (two fcsel ..., hi) plus aspect ratio fdiv immediately precede bl tanf.
-                    int fcsel_hi = 0;
-                    bool has_fdiv = false;
-                    for (uint64_t back = 4; back <= 40; back += 4) {
-                        uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
-                        if ((wb & 0xFFE0FC00u) == 0x1E208C00u) ++fcsel_hi; // fcsel sD, sN, sM, hi
-                        if ((wb & 0xFFE0FC00u) == 0x1E201800u) has_fdiv = true; // fdiv sD, sN, sM
-                    }
-                    if (fcsel_hi >= 2 && has_fdiv && !out.race_fov_tanf_lo) {
-                        out.race_fov_tanf_lo = pc - 4ULL;
-                        out.race_fov_tanf_hi = pc + 12ULL;
-                    }
-                    // Render3d::GetProjection: 3 virtual BLR calls precede bl tanf, followed by 2 fmul (near*tan, aspect*h).
-                    if (!out.render_fov_tanf_lo && pc >= r.lo + 0x40 && pc + 0x20 <= r.hi) {
-                        int blrs = 0;
-                        for (uint64_t back = 4; back <= 0x40; back += 4) {
-                            uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
-                            if ((wb & 0xFFFFFC1Fu) == 0xD63F0000u) ++blrs;
-                        }
-                        int fmuls = 0;
-                        for (uint64_t fwd = 4; fwd <= 0x20; fwd += 4) {
-                            uint32_t wf = *reinterpret_cast<const uint32_t*>(pc + fwd);
-                            if ((wf & 0xFFE0FC00u) == 0x1E200800u) ++fmuls;
-                        }
-                        if (blrs >= 3 && fmuls >= 2) {
-                            out.render_fov_tanf_lo = pc - 4ULL;
-                            out.render_fov_tanf_hi = pc + 12ULL;
-                        }
-                    }
-                    if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
-                }
-                if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
             }
         }
     }
 
-    // Race HUD entry points for the F9 race HUD hide toggle.
+    auto query_hits = [&](int idx) -> const std::vector<uint64_t>& {
+        static const std::vector<uint64_t> kEmpty;
+        return (idx >= 0) ? str_queries[static_cast<size_t>(idx)].hits : kEmpty;
+    };
+
+    // Quality tier targets (ApplyPlatformSettings / loadSettings + matching PLTs).
+    std::unordered_set<uint64_t> apply_targets;
     {
-        out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
-        if (!out.fn_game_draw_hud) {
-            static constexpr char kHudStr[] = "GAMETEXT_TUTORIAL_REVERSE";
-            const uint64_t str_va = FindStringVa(all_ranges, kHudStr, sizeof(kHudStr));
-            for (uint64_t xref : FindA64StringXrefs(exec_ranges, str_va, 2)) {
-                uint64_t entry = FindA64FuncPrologue(exec_ranges, xref, 0x1400);
-                if (entry) {
-                    out.fn_game_draw_hud = entry;
+        uint64_t load_sym = FindExportAddr(mod, "_ZN10ndActivity12loadSettingsE14DevicePlatform");
+        if (load_sym) apply_targets.insert(load_sym);
+        for (uint64_t xref : query_hits(q_plat)) {
+            uint64_t entry = FindA64FuncPrologue(exec_ranges, xref);
+            if (entry) apply_targets.insert(entry);
+        }
+        if (!apply_targets.empty()) {
+            for (const auto& plt : all_plts) {
+                if (plt.sym == "_ZN10ndActivity12loadSettingsE14DevicePlatform" ||
+                    (plt.target && apply_targets.count(plt.target))) {
+                    apply_targets.insert(plt.pc);
+                }
+            }
+        }
+    }
+
+    std::unordered_set<uint64_t> tanf_plts;
+    for (const auto& plt : all_plts) {
+        if (plt.sym == "tanf") tanf_plts.insert(plt.pc);
+    }
+
+    // GuiResourceManager::Init 2048x1536 guard branch.
+    for (uint64_t xref : query_hits(q_gui)) {
+        for (uint64_t off = 0x20; off < 0x400; off += 4) {
+            const uint64_t pc = xref + off;
+            uint32_t w0 = 0, w1 = 0;
+            if (!ReadU32(exec_ranges, pc, w0) || !ReadU32(exec_ranges, pc + 4, w1)) break;
+            if (w0 != 0x7100081Fu) continue; // cmp w0, #2
+            uint32_t c1 = 0;
+            uint64_t loop_tgt = 0;
+            if (!DecodeA64CondBranch(pc + 4, w1, c1, loop_tgt) || c1 != 1u) continue; // b.ne
+            bool saw_bls = false;
+            for (uint64_t f = 8; f < 0x80; f += 4) {
+                uint32_t wf = 0;
+                if (!ReadU32(exec_ranges, pc + f, wf)) break;
+                uint32_t cf = 0;
+                uint64_t ftgt = 0;
+                if (!DecodeA64CondBranch(pc + f, wf, cf, ftgt)) continue;
+                if (cf == 9u) { // b.ls
+                    saw_bls = true;
+                } else if (cf == 8u && saw_bls && ftgt == loop_tgt) { // b.hi -> same loop target
+                    out.skip_2048_insn = pc + f;
                     break;
                 }
             }
+            if (out.skip_2048_insn) break;
         }
+        if (out.skip_2048_insn) break;
+    }
 
-        // HudLayout::Render(RaceCamera const&) & HudLayout::SetupOpponentRender(RaceCamera const&)
-        out.fn_hud_layout_render = FindExportAddr(mod, "_ZN9HudLayout6RenderERK10RaceCamera");
-        out.fn_hud_setup_opponents = FindExportAddr(mod, "_ZN9HudLayout19SetupOpponentRenderERK10RaceCamera");
-        if (!out.fn_hud_layout_render) {
-            static constexpr char kPlanesStr[] = ".hudplanes";
-            // Search all occurrences of ".hudplanes" because it may appear in multiple sections.
-            std::vector<uint64_t> plane_vas;
-            for (const auto& r : all_ranges) {
-                const auto* base = reinterpret_cast<const uint8_t*>(r.lo);
-                const size_t sz = static_cast<size_t>(r.hi - r.lo);
-                size_t pos = 0;
-                while (pos + sizeof(kPlanesStr) <= sz) {
-                    const void* hit = std::memchr(base + pos, '.', sz - pos);
-                    if (!hit) break;
-                    size_t off = static_cast<size_t>(static_cast<const uint8_t*>(hit) - base);
-                    if (off + sizeof(kPlanesStr) <= sz &&
-                        std::memcmp(base + off, kPlanesStr, sizeof(kPlanesStr)) == 0) {
-                        plane_vas.push_back(r.lo + off);
-                    }
-                    pos = off + 1;
-                }
-            }
-            for (uint64_t sva : plane_vas) {
-                for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 4)) {
-                    // Scan backwards within 0x200 bytes for function start preceded by ret/brk/tail-branch.
-                    uint64_t best = 0;
-                    const uint64_t lo = (xref > 0x200) ? (xref - 0x200) : 0;
-                    for (uint64_t pc = xref; pc >= lo + 4; pc -= 4) {
-                        uint32_t w = 0, wprev = 0;
-                        if (!ReadU32(exec_ranges, pc, w) || !ReadU32(exec_ranges, pc - 4, wprev)) break;
-                        const bool is_pro = (w & 0xFFC003FFu) == 0xD10003FFu ||
-                                            (w & 0x7FC003E0u) == 0x298003E0u ||
-                                            (w & 0xFFE00FE0u) == 0xF8000FE0u;
-                        const bool prev_end = (wprev == 0xD65F03C0u) ||
-                                              ((wprev & 0xFFE0001Fu) == 0xD4200000u) ||
-                                              ((wprev & 0xFC000000u) == 0x14000000u);
-                        if (is_pro && prev_end) {
-                            best = pc;
-                            break;
+    // enable_optimized_logic byte flag (present on v14.x+ LTS builds).
+    for (uint64_t xref : query_hits(q_opt)) {
+        for (uint64_t off = 0; off < 0x80; off += 4) {
+            const uint64_t pc = xref + off;
+            uint32_t w0 = 0;
+            if (!ReadU32(exec_ranges, pc, w0)) break;
+            if ((w0 & 0xFFFFFFE0u) != 0x12000000u) continue; // and wA, w0, #1
+            const uint32_t reg_val = w0 & 0x1Fu;
+            for (uint64_t f = 4; f <= 12; f += 4) {
+                uint32_t ws = 0;
+                if (!ReadU32(exec_ranges, pc + f, ws)) break;
+                if ((ws & 0xFFFFFC00u) == 0x39000000u && (ws & 0x1Fu) == reg_val) {
+                    const uint32_t ptr_reg = (ws >> 5) & 0x1Fu;
+                    const uint64_t got_va = TraceA64GotLoad(exec_ranges, xref, pc + f, ptr_reg);
+                    if (got_va) {
+                        uint64_t target_flag = 0;
+                        if (ReadU64(all_ranges, got_va, target_flag) &&
+                            target_flag >= mod.load_bias &&
+                            target_flag < mod.load_bias + mod.map_size) {
+                            out.optimized_logic_flag = target_flag;
+                        } else {
+                            auto it = ridx.dyn_got_to_va.find(got_va);
+                            if (it != ridx.dyn_got_to_va.end()) {
+                                out.optimized_logic_flag = it->second;
+                            }
                         }
                     }
-                    if (best) {
-                        out.fn_hud_layout_render = best;
+                    break;
+                }
+            }
+            if (out.optimized_logic_flag) break;
+        }
+        if (out.optimized_logic_flag) break;
+    }
+
+    // DeviceSettings field offsets from DeviceSettings::Init string refs.
+    {
+        auto find_str_u32_store = [&](int q_idx) -> uint32_t {
+            for (uint64_t xref : query_hits(q_idx)) {
+                for (uint64_t off = 0; off < 0x60; off += 4) {
+                    uint32_t w = 0;
+                    if (!ReadU32(exec_ranges, xref + off, w)) break;
+                    if ((w & 0xFFC0001Fu) == 0xB9000000u) {
+                        const uint32_t rn = (w >> 5) & 0x1Fu;
+                        const uint32_t field = ((w >> 10) & 0xFFFu) * 4u;
+                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
+                    }
+                }
+            }
+            return 0;
+        };
+        auto find_str_f32_store = [&](int q_idx) -> uint32_t {
+            for (uint64_t xref : query_hits(q_idx)) {
+                for (uint64_t off = 0; off < 0xB0; off += 4) {
+                    uint32_t w = 0;
+                    if (!ReadU32(exec_ranges, xref + off, w)) break;
+                    if ((w & 0xFFC0001Fu) == 0xBD000000u) {
+                        const uint32_t rn = (w >> 5) & 0x1Fu;
+                        const uint32_t field = ((w >> 10) & 0xFFFu) * 4u;
+                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
+                    }
+                }
+            }
+            return 0;
+        };
+        auto find_lod_add = [&](int q_idx) -> uint32_t {
+            for (uint64_t xref : query_hits(q_idx)) {
+                const uint64_t lo = (xref > 0x18) ? (xref - 0x18) : xref;
+                for (uint64_t pc = lo; pc < xref + 0x44; pc += 4) {
+                    uint32_t w = 0;
+                    if (!ReadU32(exec_ranges, pc, w)) break;
+                    if ((w & 0xFFC00000u) == 0x91000000u) {
+                        const uint32_t rn = (w >> 5) & 0x1Fu;
+                        const uint32_t imm = (w >> 10) & 0xFFFu;
+                        if (rn >= 19u && rn <= 28u && imm >= 0x40u && imm < 0x400u) return imm;
+                    }
+                }
+            }
+            return 0;
+        };
+        auto find_bool_store = [&](int q_idx) -> uint32_t {
+            for (uint64_t xref : query_hits(q_idx)) {
+                for (uint64_t off = 0; off < 0x60; off += 4) {
+                    uint32_t w0 = 0, w1 = 0;
+                    if (!ReadU32(exec_ranges, xref + off, w0) || !ReadU32(exec_ranges, xref + off + 4, w1)) break;
+                    if ((w0 & 0xFFFFFFE0u) == 0x12000000u && (w1 & 0xFFC00000u) == 0x39000000u &&
+                        (w1 & 0x1Fu) == (w0 & 0x1Fu)) {
+                        const uint32_t rn = (w1 >> 5) & 0x1Fu;
+                        const uint32_t field = (w1 >> 10) & 0xFFFu;
+                        if (rn >= 19u && rn <= 28u && field > 0 && field < 0x400u) return field;
+                    }
+                }
+            }
+            return 0;
+        };
+
+        out.dev_pix_thresh_off = find_str_u32_store(q_pix);
+        out.dev_prop_cov_off = find_str_f32_store(q_prop);
+        out.dev_opp_lod_off = find_lod_add(q_opp);
+        out.dev_wheels_lod_off = find_lod_add(q_wheels);
+        out.dev_driver_lod_off = find_lod_add(q_driver);
+        out.dev_mipmap_lod_off = find_lod_add(q_mipmap);
+        out.dev_lemans_hack_off = find_bool_store(q_lemans);
+    }
+
+    // Race HUD entry points from Pass 1 string xrefs.
+    if (!out.fn_game_draw_hud) {
+        for (uint64_t xref : query_hits(q_hud)) {
+            uint64_t entry = FindA64FuncPrologue(exec_ranges, xref, 0x1400);
+            if (entry) {
+                out.fn_game_draw_hud = entry;
+                break;
+            }
+        }
+    }
+    if (!out.fn_hud_layout_render) {
+        for (int qp : q_planes) {
+            for (uint64_t xref : query_hits(qp)) {
+                uint64_t best = 0;
+                const uint64_t lo = (xref > 0x200) ? (xref - 0x200) : 0;
+                for (uint64_t pc = xref; pc >= lo + 4; pc -= 4) {
+                    uint32_t w = 0, wprev = 0;
+                    if (!ReadU32(exec_ranges, pc, w) || !ReadU32(exec_ranges, pc - 4, wprev)) break;
+                    const bool is_pro = (w & 0xFFC003FFu) == 0xD10003FFu ||
+                                        (w & 0x7FC003E0u) == 0x298003E0u ||
+                                        (w & 0xFFE00FE0u) == 0xF8000FE0u;
+                    const bool prev_end = (wprev == 0xD65F03C0u) ||
+                                          ((wprev & 0xFFE0001Fu) == 0xD4200000u) ||
+                                          ((wprev & 0xFC000000u) == 0x14000000u);
+                    if (is_pro && prev_end) {
+                        best = pc;
                         break;
                     }
                 }
-                if (out.fn_hud_layout_render) break;
+                if (best) {
+                    out.fn_hud_layout_render = best;
+                    break;
+                }
+            }
+            if (out.fn_hud_layout_render) break;
+        }
+    }
+
+    // InGameScreen::ShowGameUI & HideAllUI (top-bar pause pill & camera button during active racing).
+    out.fn_in_game_show_ui = FindExportAddr(mod, "_ZN12InGameScreen10ShowGameUIEv");
+    out.fn_in_game_hide_ui = FindExportAddr(mod, "_ZN12InGameScreen9HideAllUIEv");
+    if ((!out.fn_in_game_show_ui || !out.fn_in_game_hide_ui) && out.fn_game_draw_hud) {
+        const uint64_t scan_lo = out.fn_game_draw_hud + 0x500;
+        const uint64_t scan_hi = out.fn_game_draw_hud + 0x1000;
+        std::vector<std::pair<uint64_t, uint64_t>> bls;
+        for (uint64_t pc = scan_lo; pc < scan_hi; pc += 4) {
+            uint32_t w = 0;
+            if (!ReadU32(exec_ranges, pc, w)) break;
+            bool is_link = false;
+            uint64_t tgt = 0;
+            if (DecodeA64Branch(pc, w, is_link, tgt) && is_link) {
+                bls.emplace_back(pc, tgt);
             }
         }
-        if (out.fn_hud_layout_render && !out.fn_hud_setup_opponents) {
-            std::unordered_map<uint64_t, int> after_counts;
-            for (const auto& r : exec_ranges) {
-                for (uint64_t pc = r.lo; pc + 4 <= r.hi; pc += 4) {
-                    uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
-                    bool is_link = false;
-                    uint64_t tgt = 0;
-                    if (!DecodeA64Branch(pc, w, is_link, tgt) || !is_link || tgt != out.fn_hud_layout_render) {
-                        continue;
+        for (size_t i = 2; i + 4 < bls.size(); ++i) {
+            if (bls[i - 2].second != bls[i - 1].second) continue;
+            if (bls[i].first - bls[i - 1].first > 0x20) continue;
+            const uint64_t show_cand = bls[i].second;
+            const uint64_t r1 = bls[i + 1].second;
+            const uint64_t r2 = bls[i + 2].second;
+            if (bls[i + 1].first - bls[i].first > 0x18 || bls[i + 2].first - bls[i + 1].first > 0x18) continue;
+            if (r2 <= r1 || (r2 - r1) > 0x100) continue;
+            uint32_t s0 = 0;
+            if (!ReadU32(exec_ranges, show_cand, s0)) continue;
+            for (size_t j = i + 3; j < std::min(bls.size(), i + 7); ++j) {
+                const uint64_t hide_cand = bls[j].second;
+                if (hide_cand > show_cand && (hide_cand - show_cand) < 0x400) {
+                    uint32_t h0 = 0;
+                    if (ReadU32(exec_ranges, hide_cand, h0) && h0 == s0) {
+                        out.fn_in_game_show_ui = show_cand;
+                        out.fn_in_game_hide_ui = hide_cand;
+                        break;
                     }
-                    for (uint64_t step = 4; step <= 0x58 && pc + step + 4 <= r.hi; step += 4) {
-                        uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + step);
-                        bool l2 = false;
-                        uint64_t t2 = 0;
-                        if (DecodeA64Branch(pc + step, w2, l2, t2) && l2 && t2 != out.fn_hud_layout_render) {
-                            int64_t d = static_cast<int64_t>(t2) - static_cast<int64_t>(out.fn_hud_layout_render);
-                            if (d > -0x4000 && d < 0x4000) {
-                                after_counts[t2]++;
-                                break;
+                }
+            }
+            if (out.fn_in_game_show_ui) break;
+        }
+    }
+
+    // Pass 2: single scan over all B/BL branches for quality tier, FOV tanf(), and HUD opponent setup.
+    const bool need_tier = !apply_targets.empty();
+    const bool need_tanf = !tanf_plts.empty();
+    const bool need_opp = (out.fn_hud_layout_render != 0 && out.fn_hud_setup_opponents == 0);
+    std::unordered_map<uint64_t, int> after_counts;
+
+    if (need_tier || need_tanf || need_opp) {
+        for (const auto& r : exec_ranges) {
+            for (uint64_t pc = r.lo; pc + 4 <= r.hi; pc += 4) {
+                const uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
+                if ((w & 0x7C000000u) != 0x14000000u) continue;
+                const bool is_link = (w & 0x80000000u) != 0;
+                int64_t imm = static_cast<int64_t>(w & 0x03FFFFFFu);
+                if (imm & (1LL << 25)) imm -= (1LL << 26);
+                const uint64_t tgt = pc + static_cast<uint64_t>(imm << 2);
+
+                if (need_tier && apply_targets.count(tgt)) {
+                    for (uint64_t back = 4; back <= 20 && pc >= r.lo + back; back += 4) {
+                        uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
+                        if (wb == 0x2A0003E1u) {
+                            out.quality_tier_insns.push_back(pc - back);
+                            break;
+                        }
+                    }
+                }
+                if (is_link) {
+                    if (need_tanf && (!out.race_fov_tanf_lo || !out.render_fov_tanf_lo) &&
+                        pc >= r.lo + 40 && tanf_plts.count(tgt)) {
+                        int fcsel_hi = 0;
+                        bool has_fdiv = false;
+                        for (uint64_t back = 4; back <= 40; back += 4) {
+                            uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
+                            if ((wb & 0xFFE0FC00u) == 0x1E208C00u) ++fcsel_hi;
+                            if ((wb & 0xFFE0FC00u) == 0x1E201800u) has_fdiv = true;
+                        }
+                        if (fcsel_hi >= 2 && has_fdiv && !out.race_fov_tanf_lo) {
+                            out.race_fov_tanf_lo = pc - 4ULL;
+                            out.race_fov_tanf_hi = pc + 12ULL;
+                        }
+                        if (!out.render_fov_tanf_lo && pc >= r.lo + 0x40 && pc + 0x20 <= r.hi) {
+                            int blrs = 0;
+                            for (uint64_t back = 4; back <= 0x40; back += 4) {
+                                uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
+                                if ((wb & 0xFFFFFC1Fu) == 0xD63F0000u) ++blrs;
+                            }
+                            int fmuls = 0;
+                            for (uint64_t fwd = 4; fwd <= 0x20; fwd += 4) {
+                                uint32_t wf = *reinterpret_cast<const uint32_t*>(pc + fwd);
+                                if ((wf & 0xFFE0FC00u) == 0x1E200800u) ++fmuls;
+                            }
+                            if (blrs >= 3 && fmuls >= 2) {
+                                out.render_fov_tanf_lo = pc - 4ULL;
+                                out.render_fov_tanf_hi = pc + 12ULL;
+                            }
+                        }
+                    }
+                    if (need_opp && tgt == out.fn_hud_layout_render) {
+                        for (uint64_t step = 4; step <= 0x58 && pc + step + 4 <= r.hi; step += 4) {
+                            uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + step);
+                            bool l2 = false;
+                            uint64_t t2 = 0;
+                            if (DecodeA64Branch(pc + step, w2, l2, t2) && l2 && t2 != out.fn_hud_layout_render) {
+                                int64_t d = static_cast<int64_t>(t2) - static_cast<int64_t>(out.fn_hud_layout_render);
+                                if (d > -0x4000 && d < 0x4000) {
+                                    after_counts[t2]++;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
-            uint64_t best_opp = 0;
-            int best_cnt = 2;
-            for (const auto& kv : after_counts) {
-                if (kv.second > best_cnt) {
-                    best_cnt = kv.second;
-                    best_opp = kv.first;
-                }
-            }
-            out.fn_hud_setup_opponents = best_opp;
         }
+    }
 
-        // InGameScreen::ShowGameUI & HideAllUI (top-bar pause pill & camera button during active racing).
-        out.fn_in_game_show_ui = FindExportAddr(mod, "_ZN12InGameScreen10ShowGameUIEv");
-        out.fn_in_game_hide_ui = FindExportAddr(mod, "_ZN12InGameScreen9HideAllUIEv");
-        if ((!out.fn_in_game_show_ui || !out.fn_in_game_hide_ui) && out.fn_game_draw_hud) {
-            // CGlobal::game_RenderGameplayGui sits immediately after CGlobal::game_DrawHUD.
-            // Look for: BL SetBtn; ... BL SetBtn; BL ShowGameUI; BL R1; BL R2; ... BL HideAllUI.
-            const uint64_t scan_lo = out.fn_game_draw_hud + 0x500;
-            const uint64_t scan_hi = out.fn_game_draw_hud + 0x1000;
-            std::vector<std::pair<uint64_t, uint64_t>> bls;
-            for (uint64_t pc = scan_lo; pc < scan_hi; pc += 4) {
-                uint32_t w = 0;
-                if (!ReadU32(exec_ranges, pc, w)) break;
-                bool is_link = false;
-                uint64_t tgt = 0;
-                if (DecodeA64Branch(pc, w, is_link, tgt) && is_link) {
-                    bls.emplace_back(pc, tgt);
-                }
-            }
-            for (size_t i = 2; i + 4 < bls.size(); ++i) {
-                // Two identical SetButtonEnabled calls followed by ShowGameUI, Render, RenderAfterFSE
-                if (bls[i - 2].second != bls[i - 1].second) continue;
-                if (bls[i].first - bls[i - 1].first > 0x20) continue;
-                const uint64_t show_cand = bls[i].second;
-                const uint64_t r1 = bls[i + 1].second;
-                const uint64_t r2 = bls[i + 2].second;
-                if (bls[i + 1].first - bls[i].first > 0x18 || bls[i + 2].first - bls[i + 1].first > 0x18) continue;
-                if (r2 <= r1 || (r2 - r1) > 0x100) continue;
-                // Find HideAllUI within the next few BLs (0 < hide - show < 0x400, matching prologue)
-                uint32_t s0 = 0;
-                if (!ReadU32(exec_ranges, show_cand, s0)) continue;
-                for (size_t j = i + 3; j < std::min(bls.size(), i + 7); ++j) {
-                    const uint64_t hide_cand = bls[j].second;
-                    if (hide_cand > show_cand && (hide_cand - show_cand) < 0x400) {
-                        uint32_t h0 = 0;
-                        if (ReadU32(exec_ranges, hide_cand, h0) && h0 == s0) {
-                            out.fn_in_game_show_ui = show_cand;
-                            out.fn_in_game_hide_ui = hide_cand;
-                            break;
-                        }
-                    }
-                }
-                if (out.fn_in_game_show_ui) break;
+    if (need_opp) {
+        uint64_t best_opp = 0;
+        int best_cnt = 2;
+        for (const auto& kv : after_counts) {
+            if (kv.second > best_cnt) {
+                best_cnt = kv.second;
+                best_opp = kv.first;
             }
         }
+        out.fn_hud_setup_opponents = best_opp;
     }
 }
 

@@ -75,6 +75,11 @@ void TestVfsReadOnlyIsolation() {
     CHECK(vfs.LastRaceTrackSlug() == "Monza" && vfs.LastTrackScene() == "race");
     vfs.ResolveRead("/storage/rr3/.depot/tracks/Spa/layout.bin");
     CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
+    // Repeat cached query must still update track scene observer
+    vfs.ResolveRead("/storage/rr3/.depot/Tracks/Monza/layout.bin");
+    CHECK(vfs.LastRaceTrackSlug() == "Monza" && vfs.LastTrackScene() == "race");
+    vfs.ResolveRead("/storage/rr3/.depot/tracks/Spa/layout.bin");
+    CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
     vfs.ResolveRead("/storage/rr3/.depot/Tracks/common/sky.pvr");
     CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
     vfs.ResolveRead("/storage/rr3/.depot/Tracks/garage_customization/floor.pvr");
@@ -83,6 +88,18 @@ void TestVfsReadOnlyIsolation() {
     CHECK(vfs.LastTrackScene() == "menu");
     vfs.ResolveRead("/storage/rr3/apk/res/Tracks/Bathurst/track.bin");
     CHECK(vfs.LastRaceTrackSlug() == "Bathurst" && vfs.LastTrackScene() == "race");
+
+    // Verify VFS StatRead negative cache invalidates immediately when overlay writes into .depot
+    auto miss_st = vfs.StatRead("/storage/rr3/.depot/cache_inval_probe.dat");
+    CHECK(!miss_st.exists);
+    auto ov_depot_file = vfs.ResolveWrite("/storage/rr3/.depot/cache_inval_probe.dat");
+    CHECK(!ov_depot_file.empty());
+    {
+        std::ofstream out(ov_depot_file, std::ios::binary);
+        out << "1234567";
+    }
+    auto hit_st = vfs.StatRead("/storage/rr3/.depot/cache_inval_probe.dat");
+    CHECK(hit_st.exists && !hit_st.is_dir && hit_st.size == 7 && hit_st.host_path == ov_depot_file);
 
     std::filesystem::remove_all(tmp_ud);
     if (use_tmp_ro) std::filesystem::remove_all(tmp_ro);
@@ -755,6 +772,147 @@ void TestBatch3BionicRegressions() {
     std::printf("  [PASS] test_batch3_bionic_regressions\n");
 }
 
+void TestFastScanfAndVfsDirIndex() {
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_fast_scanf_ro";
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_fast_scanf_ud";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::create_directories(tmp_ro / ".depot" / "tracks" / "monza", ec);
+    std::filesystem::create_directories(tmp_ud / ".depot", ec);
+    {
+        std::ofstream f(tmp_ro / ".depot" / "tracks" / "monza" / "data.txt", std::ios::binary);
+        f << "  alpha -42 0x1aF +1.25e-2 .5\n"
+          << "beta12345 9999999999 -1\n"
+          << "hello,world skipme 0x20 077 -12 300 250\n";
+    }
+    {
+        // Pre-populate one overlay file in userdata/.depot so overlay index is non-empty.
+        std::ofstream f(tmp_ud / ".depot" / "save.bak", std::ios::binary);
+        f << "bak";
+    }
+
+    LayeredVfs vfs;
+    vfs.Initialize(tmp_ro, tmp_ud);
+
+    // Lazy directory index hits existing file, misses missing sibling without disk re-query,
+    // and respects overlay write invalidation while keeping RO index intact.
+    auto st_hit = vfs.StatRead("/storage/rr3/.depot/tracks/monza/data.txt");
+    CHECK(st_hit.exists && !st_hit.is_dir && st_hit.size > 0);
+    CHECK(vfs.LastRaceTrackSlug() == "monza");
+    auto st_miss = vfs.StatRead("/storage/rr3/.depot/tracks/monza/nonexistent.pvr");
+    CHECK(!st_miss.exists);
+    auto st_bak = vfs.StatRead("/storage/rr3/.depot/save.bak");
+    CHECK(st_bak.exists && st_bak.size == 3);
+    {
+        auto wp = vfs.ResolveWrite("/storage/rr3/.depot/tracks/monza/nonexistent.pvr");
+        CHECK(!wp.empty());
+        std::ofstream wf(wp, std::ios::binary);
+        wf << "overlay123";
+    }
+    auto st_now = vfs.StatRead("/storage/rr3/.depot/tracks/monza/nonexistent.pvr");
+    CHECK(st_now.exists && st_now.size == 10);
+    auto st_ro_still = vfs.StatRead("/storage/rr3/.depot/tracks/monza/data.txt");
+    CHECK(st_ro_still.exists && st_ro_still.size == st_hit.size);
+
+    CpuRuntime cpu;
+    ElfLoader loader(cpu);
+    BionicRuntime bionic(cpu, loader, vfs);
+    bionic.RegisterAll();
+
+    uint64_t fn_fopen = loader.FindHostSymbol("fopen");
+    uint64_t fn_fclose = loader.FindHostSymbol("fclose");
+    uint64_t fn_fscanf = loader.FindHostSymbol("fscanf");
+    uint64_t fn_sscanf = loader.FindHostSymbol("sscanf");
+    CHECK(fn_fopen && fn_fclose && fn_fscanf && fn_sscanf);
+
+    // Test fscanf fast path (strings, signed/hex ints, scientific & dot floats, width, 64-bit, fallback %[^,], EOF).
+    const char* fpath = "/storage/rr3/.depot/tracks/monza/data.txt";
+    const char* fmode = "rb";
+    uint64_t fp = cpu.CallGuest(fn_fopen, {reinterpret_cast<uint64_t>(fpath), reinterpret_cast<uint64_t>(fmode)});
+    CHECK(fp != 0);
+
+    char w1[32]{};
+    int32_t d1 = 0;
+    uint32_t x1 = 0;
+    float f1 = 0.0f;
+    double lf1 = 0.0;
+    const char* fmt1 = "%s %d %x %f %lf";
+    int rc1 = static_cast<int>(cpu.CallGuest(fn_fscanf, {
+        fp, reinterpret_cast<uint64_t>(fmt1),
+        reinterpret_cast<uint64_t>(w1), reinterpret_cast<uint64_t>(&d1),
+        reinterpret_cast<uint64_t>(&x1), reinterpret_cast<uint64_t>(&f1),
+        reinterpret_cast<uint64_t>(&lf1)
+    }));
+    CHECK(rc1 == 5);
+    CHECK(std::strcmp(w1, "alpha") == 0);
+    CHECK(d1 == -42 && x1 == 0x1AFu);
+    CHECK(std::fabs(f1 - 0.0125f) < 1e-6f && std::fabs(lf1 - 0.5) < 1e-9);
+
+    char w2[16]{};
+    char tail[16]{};
+    int64_t ld2 = 0;
+    uint32_t u2 = 0;
+    const char* fmt2 = " %4s%s %ld %u";
+    int rc2 = static_cast<int>(cpu.CallGuest(fn_fscanf, {
+        fp, reinterpret_cast<uint64_t>(fmt2),
+        reinterpret_cast<uint64_t>(w2), reinterpret_cast<uint64_t>(tail),
+        reinterpret_cast<uint64_t>(&ld2), reinterpret_cast<uint64_t>(&u2)
+    }));
+    CHECK(rc2 == 4);
+    CHECK(std::strcmp(w2, "beta") == 0 && std::strcmp(tail, "12345") == 0);
+    CHECK(ld2 == 9999999999LL && u2 == 0xFFFFFFFFu);
+
+    // Scanset (%[^,]), suppression (%*s), auto-base (%i), and short/byte (%hd/%hhu) fast path.
+    char part1[16]{}, part2[16]{};
+    int32_t i_hex = 0, i_oct = 0, i_dec = 0;
+    int16_t h_val = 0;
+    uint8_t hh_val = 0;
+    const char* fmt3 = " %[^,],%s %*s %i %i %i %hd %hhu";
+    int rc3 = static_cast<int>(cpu.CallGuest(fn_fscanf, {
+        fp, reinterpret_cast<uint64_t>(fmt3),
+        reinterpret_cast<uint64_t>(part1), reinterpret_cast<uint64_t>(part2),
+        reinterpret_cast<uint64_t>(&i_hex), reinterpret_cast<uint64_t>(&i_oct),
+        reinterpret_cast<uint64_t>(&i_dec), reinterpret_cast<uint64_t>(&h_val),
+        reinterpret_cast<uint64_t>(&hh_val)
+    }));
+    CHECK(rc3 == 7 && std::strcmp(part1, "hello") == 0 && std::strcmp(part2, "world") == 0);
+    CHECK(i_hex == 32 && i_oct == 63 && i_dec == -12 && h_val == 300 && hh_val == 250);
+
+    // EOF returns -1.
+    int dummy = 0;
+    const char* fmt_eof = "%d";
+    int rc_eof = static_cast<int>(cpu.CallGuest(fn_fscanf, {
+        fp, reinterpret_cast<uint64_t>(fmt_eof), reinterpret_cast<uint64_t>(&dummy)
+    }));
+    CHECK(rc_eof == -1);
+    CHECK(static_cast<int>(cpu.CallGuest(fn_fclose, {fp})) == 0);
+
+    // Test sscanf fast path + mismatch (returns 0) + empty (returns -1).
+    const char* s_in = "key=1234 0X2a -0.75";
+    const char* s_fmt = "key=%d %x %f";
+    int sd = 0;
+    uint32_t sx = 0;
+    float sf = 0.0f;
+    int src = static_cast<int>(cpu.CallGuest(fn_sscanf, {
+        reinterpret_cast<uint64_t>(s_in), reinterpret_cast<uint64_t>(s_fmt),
+        reinterpret_cast<uint64_t>(&sd), reinterpret_cast<uint64_t>(&sx), reinterpret_cast<uint64_t>(&sf)
+    }));
+    CHECK(src == 3 && sd == 1234 && sx == 0x2Au && std::fabs(sf + 0.75f) < 1e-6f);
+    const char* s_bad = "xyz";
+    CHECK(static_cast<int>(cpu.CallGuest(fn_sscanf, {
+        reinterpret_cast<uint64_t>(s_bad), reinterpret_cast<uint64_t>(fmt_eof), reinterpret_cast<uint64_t>(&dummy)
+    })) == 0);
+    const char* s_empty = "   \t";
+    CHECK(static_cast<int>(cpu.CallGuest(fn_sscanf, {
+        reinterpret_cast<uint64_t>(s_empty), reinterpret_cast<uint64_t>(fmt_eof), reinterpret_cast<uint64_t>(&dummy)
+    })) == -1);
+
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::printf("  [PASS] test_fast_scanf_and_vfs_dir_index\n");
+}
+
 } // namespace
 
 int main() {
@@ -766,6 +924,7 @@ int main() {
     TestOnlineWinsockLoopbackAndOfflineBlock();
     TestArm32ArenaStatAndFileStub();
     TestBatch3BionicRegressions();
+    TestFastScanfAndVfsDirIndex();
     TestRr3InitArrays();
     std::printf("test_bionic_vfs ALL PASSED\n");
     return 0;

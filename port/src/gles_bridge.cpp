@@ -9,9 +9,12 @@
 #include <GLES3/gl3.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 
 #include "rg_etc1.h"
@@ -56,46 +59,56 @@ inline uint8_t ClampU8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-void DecodeDxtColorBlock(const uint8_t* blk, bool four_color_only, bool punch_through_alpha, uint8_t out_rgba[16][4]) {
+inline uint32_t PackRgba32(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((a & 0xFFu) << 24);
+}
+
+inline uint32_t PackRgb24(uint32_t r, uint32_t g, uint32_t b) {
+    return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16);
+}
+
+// Exact integer division helpers for bounded inputs (verified bit-identical across full range).
+inline uint32_t Div3Exact(uint32_t x) { return (x * 21846u) >> 16; } // exact for x in 0..766
+inline uint32_t Div5Exact(uint32_t x) { return (x * 13108u) >> 16; } // exact for x in 0..1275
+inline uint32_t Div7Exact(uint32_t x) { return (x * 9363u) >> 16; }  // exact for x in 0..1785
+
+inline void BuildDxtPalette(const uint8_t* blk, bool four_color_only, bool punch_through_alpha, uint32_t pal[4]) {
     const uint16_t c0 = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
     const uint16_t c1 = static_cast<uint16_t>(blk[2] | (blk[3] << 8));
-    const uint32_t idx = ReadU32Le(blk + 4);
 
-    const int r0 = Expand5To8((c0 >> 11) & 0x1F);
-    const int g0 = Expand6To8((c0 >> 5) & 0x3F);
-    const int b0 = Expand5To8(c0 & 0x1F);
-    const int r1 = Expand5To8((c1 >> 11) & 0x1F);
-    const int g1 = Expand6To8((c1 >> 5) & 0x3F);
-    const int b1 = Expand5To8(c1 & 0x1F);
+    const uint32_t r0 = Expand5To8((c0 >> 11) & 0x1F);
+    const uint32_t g0 = Expand6To8((c0 >> 5) & 0x3F);
+    const uint32_t b0 = Expand5To8(c0 & 0x1F);
+    const uint32_t r1 = Expand5To8((c1 >> 11) & 0x1F);
+    const uint32_t g1 = Expand6To8((c1 >> 5) & 0x3F);
+    const uint32_t b1 = Expand5To8(c1 & 0x1F);
 
-    uint8_t pal[4][4];
-    pal[0][0] = static_cast<uint8_t>(r0); pal[0][1] = static_cast<uint8_t>(g0); pal[0][2] = static_cast<uint8_t>(b0); pal[0][3] = 255;
-    pal[1][0] = static_cast<uint8_t>(r1); pal[1][1] = static_cast<uint8_t>(g1); pal[1][2] = static_cast<uint8_t>(b1); pal[1][3] = 255;
+    pal[0] = PackRgba32(r0, g0, b0, 255);
+    pal[1] = PackRgba32(r1, g1, b1, 255);
     if (four_color_only || c0 > c1) {
-        pal[2][0] = static_cast<uint8_t>((2 * r0 + r1 + 1) / 3);
-        pal[2][1] = static_cast<uint8_t>((2 * g0 + g1 + 1) / 3);
-        pal[2][2] = static_cast<uint8_t>((2 * b0 + b1 + 1) / 3);
-        pal[2][3] = 255;
-        pal[3][0] = static_cast<uint8_t>((r0 + 2 * r1 + 1) / 3);
-        pal[3][1] = static_cast<uint8_t>((g0 + 2 * g1 + 1) / 3);
-        pal[3][2] = static_cast<uint8_t>((b0 + 2 * b1 + 1) / 3);
-        pal[3][3] = 255;
+        pal[2] = PackRgba32(Div3Exact(2 * r0 + r1 + 1), Div3Exact(2 * g0 + g1 + 1), Div3Exact(2 * b0 + b1 + 1), 255);
+        pal[3] = PackRgba32(Div3Exact(r0 + 2 * r1 + 1), Div3Exact(g0 + 2 * g1 + 1), Div3Exact(b0 + 2 * b1 + 1), 255);
     } else {
-        pal[2][0] = static_cast<uint8_t>((r0 + r1) / 2);
-        pal[2][1] = static_cast<uint8_t>((g0 + g1) / 2);
-        pal[2][2] = static_cast<uint8_t>((b0 + b1) / 2);
-        pal[2][3] = 255;
-        pal[3][0] = 0; pal[3][1] = 0; pal[3][2] = 0;
-        pal[3][3] = punch_through_alpha ? 0 : 255;
+        pal[2] = PackRgba32((r0 + r1) >> 1, (g0 + g1) >> 1, (b0 + b1) >> 1, 255);
+        pal[3] = punch_through_alpha ? 0u : 0xFF000000u;
     }
+}
 
-    for (int i = 0; i < 16; ++i) {
-        const uint32_t sel = (idx >> (2 * i)) & 3u;
-        out_rgba[i][0] = pal[sel][0];
-        out_rgba[i][1] = pal[sel][1];
-        out_rgba[i][2] = pal[sel][2];
-        out_rgba[i][3] = pal[sel][3];
-    }
+inline void BuildDxtPaletteNoAlpha(const uint8_t* blk, uint32_t pal[4]) {
+    const uint16_t c0 = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+    const uint16_t c1 = static_cast<uint16_t>(blk[2] | (blk[3] << 8));
+
+    const uint32_t r0 = Expand5To8((c0 >> 11) & 0x1F);
+    const uint32_t g0 = Expand6To8((c0 >> 5) & 0x3F);
+    const uint32_t b0 = Expand5To8(c0 & 0x1F);
+    const uint32_t r1 = Expand5To8((c1 >> 11) & 0x1F);
+    const uint32_t g1 = Expand6To8((c1 >> 5) & 0x3F);
+    const uint32_t b1 = Expand5To8(c1 & 0x1F);
+
+    pal[0] = PackRgb24(r0, g0, b0);
+    pal[1] = PackRgb24(r1, g1, b1);
+    pal[2] = PackRgb24(Div3Exact(2 * r0 + r1 + 1), Div3Exact(2 * g0 + g1 + 1), Div3Exact(2 * b0 + b1 + 1));
+    pal[3] = PackRgb24(Div3Exact(r0 + 2 * r1 + 1), Div3Exact(g0 + 2 * g1 + 1), Div3Exact(b0 + 2 * b1 + 1));
 }
 
 struct PvrtcColor {
@@ -344,71 +357,83 @@ bool DecodePvrtc1ToRgba(GLenum fmt, int w, int h, const uint8_t* src, int image_
     return true;
 }
 
-void DecodeAtcColorBlock(const uint8_t* blk, uint8_t out_rgb[16][3]) {
-    uint16_t c0 = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
-    uint16_t c1 = static_cast<uint16_t>(blk[2] | (blk[3] << 8));
-    uint32_t idx = static_cast<uint32_t>(blk[4]) | (static_cast<uint32_t>(blk[5]) << 8) |
-                   (static_cast<uint32_t>(blk[6]) << 16) | (static_cast<uint32_t>(blk[7]) << 24);
+static constexpr uint32_t kAlpha4To32[16] = {
+    0x00000000u, 0x11000000u, 0x22000000u, 0x33000000u,
+    0x44000000u, 0x55000000u, 0x66000000u, 0x77000000u,
+    0x88000000u, 0x99000000u, 0xAA000000u, 0xBB000000u,
+    0xCC000000u, 0xDD000000u, 0xEE000000u, 0xFF000000u,
+};
 
-    int r0 = ((c0 >> 10) & 0x1F); r0 = (r0 << 3) | (r0 >> 2);
-    int g0 = ((c0 >> 5)  & 0x1F); g0 = (g0 << 3) | (g0 >> 2);
-    int b0 = (c0 & 0x1F);         b0 = (b0 << 3) | (b0 >> 2);
+inline void BuildAtcPalette(const uint8_t* blk, uint32_t alpha_mask, uint32_t pal[4]) {
+    const uint16_t c0 = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+    const uint16_t c1 = static_cast<uint16_t>(blk[2] | (blk[3] << 8));
 
-    int r1 = ((c1 >> 11) & 0x1F); r1 = (r1 << 3) | (r1 >> 2);
-    int g1 = ((c1 >> 5)  & 0x3F); g1 = (g1 << 2) | (g1 >> 4);
-    int b1 = (c1 & 0x1F);         b1 = (b1 << 3) | (b1 >> 2);
+    const int r0 = Expand5To8((c0 >> 10) & 0x1F);
+    const int g0 = Expand5To8((c0 >> 5)  & 0x1F);
+    const int b0 = Expand5To8(c0 & 0x1F);
 
-    uint8_t pal[4][3];
+    const int r1 = Expand5To8((c1 >> 11) & 0x1F);
+    const int g1 = Expand6To8((c1 >> 5)  & 0x3F);
+    const int b1 = Expand5To8(c1 & 0x1F);
+
     if ((c0 & 0x8000u) == 0) {
-        pal[0][0] = static_cast<uint8_t>(r0); pal[0][1] = static_cast<uint8_t>(g0); pal[0][2] = static_cast<uint8_t>(b0);
-        pal[3][0] = static_cast<uint8_t>(r1); pal[3][1] = static_cast<uint8_t>(g1); pal[3][2] = static_cast<uint8_t>(b1);
-        pal[1][0] = static_cast<uint8_t>((5 * r0 + 3 * r1) / 8);
-        pal[1][1] = static_cast<uint8_t>((5 * g0 + 3 * g1) / 8);
-        pal[1][2] = static_cast<uint8_t>((5 * b0 + 3 * b1) / 8);
-        pal[2][0] = static_cast<uint8_t>((3 * r0 + 5 * r1) / 8);
-        pal[2][1] = static_cast<uint8_t>((3 * g0 + 5 * g1) / 8);
-        pal[2][2] = static_cast<uint8_t>((3 * b0 + 5 * b1) / 8);
+        pal[0] = PackRgb24(static_cast<uint32_t>(r0), static_cast<uint32_t>(g0), static_cast<uint32_t>(b0)) | alpha_mask;
+        pal[1] = PackRgb24(static_cast<uint32_t>((5 * r0 + 3 * r1) >> 3),
+                           static_cast<uint32_t>((5 * g0 + 3 * g1) >> 3),
+                           static_cast<uint32_t>((5 * b0 + 3 * b1) >> 3)) | alpha_mask;
+        pal[2] = PackRgb24(static_cast<uint32_t>((3 * r0 + 5 * r1) >> 3),
+                           static_cast<uint32_t>((3 * g0 + 5 * g1) >> 3),
+                           static_cast<uint32_t>((3 * b0 + 5 * b1) >> 3)) | alpha_mask;
+        pal[3] = PackRgb24(static_cast<uint32_t>(r1), static_cast<uint32_t>(g1), static_cast<uint32_t>(b1)) | alpha_mask;
     } else {
-        pal[0][0] = 0; pal[0][1] = 0; pal[0][2] = 0;
-        pal[1][0] = ClampU8(r0 - (r1 >> 2));
-        pal[1][1] = ClampU8(g0 - (g1 >> 2));
-        pal[1][2] = ClampU8(b0 - (b1 >> 2));
-        pal[2][0] = static_cast<uint8_t>(r0); pal[2][1] = static_cast<uint8_t>(g0); pal[2][2] = static_cast<uint8_t>(b0);
-        pal[3][0] = static_cast<uint8_t>(r1); pal[3][1] = static_cast<uint8_t>(g1); pal[3][2] = static_cast<uint8_t>(b1);
-    }
-
-    for (int i = 0; i < 16; ++i) {
-        uint32_t sel = (idx >> (2 * i)) & 3u;
-        out_rgb[i][0] = pal[sel][0];
-        out_rgb[i][1] = pal[sel][1];
-        out_rgb[i][2] = pal[sel][2];
+        pal[0] = alpha_mask;
+        pal[1] = PackRgb24(ClampU8(r0 - (r1 >> 2)),
+                           ClampU8(g0 - (g1 >> 2)),
+                           ClampU8(b0 - (b1 >> 2))) | alpha_mask;
+        pal[2] = PackRgb24(static_cast<uint32_t>(r0), static_cast<uint32_t>(g0), static_cast<uint32_t>(b0)) | alpha_mask;
+        pal[3] = PackRgb24(static_cast<uint32_t>(r1), static_cast<uint32_t>(g1), static_cast<uint32_t>(b1)) | alpha_mask;
     }
 }
 
-void DecodeAtcExplicitAlpha(const uint8_t* blk, uint8_t out_a[16]) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, blk, 8);
-    for (int i = 0; i < 16; ++i) {
-        uint8_t a4 = static_cast<uint8_t>((bits >> (4 * i)) & 0xFu);
-        out_a[i] = static_cast<uint8_t>((a4 << 4) | a4);
+inline void BuildInterpAlphaPalette(const uint8_t* blk, uint32_t apal[8]) {
+    const uint32_t a0 = blk[0];
+    const uint32_t a1 = blk[1];
+    apal[0] = a0 << 24;
+    apal[1] = a1 << 24;
+    if (a0 > a1) {
+        apal[2] = Div7Exact(6u * a0 + 1u * a1) << 24;
+        apal[3] = Div7Exact(5u * a0 + 2u * a1) << 24;
+        apal[4] = Div7Exact(4u * a0 + 3u * a1) << 24;
+        apal[5] = Div7Exact(3u * a0 + 4u * a1) << 24;
+        apal[6] = Div7Exact(2u * a0 + 5u * a1) << 24;
+        apal[7] = Div7Exact(1u * a0 + 6u * a1) << 24;
+    } else {
+        apal[2] = Div5Exact(4u * a0 + 1u * a1) << 24;
+        apal[3] = Div5Exact(3u * a0 + 2u * a1) << 24;
+        apal[4] = Div5Exact(2u * a0 + 3u * a1) << 24;
+        apal[5] = Div5Exact(1u * a0 + 4u * a1) << 24;
+        apal[6] = 0u;
+        apal[7] = 0xFF000000u;
     }
 }
 
-void DecodeAtcInterpolatedAlpha(const uint8_t* blk, uint8_t out_a[16]) {
-    uint8_t a[8];
-    a[0] = blk[0];
-    a[1] = blk[1];
-    if (a[0] > a[1]) {
-        for (int k = 1; k <= 6; ++k) a[k + 1] = static_cast<uint8_t>(((7 - k) * a[0] + k * a[1]) / 7);
-    } else {
-        for (int k = 1; k <= 4; ++k) a[k + 1] = static_cast<uint8_t>(((5 - k) * a[0] + k * a[1]) / 5);
-        a[6] = 0;
-        a[7] = 255;
-    }
-    uint64_t bits = 0;
-    for (int b = 0; b < 6; ++b) bits |= static_cast<uint64_t>(blk[2 + b]) << (8 * b);
-    for (int i = 0; i < 16; ++i) {
-        out_a[i] = a[(bits >> (3 * i)) & 7u];
+inline uint64_t ReadU48Le(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 6);
+    return v;
+}
+
+inline void StoreBlock4x4Clipped(uint32_t* base, int w, int h, int bx, int by, const uint32_t pix[16]) {
+    const int x0 = bx * 4;
+    const int y0 = by * 4;
+    const int max_py = std::min(4, h - y0);
+    const int max_px = std::min(4, w - x0);
+    for (int py = 0; py < max_py; ++py) {
+        uint32_t* row = base + static_cast<size_t>(y0 + py) * w + x0;
+        const uint32_t* src_row = pix + py * 4;
+        for (int px = 0; px < max_px; ++px) {
+            row[px] = src_row[px];
+        }
     }
 }
 
@@ -428,85 +453,441 @@ bool DecodeCompressedToRgba(GLenum fmt, int w, int h, const uint8_t* src, int im
     if (image_size < static_cast<int>(static_cast<size_t>(bw) * bh * blk_bytes)) return false;
 
     out_rgba.resize(static_cast<size_t>(w) * h * 4);
-    for (int by = 0; by < bh; ++by) {
-        for (int bx = 0; bx < bw; ++bx) {
-            const uint8_t* blk = src + (static_cast<size_t>(by) * bw + bx) * blk_bytes;
-            if (fmt == kGlEtc1Rgb8Oes) {
+    auto* dst32 = reinterpret_cast<uint32_t*>(out_rgba.data());
+    const int full_bw = w >> 2;
+    const int full_bh = h >> 2;
+    const size_t stride = static_cast<size_t>(w);
+
+    if (fmt == kGlAtcRgbAmd) {
+        for (int by = 0; by < bh; ++by) {
+            const uint8_t* blk_row = src + static_cast<size_t>(by) * bw * 8;
+            if (by < full_bh) {
+                uint32_t* r0 = dst32 + static_cast<size_t>(by * 4) * stride;
+                uint32_t* r1 = r0 + stride;
+                uint32_t* r2 = r1 + stride;
+                uint32_t* r3 = r2 + stride;
+                for (int bx = 0; bx < full_bw; ++bx) {
+                    const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 8;
+                    uint32_t pal[4];
+                    BuildAtcPalette(blk, 0xFF000000u, pal);
+                    uint32_t idx = ReadU32Le(blk + 4);
+                    const int x0 = bx * 4;
+                    r0[x0 + 0] = pal[idx & 3u]; idx >>= 2;
+                    r0[x0 + 1] = pal[idx & 3u]; idx >>= 2;
+                    r0[x0 + 2] = pal[idx & 3u]; idx >>= 2;
+                    r0[x0 + 3] = pal[idx & 3u]; idx >>= 2;
+                    r1[x0 + 0] = pal[idx & 3u]; idx >>= 2;
+                    r1[x0 + 1] = pal[idx & 3u]; idx >>= 2;
+                    r1[x0 + 2] = pal[idx & 3u]; idx >>= 2;
+                    r1[x0 + 3] = pal[idx & 3u]; idx >>= 2;
+                    r2[x0 + 0] = pal[idx & 3u]; idx >>= 2;
+                    r2[x0 + 1] = pal[idx & 3u]; idx >>= 2;
+                    r2[x0 + 2] = pal[idx & 3u]; idx >>= 2;
+                    r2[x0 + 3] = pal[idx & 3u]; idx >>= 2;
+                    r3[x0 + 0] = pal[idx & 3u]; idx >>= 2;
+                    r3[x0 + 1] = pal[idx & 3u]; idx >>= 2;
+                    r3[x0 + 2] = pal[idx & 3u]; idx >>= 2;
+                    r3[x0 + 3] = pal[idx & 3u];
+                }
+            }
+            for (int bx = (by < full_bh ? full_bw : 0); bx < bw; ++bx) {
+                const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 8;
+                uint32_t pal[4];
+                BuildAtcPalette(blk, 0xFF000000u, pal);
+                uint32_t idx = ReadU32Le(blk + 4);
+                uint32_t pix[16];
+                for (int i = 0; i < 16; ++i) { pix[i] = pal[idx & 3u]; idx >>= 2; }
+                StoreBlock4x4Clipped(dst32, w, h, bx, by, pix);
+            }
+        }
+        return true;
+    }
+
+    if (fmt == kGlAtcRgbaExplicitAmd) {
+        for (int by = 0; by < bh; ++by) {
+            const uint8_t* blk_row = src + static_cast<size_t>(by) * bw * 16;
+            if (by < full_bh) {
+                uint32_t* r0 = dst32 + static_cast<size_t>(by * 4) * stride;
+                uint32_t* r1 = r0 + stride;
+                uint32_t* r2 = r1 + stride;
+                uint32_t* r3 = r2 + stride;
+                for (int bx = 0; bx < full_bw; ++bx) {
+                    const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 16;
+                    uint64_t abits = 0;
+                    std::memcpy(&abits, blk, 8);
+                    uint32_t pal[4];
+                    BuildAtcPalette(blk + 8, 0u, pal);
+                    uint32_t idx = ReadU32Le(blk + 12);
+                    const int x0 = bx * 4;
+                    r0[x0 + 0] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r0[x0 + 1] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r0[x0 + 2] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r0[x0 + 3] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r1[x0 + 0] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r1[x0 + 1] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r1[x0 + 2] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r1[x0 + 3] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r2[x0 + 0] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r2[x0 + 1] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r2[x0 + 2] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r2[x0 + 3] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r3[x0 + 0] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r3[x0 + 1] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r3[x0 + 2] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu]; idx >>= 2; abits >>= 4;
+                    r3[x0 + 3] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu];
+                }
+            }
+            for (int bx = (by < full_bh ? full_bw : 0); bx < bw; ++bx) {
+                const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 16;
+                uint64_t abits = 0;
+                std::memcpy(&abits, blk, 8);
+                uint32_t pal[4];
+                BuildAtcPalette(blk + 8, 0u, pal);
+                uint32_t idx = ReadU32Le(blk + 12);
+                uint32_t pix[16];
+                for (int i = 0; i < 16; ++i) {
+                    pix[i] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu];
+                    idx >>= 2;
+                    abits >>= 4;
+                }
+                StoreBlock4x4Clipped(dst32, w, h, bx, by, pix);
+            }
+        }
+        return true;
+    }
+
+    if (fmt == kGlAtcRgbaInterpolatedAmd) {
+        for (int by = 0; by < bh; ++by) {
+            const uint8_t* blk_row = src + static_cast<size_t>(by) * bw * 16;
+            if (by < full_bh) {
+                uint32_t* r0 = dst32 + static_cast<size_t>(by * 4) * stride;
+                uint32_t* r1 = r0 + stride;
+                uint32_t* r2 = r1 + stride;
+                uint32_t* r3 = r2 + stride;
+                for (int bx = 0; bx < full_bw; ++bx) {
+                    const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 16;
+                    uint32_t apal[8];
+                    BuildInterpAlphaPalette(blk, apal);
+                    uint64_t abits = ReadU48Le(blk + 2);
+                    uint32_t pal[4];
+                    BuildAtcPalette(blk + 8, 0u, pal);
+                    uint32_t idx = ReadU32Le(blk + 12);
+                    const int x0 = bx * 4;
+                    r0[x0 + 0] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r0[x0 + 1] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r0[x0 + 2] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r0[x0 + 3] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r1[x0 + 0] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r1[x0 + 1] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r1[x0 + 2] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r1[x0 + 3] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r2[x0 + 0] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r2[x0 + 1] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r2[x0 + 2] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r2[x0 + 3] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r3[x0 + 0] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r3[x0 + 1] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r3[x0 + 2] = pal[idx & 3u] | apal[abits & 7u]; idx >>= 2; abits >>= 3;
+                    r3[x0 + 3] = pal[idx & 3u] | apal[abits & 7u];
+                }
+            }
+            for (int bx = (by < full_bh ? full_bw : 0); bx < bw; ++bx) {
+                const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 16;
+                uint32_t apal[8];
+                BuildInterpAlphaPalette(blk, apal);
+                uint64_t abits = ReadU48Le(blk + 2);
+                uint32_t pal[4];
+                BuildAtcPalette(blk + 8, 0u, pal);
+                uint32_t idx = ReadU32Le(blk + 12);
+                uint32_t pix[16];
+                for (int i = 0; i < 16; ++i) {
+                    pix[i] = pal[idx & 3u] | apal[abits & 7u];
+                    idx >>= 2;
+                    abits >>= 3;
+                }
+                StoreBlock4x4Clipped(dst32, w, h, bx, by, pix);
+            }
+        }
+        return true;
+    }
+
+    if (fmt == kGlEtc1Rgb8Oes) {
+        for (int by = 0; by < bh; ++by) {
+            const uint8_t* blk_row = src + static_cast<size_t>(by) * bw * 8;
+            for (int bx = 0; bx < bw; ++bx) {
+                const uint8_t* blk = blk_row + static_cast<size_t>(bx) * 8;
                 uint32_t pixels[16];
                 rg_etc1::unpack_etc1_block(blk, pixels, false);
-                for (int py = 0; py < 4; ++py) {
-                    int y = by * 4 + py;
-                    if (y >= h) continue;
-                    for (int px = 0; px < 4; ++px) {
-                        int x = bx * 4 + px;
-                        if (x >= w) continue;
-                        uint32_t c = pixels[py * 4 + px];
-                        uint8_t* dst = out_rgba.data() + (static_cast<size_t>(y) * w + x) * 4;
-                        dst[0] = static_cast<uint8_t>(c & 0xFF);
-                        dst[1] = static_cast<uint8_t>((c >> 8) & 0xFF);
-                        dst[2] = static_cast<uint8_t>((c >> 16) & 0xFF);
-                        dst[3] = 255;
-                    }
-                }
-            } else if (IsDxtFormat(fmt)) {
-                uint8_t rgba[16][4];
-                if (fmt == kGlRgbS3tcDxt1Ext || fmt == kGlRgbaS3tcDxt1Ext) {
-                    DecodeDxtColorBlock(blk, false, fmt == kGlRgbaS3tcDxt1Ext, rgba);
+                for (int i = 0; i < 16; ++i) pixels[i] |= 0xFF000000u;
+                if (by < full_bh && bx < full_bw) {
+                    uint32_t* r0 = dst32 + static_cast<size_t>(by * 4) * stride + bx * 4;
+                    std::memcpy(r0,              pixels + 0,  16);
+                    std::memcpy(r0 + stride,     pixels + 4,  16);
+                    std::memcpy(r0 + stride * 2, pixels + 8,  16);
+                    std::memcpy(r0 + stride * 3, pixels + 12, 16);
                 } else {
-                    uint8_t alpha[16];
-                    if (fmt == kGlRgbaS3tcDxt3Ext) {
-                        DecodeAtcExplicitAlpha(blk, alpha);
-                    } else {
-                        DecodeAtcInterpolatedAlpha(blk, alpha);
-                    }
-                    DecodeDxtColorBlock(blk + 8, true, false, rgba);
-                    for (int i = 0; i < 16; ++i) rgba[i][3] = alpha[i];
+                    StoreBlock4x4Clipped(dst32, w, h, bx, by, pixels);
                 }
-                for (int py = 0; py < 4; ++py) {
-                    int y = by * 4 + py;
-                    if (y >= h) continue;
-                    for (int px = 0; px < 4; ++px) {
-                        int x = bx * 4 + px;
-                        if (x >= w) continue;
-                        int pi = py * 4 + px;
-                        uint8_t* dst = out_rgba.data() + (static_cast<size_t>(y) * w + x) * 4;
-                        dst[0] = rgba[pi][0];
-                        dst[1] = rgba[pi][1];
-                        dst[2] = rgba[pi][2];
-                        dst[3] = rgba[pi][3];
-                    }
+            }
+        }
+        return true;
+    }
+
+    // DXT1 / DXT3 / DXT5
+    const bool is_dxt1 = (fmt == kGlRgbS3tcDxt1Ext || fmt == kGlRgbaS3tcDxt1Ext);
+    const bool punch = (fmt == kGlRgbaS3tcDxt1Ext);
+    const bool is_dxt3 = (fmt == kGlRgbaS3tcDxt3Ext);
+    for (int by = 0; by < bh; ++by) {
+        const uint8_t* blk_row = src + static_cast<size_t>(by) * bw * blk_bytes;
+        for (int bx = 0; bx < bw; ++bx) {
+            const uint8_t* blk = blk_row + static_cast<size_t>(bx) * blk_bytes;
+            uint32_t pix[16];
+            if (is_dxt1) {
+                uint32_t pal[4];
+                BuildDxtPalette(blk, false, punch, pal);
+                uint32_t idx = ReadU32Le(blk + 4);
+                for (int i = 0; i < 16; ++i) { pix[i] = pal[idx & 3u]; idx >>= 2; }
+            } else if (is_dxt3) {
+                uint64_t abits = 0;
+                std::memcpy(&abits, blk, 8);
+                uint32_t pal[4];
+                BuildDxtPaletteNoAlpha(blk + 8, pal);
+                uint32_t idx = ReadU32Le(blk + 12);
+                for (int i = 0; i < 16; ++i) {
+                    pix[i] = pal[idx & 3u] | kAlpha4To32[abits & 0xFu];
+                    idx >>= 2;
+                    abits >>= 4;
                 }
             } else {
-                uint8_t rgb[16][3];
-                uint8_t alpha[16];
-                if (fmt == kGlAtcRgbAmd) {
-                    DecodeAtcColorBlock(blk, rgb);
-                    std::memset(alpha, 255, 16);
-                } else if (fmt == kGlAtcRgbaExplicitAmd) {
-                    DecodeAtcExplicitAlpha(blk, alpha);
-                    DecodeAtcColorBlock(blk + 8, rgb);
-                } else {
-                    DecodeAtcInterpolatedAlpha(blk, alpha);
-                    DecodeAtcColorBlock(blk + 8, rgb);
+                uint32_t apal[8];
+                BuildInterpAlphaPalette(blk, apal);
+                uint64_t abits = ReadU48Le(blk + 2);
+                uint32_t pal[4];
+                BuildDxtPaletteNoAlpha(blk + 8, pal);
+                uint32_t idx = ReadU32Le(blk + 12);
+                for (int i = 0; i < 16; ++i) {
+                    pix[i] = pal[idx & 3u] | apal[abits & 7u];
+                    idx >>= 2;
+                    abits >>= 3;
                 }
-                for (int py = 0; py < 4; ++py) {
-                    int y = by * 4 + py;
-                    if (y >= h) continue;
-                    for (int px = 0; px < 4; ++px) {
-                        int x = bx * 4 + px;
-                        if (x >= w) continue;
-                        int pi = py * 4 + px;
-                        uint8_t* dst = out_rgba.data() + (static_cast<size_t>(y) * w + x) * 4;
-                        dst[0] = rgb[pi][0];
-                        dst[1] = rgb[pi][1];
-                        dst[2] = rgb[pi][2];
-                        dst[3] = alpha[pi];
-                    }
-                }
+            }
+            if (by < full_bh && bx < full_bw) {
+                uint32_t* r0 = dst32 + static_cast<size_t>(by * 4) * stride + bx * 4;
+                std::memcpy(r0,              pix + 0,  16);
+                std::memcpy(r0 + stride,     pix + 4,  16);
+                std::memcpy(r0 + stride * 2, pix + 8,  16);
+                std::memcpy(r0 + stride * 3, pix + 12, 16);
+            } else {
+                StoreBlock4x4Clipped(dst32, w, h, bx, by, pix);
             }
         }
     }
     return true;
+}
+
+// Persistent ANGLE EGL_ANDROID_blob_cache backing store.
+struct AngleBlobCacheStore {
+    static constexpr char kMagic[8] = {'R', 'R', '3', 'S', 'C', '0', '0', '1'};
+    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+
+    std::mutex mtx;
+    std::filesystem::path file_path;
+    std::string meta;
+    std::unordered_map<std::string, std::vector<uint8_t>> entries;
+    size_t total_bytes = 0;
+    bool active = false;
+    bool dirty = false;
+    uint64_t last_write_ms = 0;
+    size_t hits = 0;
+    size_t stores = 0;
+
+    static uint64_t NowMs() {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    void AttachAndLoad(const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> lk(mtx);
+        file_path = path;
+        meta.clear();
+        entries.clear();
+        total_bytes = 0;
+        active = !path.empty();
+        dirty = false;
+        last_write_ms = 0;
+        hits = 0;
+        stores = 0;
+        if (!active) return;
+
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) return;
+        char magic[8]{};
+        in.read(magic, 8);
+        if (in.gcount() != 8 || std::memcmp(magic, kMagic, 8) != 0) return;
+
+        uint32_t meta_len = 0;
+        in.read(reinterpret_cast<char*>(&meta_len), 4);
+        if (!in.good() || meta_len > 4096u) return;
+        meta.resize(meta_len);
+        if (meta_len > 0) {
+            in.read(meta.data(), static_cast<std::streamsize>(meta_len));
+            if (!in.good()) { meta.clear(); return; }
+        }
+
+        uint32_t count = 0;
+        in.read(reinterpret_cast<char*>(&count), 4);
+        if (!in.good() || count > 100000u) return;
+        entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t klen = 0, vlen = 0;
+            in.read(reinterpret_cast<char*>(&klen), 4);
+            in.read(reinterpret_cast<char*>(&vlen), 4);
+            if (!in.good() || klen == 0 || klen > 4096u || vlen == 0 || vlen > 16u * 1024u * 1024u) {
+                entries.clear();
+                total_bytes = 0;
+                return;
+            }
+            if (total_bytes + klen + vlen > kMaxBytes) break;
+            std::string key(klen, '\0');
+            std::vector<uint8_t> val(vlen);
+            in.read(key.data(), static_cast<std::streamsize>(klen));
+            in.read(reinterpret_cast<char*>(val.data()), static_cast<std::streamsize>(vlen));
+            if (!in.good()) {
+                entries.clear();
+                total_bytes = 0;
+                return;
+            }
+            total_bytes += klen + vlen;
+            entries.emplace(std::move(key), std::move(val));
+        }
+    }
+
+    void ValidateMeta(const std::string& expected_meta) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!active) return;
+        if (meta != expected_meta) {
+            if (!entries.empty()) {
+                entries.clear();
+                total_bytes = 0;
+                dirty = true;
+            }
+            meta = expected_meta;
+        }
+    }
+
+    void Flush(bool detach_after) {
+        std::filesystem::path dst_path;
+        std::string snap_meta;
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> snap;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            const bool should_write = active && dirty && !file_path.empty() && !meta.empty();
+            if (should_write) {
+                dst_path = file_path;
+                snap_meta = meta;
+                snap.reserve(entries.size());
+                for (const auto& kv : entries) {
+                    snap.emplace_back(kv.first, kv.second);
+                }
+                dirty = false;
+            }
+            if (detach_after) {
+                active = false;
+                entries.clear();
+                total_bytes = 0;
+                file_path.clear();
+                meta.clear();
+                dirty = false;
+            }
+        }
+        if (dst_path.empty()) return;
+
+        std::error_code ec;
+        if (dst_path.has_parent_path()) {
+            std::filesystem::create_directories(dst_path.parent_path(), ec);
+        }
+        auto tmp_path = dst_path;
+        tmp_path += L".tmp";
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return;
+            out.write(kMagic, 8);
+            uint32_t mlen = static_cast<uint32_t>(snap_meta.size());
+            out.write(reinterpret_cast<const char*>(&mlen), 4);
+            if (mlen > 0) out.write(snap_meta.data(), static_cast<std::streamsize>(mlen));
+            uint32_t count = static_cast<uint32_t>(snap.size());
+            out.write(reinterpret_cast<const char*>(&count), 4);
+            for (const auto& [k, v] : snap) {
+                uint32_t kl = static_cast<uint32_t>(k.size());
+                uint32_t vl = static_cast<uint32_t>(v.size());
+                out.write(reinterpret_cast<const char*>(&kl), 4);
+                out.write(reinterpret_cast<const char*>(&vl), 4);
+                out.write(k.data(), static_cast<std::streamsize>(kl));
+                out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(vl));
+            }
+            out.flush();
+            if (!out.good()) {
+                out.close();
+                std::filesystem::remove(tmp_path, ec);
+                return;
+            }
+        }
+        if (!MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            std::filesystem::remove(tmp_path, ec);
+        }
+    }
+
+    void MaybePeriodicFlush() {
+        bool ready = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (active && dirty && !entries.empty() && last_write_ms > 0) {
+                if (NowMs() - last_write_ms >= 3000ULL) {
+                    ready = true;
+                }
+            }
+        }
+        if (ready) Flush(false);
+    }
+};
+
+AngleBlobCacheStore g_blob_cache;
+
+void AngleBlobSet(const void* key, EGLsizeiANDROID keySize, const void* value, EGLsizeiANDROID valueSize) {
+    if (!key || !value || keySize <= 0 || valueSize <= 0 || keySize > 4096 || valueSize > 16 * 1024 * 1024) return;
+    std::lock_guard<std::mutex> lk(g_blob_cache.mtx);
+    if (!g_blob_cache.active) return;
+    std::string k(static_cast<const char*>(key), static_cast<size_t>(keySize));
+    auto it = g_blob_cache.entries.find(k);
+    if (it != g_blob_cache.entries.end()) {
+        g_blob_cache.total_bytes -= (k.size() + it->second.size());
+    }
+    if (g_blob_cache.total_bytes + k.size() + static_cast<size_t>(valueSize) > AngleBlobCacheStore::kMaxBytes) {
+        return;
+    }
+    std::vector<uint8_t> v(static_cast<size_t>(valueSize));
+    std::memcpy(v.data(), value, static_cast<size_t>(valueSize));
+    g_blob_cache.total_bytes += k.size() + v.size();
+    g_blob_cache.entries[std::move(k)] = std::move(v);
+    g_blob_cache.dirty = true;
+    g_blob_cache.last_write_ms = AngleBlobCacheStore::NowMs();
+    ++g_blob_cache.stores;
+}
+
+EGLsizeiANDROID AngleBlobGet(const void* key, EGLsizeiANDROID keySize, void* value, EGLsizeiANDROID valueSize) {
+    if (!key || keySize <= 0 || keySize > 4096) return 0;
+    std::lock_guard<std::mutex> lk(g_blob_cache.mtx);
+    if (!g_blob_cache.active) return 0;
+    std::string k(static_cast<const char*>(key), static_cast<size_t>(keySize));
+    auto it = g_blob_cache.entries.find(k);
+    if (it == g_blob_cache.entries.end()) return 0;
+    const size_t sz = it->second.size();
+    if (value && valueSize >= static_cast<EGLsizeiANDROID>(sz)) {
+        std::memcpy(value, it->second.data(), sz);
+        ++g_blob_cache.hits;
+    }
+    return static_cast<EGLsizeiANDROID>(sz);
 }
 
 template <typename T>
@@ -631,6 +1012,19 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
         return false;
     }
 
+    // Wire ANGLE's EGL_ANDROID_blob_cache to disk so compiled D3D11 shaders survive restarts.
+    shader_cache_attached_ = false;
+    if (!shader_cache_path_.empty()) {
+        const char* egl_exts = eglQueryString(dpy, EGL_EXTENSIONS);
+        auto set_blob_funcs = reinterpret_cast<PFNEGLSETBLOBCACHEFUNCSANDROIDPROC>(
+            eglGetProcAddress("eglSetBlobCacheFuncsANDROID"));
+        if (egl_exts && std::strstr(egl_exts, "EGL_ANDROID_blob_cache") && set_blob_funcs) {
+            g_blob_cache.AttachAndLoad(shader_cache_path_);
+            set_blob_funcs(dpy, &AngleBlobSet, &AngleBlobGet);
+            shader_cache_attached_ = true;
+        }
+    }
+
     auto choose_cfg = [&](int samples, EGLConfig& out_cfg) -> bool {
         std::vector<EGLint> attrs = {
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -666,11 +1060,27 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
         return false;
     }
 
-    const EGLint ctx_attribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 2,
-        EGL_NONE
-    };
-    EGLContext ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attribs);
+    const char* egl_exts_all = eglQueryString(dpy, EGL_EXTENSIONS);
+    const bool has_no_error_ext =
+        !IsVerboseLogging() && egl_exts_all &&
+        std::strstr(egl_exts_all, "EGL_KHR_create_context_no_error") != nullptr;
+
+    EGLContext ctx = EGL_NO_CONTEXT;
+    if (has_no_error_ext) {
+        const EGLint ctx_attribs_noerr[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE,
+            EGL_NONE
+        };
+        ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attribs_noerr);
+    }
+    if (ctx == EGL_NO_CONTEXT) {
+        const EGLint ctx_attribs[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL_NONE
+        };
+        ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attribs);
+    }
     if (ctx == EGL_NO_CONTEXT) {
         std::fprintf(stderr, "[GLES] eglCreateContext failed (err=0x%x)\n", eglGetError());
         return false;
@@ -692,6 +1102,11 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
     gl_renderer_ = safe_str(glGetString(GL_RENDERER));
     gl_version_ = safe_str(glGetString(GL_VERSION));
     gl_extensions_ = safe_str(glGetString(GL_EXTENSIONS));
+    guest_unpack_align_ = 4;
+
+    if (shader_cache_attached_) {
+        g_blob_cache.ValidateMeta(gl_renderer_ + "|" + gl_version_);
+    }
 
     // Curate guest GL_EXTENSIONS so RR3's IsTextureFormatForThisGpu (priority: PVRTC > ATC > DXT > ETC1)
     // selects the exact compressed texture pack present in the user's .depot!
@@ -799,7 +1214,17 @@ bool GlesBridge::NeedsScaleFbo() const {
            cfg_.tonemap != TonemapMode::Off;
 }
 
+void GlesBridge::FlushShaderCache() {
+    if (shader_cache_attached_) {
+        g_blob_cache.Flush(false);
+    }
+}
+
 void GlesBridge::Shutdown() {
+    if (shader_cache_attached_) {
+        g_blob_cache.Flush(true);
+        shader_cache_attached_ = false;
+    }
     if (display_) {
         DestroyOverlay();
         DestroyScaleFbo();
@@ -2331,6 +2756,9 @@ void GlesBridge::SwapBuffers() {
     }
     eglSwapBuffers(static_cast<EGLDisplay>(display_), static_cast<EGLSurface>(surface_));
     ++swap_count_;
+    if (shader_cache_attached_ && (swap_count_ & 63u) == 0u) {
+        g_blob_cache.MaybePeriodicFlush();
+    }
     if (ActiveDefaultFbo()) {
         glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo());
     }
@@ -2756,14 +3184,16 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glCompileShader", [](CpuContext& c) {
         GLuint sh = c.GetW(0);
         glCompileShader(sh);
-        GLint ok = 1;
-        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-        static int s_err_count = 0;
-        if (!ok && s_err_count < 16) {
-            ++s_err_count;
-            char log[512]{};
-            glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
-            std::fprintf(stderr, "[GLES] Shader %u compile FAILED: %s\n", sh, log);
+        if (IsVerboseLogging()) {
+            GLint ok = 1;
+            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            static int s_err_count = 0;
+            if (!ok && s_err_count < 16) {
+                ++s_err_count;
+                char log[512]{};
+                glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[GLES] Shader %u compile FAILED: %s\n", sh, log);
+            }
         }
     });
     fn("glCompressedTexImage2D", [this](CpuContext& c) {
@@ -2790,13 +3220,11 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
             }
         }
         if (decode_cpu) {
-            std::vector<uint8_t> rgba;
-            if (DecodeCompressedToRgba(fmt, w, h, static_cast<const uint8_t*>(data), img_sz, rgba)) {
-                GLint prev_align = 4;
-                glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexImage2D(target, level, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
+            if (DecodeCompressedToRgba(fmt, w, h, static_cast<const uint8_t*>(data), img_sz, decode_scratch_)) {
+                const bool need_align = (guest_unpack_align_ > 4 && (w & 1) != 0);
+                if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(target, level, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, decode_scratch_.data());
+                if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, guest_unpack_align_);
                 return;
             }
         }
@@ -2822,13 +3250,11 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
             }
         }
         if (decode_cpu) {
-            std::vector<uint8_t> rgba;
-            if (DecodeCompressedToRgba(fmt, w, h, static_cast<const uint8_t*>(data), img_sz, rgba)) {
-                GLint prev_align = 4;
-                glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexSubImage2D(target, level, xoff, yoff, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
+            if (DecodeCompressedToRgba(fmt, w, h, static_cast<const uint8_t*>(data), img_sz, decode_scratch_)) {
+                const bool need_align = (guest_unpack_align_ > 4 && (w & 1) != 0);
+                if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexSubImage2D(target, level, xoff, yoff, w, h, GL_RGBA, GL_UNSIGNED_BYTE, decode_scratch_.data());
+                if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, guest_unpack_align_);
                 return;
             }
         }
@@ -3003,17 +3429,26 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glLinkProgram", [](CpuContext& c) {
         GLuint prog = c.GetW(0);
         glLinkProgram(prog);
-        GLint ok = 1;
-        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-        static int s_err_count = 0;
-        if (!ok && s_err_count < 16) {
-            ++s_err_count;
-            char log[512]{};
-            glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-            std::fprintf(stderr, "[GLES] Program %u link FAILED: %s\n", prog, log);
+        if (IsVerboseLogging()) {
+            GLint ok = 1;
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            static int s_err_count = 0;
+            if (!ok && s_err_count < 16) {
+                ++s_err_count;
+                char log[512]{};
+                glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[GLES] Program %u link FAILED: %s\n", prog, log);
+            }
         }
     });
-    fn("glPixelStorei", [](CpuContext& c) { glPixelStorei(c.GetW(0), static_cast<GLint>(c.GetW(1))); });
+    fn("glPixelStorei", [this](CpuContext& c) {
+        GLenum pname = c.GetW(0);
+        GLint param = static_cast<GLint>(c.GetW(1));
+        if (pname == GL_UNPACK_ALIGNMENT) {
+            guest_unpack_align_ = param;
+        }
+        glPixelStorei(pname, param);
+    });
     fn("glPolygonOffset", [](CpuContext& c) { glPolygonOffset(c.GetS(0), c.GetS(1)); });
     fn("glReadPixels", [this](CpuContext& c) {
         GLint cur_fb = 0;

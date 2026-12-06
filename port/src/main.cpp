@@ -275,8 +275,11 @@ int main(int argc, char** argv) {
     std::string renderer_override;
     bool cli_has_renderer = false;
     std::filesystem::path config_path = ResolveDefaultConfigPath();
+    const auto proc_start = std::chrono::steady_clock::now();
     bool cli_no_vsync = false;
     bool cli_profile_slow = false;
+    bool cli_profile_load = false;
+    bool cli_profile_svc = false;
     bool cli_has_verbose = false;
     bool cli_verbose = false;
     bool cli_has_online = false;
@@ -370,6 +373,10 @@ int main(int argc, char** argv) {
             cli_no_vsync = true;
         } else if (arg == "--profile-slow") {
             cli_profile_slow = true;
+        } else if (arg == "--profile-load") {
+            cli_profile_load = true;
+        } else if (arg == "--profile-svc") {
+            cli_profile_svc = true;
         } else if (arg == "--windowed") {
             cli_has_mode = true;
             cli_mode = WindowMode::Windowed;
@@ -655,6 +662,17 @@ int main(int argc, char** argv) {
     int fixed_render_h = std::max(360, native_disp.h);
 
     // Core subsystems
+    auto stamp_load = [&](const char* stage, std::chrono::steady_clock::time_point& prev) {
+        auto now = std::chrono::steady_clock::now();
+        if (cli_profile_load) {
+            double step_ms = std::chrono::duration<double, std::milli>(now - prev).count();
+            double total_ms = std::chrono::duration<double, std::milli>(now - proc_start).count();
+            std::fprintf(stdout, "[LOAD] %-24s +%7.1f ms (total %7.1f ms)\n", stage, step_ms, total_ms);
+        }
+        prev = now;
+    };
+    auto load_t = proc_start;
+    stamp_load("sdl_window_ready", load_t);
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
     const std::filesystem::path apk_fs = Utf8ToPath(cfg.apk_path);
     const std::filesystem::path ro_fs = Utf8ToPath(cfg.readonly_files_dir);
@@ -667,6 +685,7 @@ int main(int argc, char** argv) {
             std::fprintf(stdout, "[RR3] %s\n", dep_st.c_str());
         }
     }
+    stamp_load("depot_overlay", load_t);
     // Ensure Android APK res/ (shaders, asset lists, core gui) exists in readonly or userdata overlay
     {
         std::string apk_res_status;
@@ -676,8 +695,10 @@ int main(int argc, char** argv) {
             std::fprintf(stdout, "[RR3] %s\n", apk_res_status.c_str());
         }
     }
+    stamp_load("apk_res_check", load_t);
 
     const DepotProfile depot_profile = DetectDepotProfile(ro_fs, ud_fs);
+    stamp_load("detect_depot_profile", load_t);
     std::fprintf(stdout,
                  "[RR3] Depot profile: gpu=%s (atc=%zu etc=%zu dxt=%zu pvrtc=%zu) | gui=%s (2048=%zu 960=%zu 480=%zu) | apk_res=%s | cache_build=%s\n",
                  DepotGpuFormatToString(depot_profile.gpu_format),
@@ -708,6 +729,7 @@ int main(int argc, char** argv) {
             std::fprintf(stdout, "[RR3] %s\n", bak_st.c_str());
         }
     }
+    stamp_load("vfs_and_backup", load_t);
     vfs.SetQualityPreset(cfg.quality_preset);
     if (depot_profile.gui_tier != DepotGuiTier::Auto) {
         vfs.SetPreferredGuiTier(DepotGuiTierToDirName(depot_profile.gui_tier));
@@ -731,12 +753,14 @@ int main(int argc, char** argv) {
 
     GlesBridge gles(cpu);
     gles.SetTargetGpuFormat(depot_profile.gpu_format);
+    gles.SetShaderCachePath(ud_fs / "cache" / "angle_shader_cache.bin");
     if (!gles.Init(wm.info.win.window, cur_w, cur_h, cfg, fixed_render_h)) {
         std::fprintf(stderr, "[RR3] GlesBridge::Init failed\n");
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
+    stamp_load("gles_init", load_t);
     if (!renderer_override.empty()) {
         gles.SetRendererOverride(renderer_override);
     }
@@ -770,6 +794,7 @@ int main(int argc, char** argv) {
         }
     }
     LoadedModule* mod_rr3 = loader.LoadModule(bin_dir / "libRealRacing3.so");
+    stamp_load("elf_load_modules", load_t);
     const bool libs_ok = cpu.IsArm32() ? (mod_fmod && mod_rr3) : (mod_cpp && mod_fmod && mod_rr3);
     if (!libs_ok) {
         std::fprintf(stderr, "[RR3] Failed to load guest %s libraries from %s\n",
@@ -782,6 +807,7 @@ int main(int argc, char** argv) {
         !cpu.IsArm32() && (mod_rr3->sha256_hex == kExpectedRr3SoSha256);
     const bool patched_14_0_1 =
         !cpu.IsArm32() && !exact_stock_14_0_1 && IsCompatibleRr3_14_0_1So(bin_dir / "libRealRacing3.so");
+    stamp_load("compat_check", load_t);
 
     if (cfg.gamepad_rumble && mod_fmod) {
         input.InstallFmodRumbleHooks(cpu, loader, mod_fmod);
@@ -789,9 +815,11 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> unresolved;
     loader.ApplyRelocations(&unresolved);
+    stamp_load("apply_relocations", load_t);
 
     // Scan libRealRacing3.so for patch sites so stock, modded, and older builds work without fixed offsets.
     const Rr3PatchSites patches = DiscoverRr3PatchSites(*mod_rr3);
+    stamp_load("discover_patches", load_t);
     if (patches.menu_usleep_lo && patches.menu_usleep_hi) {
         bionic.SetMenuUsleepRange(patches.menu_usleep_lo, patches.menu_usleep_hi);
         bionic.SetSkipMenuUsleep(cfg.unlock_menu_fps);
@@ -841,6 +869,7 @@ int main(int argc, char** argv) {
                  patches.FormatSummary(mod_rr3->load_bias).c_str());
 
     loader.RunInitArrays();
+    stamp_load("run_init_arrays", load_t);
 
     // Locate FrontEnd2::JoystickHighlight::Update and ::Render so the red gamepad glove cursor
     // stays hidden while playing with keyboard/mouse and re-enables automatically when a real
@@ -863,10 +892,21 @@ int main(int argc, char** argv) {
         }
         if (!mod_rr3->is_elf32 && (!upd_va || !rnd_va) && mod_rr3->base && mod_rr3->map_size > 64) {
             static constexpr char kNeedle[] = "party_play/pp_red_cursor.png";
+            constexpr size_t kNeedleLen = sizeof(kNeedle) - 1;
             const uint8_t* m_begin = mod_rr3->base;
-            const uint8_t* m_end = mod_rr3->base + mod_rr3->map_size;
-            const auto* found = std::search(m_begin, m_end, kNeedle, kNeedle + sizeof(kNeedle) - 1);
-            if (found != m_end) {
+            const uint8_t* found = nullptr;
+            size_t pos = 0;
+            while (pos + kNeedleLen <= mod_rr3->map_size) {
+                const void* hit = std::memchr(m_begin + pos, 'p', mod_rr3->map_size - pos - kNeedleLen + 1);
+                if (!hit) break;
+                const auto* hp = static_cast<const uint8_t*>(hit);
+                if (std::memcmp(hp, kNeedle, kNeedleLen) == 0) {
+                    found = hp;
+                    break;
+                }
+                pos = static_cast<size_t>(hp - m_begin) + 1;
+            }
+            if (found != nullptr) {
                 const uint64_t str_va = reinterpret_cast<uint64_t>(found);
                 const uint64_t str_page = str_va & ~0xFFFULL;
                 const uint32_t str_lo = static_cast<uint32_t>(str_va & 0xFFFULL);
@@ -1064,6 +1104,12 @@ int main(int argc, char** argv) {
                      boot_w, boot_h, gles.RenderWidth(), gles.RenderHeight());
     }
 
+    if (cli_profile_load && cli_profile_svc) {
+        cpu.SetProfileMainThreadId(GetCurrentThreadId());
+        cpu.ResetSvcProfile();
+        cpu.SetSvcProfileEnabled(true);
+    }
+    const auto boot_jni_t0 = std::chrono::steady_clock::now();
     if (fn_set_tv) cpu.CallGuest(fn_set_tv, {env_ptr, act, cfg.android_tv_mode ? 1ULL : 0ULL});
     cpu.CallGuest(fn_on_create, {env_ptr, act});
     if (fn_on_start) cpu.CallGuest(fn_on_start, {env_ptr, act});
@@ -1076,6 +1122,30 @@ int main(int argc, char** argv) {
         static_cast<uint64_t>(boot_h),
         2ULL, 0ULL
     });
+    stamp_load("boot_activity_jni", load_t);
+
+    if (cli_profile_load && cli_profile_svc) {
+        const double bjni_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - boot_jni_t0).count();
+        cpu.DumpPhaseSvcs("BOOT_JNI", bjni_ms, 10);
+        cpu.ResetSvcProfile();
+    }
+    const auto loop_start = std::chrono::steady_clock::now();
+    bool prof_home_logged = false;
+    bool prof_race_loading = false;
+    bool prof_race_loaded = false;
+    bool prof_steady_started = false;
+    auto prof_race_tap_t = loop_start;
+    auto prof_steady_t = loop_start;
+    int prof_boot_frames = 0;
+    int prof_load_frames = 0;
+    int prof_steady_frames = 0;
+    double prof_guest_ms = 0.0;
+    double prof_swap_ms = 0.0;
+    std::string prof_prev_scene;
+    std::string prof_prev_slug;
+    int prof_dc_bucket = -1;
+    std::vector<double> prof_race_frame_ms;
 
     std::fprintf(stdout, "[RR3] Entering render loop...\n");
     DiscordRpcClient discord_rpc;
@@ -1636,7 +1706,9 @@ int main(int argc, char** argv) {
         gles.ResetFrameCounters();
         const uint64_t pre_menu_hits = bionic.MenuUsleepHitCount();
         bionic.SetRaceFovActive(!last_frame_was_menu && vfs.LastTrackScene() == "race");
+        const auto guest_t0 = std::chrono::steady_clock::now();
         cpu.CallGuest(fn_view_render, {env_ptr, act, 2ULL, 0ULL});
+        const auto guest_t1 = std::chrono::steady_clock::now();
         last_frame_was_menu = (bionic.MenuUsleepHitCount() != pre_menu_hits);
         if (pending_post_resize_sync && !cpu.IsArm32() && patches.g_screen_got) {
             ++pending_resize_frames;
@@ -1759,10 +1831,81 @@ int main(int argc, char** argv) {
             gles.SetInputTelemetry(true, tel_steer, tel_throttle, tel_brake);
         }
 
+        const auto swap_t0 = std::chrono::steady_clock::now();
         gles.SwapBuffers();
-
         auto frame_end = std::chrono::steady_clock::now();
         double frame_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
+        if (cli_profile_load) {
+            const double g_ms = std::chrono::duration<double, std::milli>(guest_t1 - guest_t0).count();
+            const double s_ms = std::chrono::duration<double, std::milli>(frame_end - swap_t0).count();
+            prof_guest_ms += g_ms;
+            prof_swap_ms += s_ms;
+            const std::string cur_scene = vfs.LastTrackScene();
+            const std::string cur_slug = vfs.LastRaceTrackSlug();
+            const uint64_t cur_dc = gles.DrawCallCount();
+            const double t_proc = std::chrono::duration<double>(frame_end - proc_start).count();
+            const int dc_bucket = (cur_dc >= 400) ? 2 : (cur_dc >= 80 ? 1 : 0);
+            if (cur_scene != prof_prev_scene || cur_slug != prof_prev_slug || dc_bucket != prof_dc_bucket) {
+                std::fprintf(stdout, "[LOAD] t=%.3fs frame=%d scene=%s slug=%s dc=%llu\n",
+                             t_proc, frame, cur_scene.c_str(), cur_slug.c_str(),
+                             static_cast<unsigned long long>(cur_dc));
+                prof_prev_scene = cur_scene;
+                prof_prev_slug = cur_slug;
+                prof_dc_bucket = dc_bucket;
+            }
+            if (!prof_home_logged) {
+                ++prof_boot_frames;
+                if (cur_dc >= 80 && frame > 100) {
+                    prof_home_logged = true;
+                    const double boot_wall_ms = std::chrono::duration<double, std::milli>(frame_end - loop_start).count();
+                    std::fprintf(stdout, "[LOAD] HOME_READY t_proc=%.3fs loop=%.1fms frames=%d guest=%.1fms swap=%.1fms dc=%llu\n",
+                                 t_proc, boot_wall_ms, prof_boot_frames, prof_guest_ms, prof_swap_ms,
+                                 static_cast<unsigned long long>(cur_dc));
+                    if (cli_profile_svc) {
+                        cpu.DumpPhaseSvcs("BOOT_TO_HOME", boot_wall_ms, 15);
+                        cpu.ResetSvcProfile();
+                    }
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                }
+            } else if (!prof_race_loading && !prof_race_loaded && elapsed_total >= 39.0) {
+                prof_race_loading = true;
+                prof_race_tap_t = frame_end;
+                prof_load_frames = 0;
+                prof_guest_ms = 0.0;
+                prof_swap_ms = 0.0;
+                if (cli_profile_svc) cpu.ResetSvcProfile();
+            } else if (prof_race_loading && !prof_race_loaded) {
+                ++prof_load_frames;
+                if (cur_slug == "cota" && cur_dc >= 400) {
+                    prof_race_loaded = true;
+                    prof_race_loading = false;
+                    const double load_ms = std::chrono::duration<double, std::milli>(frame_end - prof_race_tap_t).count();
+                    std::fprintf(stdout, "[LOAD] TRACK_READY t_proc=%.3fs track_load=%.1fms frames=%d guest=%.1fms swap=%.1fms dc=%llu\n",
+                                 t_proc, load_ms, prof_load_frames, prof_guest_ms, prof_swap_ms,
+                                 static_cast<unsigned long long>(cur_dc));
+                    if (cli_profile_svc) {
+                        cpu.DumpPhaseSvcs("TRACK_LOAD", load_ms, 15);
+                        cpu.ResetSvcProfile();
+                    }
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                }
+            } else if (prof_race_loaded && elapsed_total >= 55.0 && cur_dc >= 400) {
+                if (!prof_steady_started) {
+                    prof_steady_started = true;
+                    prof_steady_t = frame_end;
+                    prof_steady_frames = 0;
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                    prof_race_frame_ms.clear();
+                    if (cli_profile_svc) cpu.ResetSvcProfile();
+                } else {
+                    ++prof_steady_frames;
+                    prof_race_frame_ms.push_back(frame_ms);
+                }
+            }
+        }
         if (cli_profile_slow && frame_ms >= 200.0 && frame >= 20) {
             cpu.DumpTopSvcs(frame, frame_ms, 8);
         }
@@ -1846,6 +1989,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cli_profile_load && prof_steady_started && !prof_race_frame_ms.empty()) {
+        const double steady_wall = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prof_steady_t).count();
+        std::vector<double> rs = prof_race_frame_ms;
+        std::sort(rs.begin(), rs.end());
+        double rsum = 0.0;
+        for (double v : rs) rsum += v;
+        double ravg = rsum / rs.size();
+        double rp99 = rs[static_cast<size_t>(rs.size() * 0.99)];
+        std::fprintf(stdout,
+                     "[LOAD] STEADY_RACE (%zu frames, %.1fms): avg=%.1f FPS (%.2fms), 1%% low=%.1f FPS (%.2fms) | guest=%.2fms/f swap=%.2fms/f\n",
+                     rs.size(), steady_wall, 1000.0 / ravg, ravg, 1000.0 / rp99, rp99,
+                     prof_guest_ms / rs.size(), prof_swap_ms / rs.size());
+        if (cli_profile_svc) {
+            cpu.DumpPhaseSvcs("STEADY_RACE", steady_wall, 15);
+        }
+    }
     if (!steady_frame_ms.empty()) {
         std::vector<double> sorted = steady_frame_ms;
         std::sort(sorted.begin(), sorted.end());

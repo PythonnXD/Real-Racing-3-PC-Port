@@ -517,18 +517,37 @@ void FakeJvm::ClearException() {
     tls_jni.pending_exception = 0;
 }
 
+const FakeJvm::MethodIdInfo* FakeJvm::LookupMethodLocked(uint64_t mid) const {
+    if (mid < kMidBase) return nullptr;
+    const size_t idx = static_cast<size_t>(mid - kMidBase);
+    return (idx < method_ids_.size()) ? &method_ids_[idx] : nullptr;
+}
+
+const FakeJvm::FieldIdInfo* FakeJvm::LookupFieldLocked(uint64_t fid) const {
+    if (fid < kFidBase) return nullptr;
+    const size_t idx = static_cast<size_t>(fid - kFidBase);
+    return (idx < field_ids_.size()) ? &field_ids_[idx] : nullptr;
+}
+
 uint64_t FakeJvm::ResolveMethodId(uint64_t cls_handle, const char* name, const char* sig,
                                   bool is_static, uint64_t caller_pc) {
-    auto cls_obj = GetJniObject(cls_handle);
-    if (!cls_obj || !name || !sig) return 0;
+    if (!cls_handle || !name || !sig) return 0;
 
-    std::string cls_name = cls_obj->class_name;
+    std::lock_guard<std::mutex> lk(mtx_);
+    FastMemberKeyView fk{cls_handle, std::string_view(name), std::string_view(sig), is_static};
+    if (auto fit = fast_method_cache_.find(fk); fit != fast_method_cache_.end()) {
+        return fit->second;
+    }
+
+    auto oit = objects_.find(cls_handle);
+    if (oit == objects_.end() || !oit->second) return 0;
+
+    const std::string& cls_name = oit->second->class_name;
     std::string mname(name);
     std::string msig(sig);
     std::string cache_key = (is_static ? "S:" : "I:") + cls_name + ":" + mname + ":" + msig;
-
-    std::lock_guard<std::mutex> lk(mtx_);
     if (auto it = method_id_cache_.find(cache_key); it != method_id_cache_.end()) {
+        fast_method_cache_.emplace(FastMemberKey{cls_handle, std::move(mname), std::move(msig), is_static}, it->second);
         return it->second;
     }
 
@@ -580,24 +599,32 @@ uint64_t FakeJvm::ResolveMethodId(uint64_t cls_handle, const char* name, const c
     info.ret_type = ParseReturnType(msig);
     info.fn = std::move(found_fn);
 
-    uint64_t mid = next_mid_++;
-    method_ids_[mid] = std::move(info);
-    method_id_cache_[cache_key] = mid;
+    const uint64_t mid = kMidBase + static_cast<uint64_t>(method_ids_.size());
+    method_ids_.push_back(std::move(info));
+    method_id_cache_[std::move(cache_key)] = mid;
+    fast_method_cache_.emplace(FastMemberKey{cls_handle, std::move(mname), std::move(msig), is_static}, mid);
     return mid;
 }
 
 uint64_t FakeJvm::ResolveFieldId(uint64_t cls_handle, const char* name, const char* sig,
                                  bool is_static, uint64_t caller_pc) {
-    auto cls_obj = GetJniObject(cls_handle);
-    if (!cls_obj || !name || !sig) return 0;
+    if (!cls_handle || !name || !sig) return 0;
 
-    std::string cls_name = cls_obj->class_name;
+    std::lock_guard<std::mutex> lk(mtx_);
+    FastMemberKeyView fk{cls_handle, std::string_view(name), std::string_view(sig), is_static};
+    if (auto fit = fast_field_cache_.find(fk); fit != fast_field_cache_.end()) {
+        return fit->second;
+    }
+
+    auto oit = objects_.find(cls_handle);
+    if (oit == objects_.end() || !oit->second) return 0;
+
+    const std::string& cls_name = oit->second->class_name;
     std::string fname(name);
     std::string fsig(sig);
     std::string cache_key = (is_static ? "SF:" : "IF:") + cls_name + ":" + fname + ":" + fsig;
-
-    std::lock_guard<std::mutex> lk(mtx_);
     if (auto it = field_id_cache_.find(cache_key); it != field_id_cache_.end()) {
+        fast_field_cache_.emplace(FastMemberKey{cls_handle, std::move(fname), std::move(fsig), is_static}, it->second);
         return it->second;
     }
 
@@ -620,9 +647,10 @@ uint64_t FakeJvm::ResolveFieldId(uint64_t cls_handle, const char* name, const ch
     }
 
     FieldIdInfo info{cls_name, fname, fsig, is_static};
-    uint64_t fid = next_fid_++;
-    field_ids_[fid] = std::move(info);
-    field_id_cache_[cache_key] = fid;
+    const uint64_t fid = kFidBase + static_cast<uint64_t>(field_ids_.size());
+    field_ids_.push_back(std::move(info));
+    field_id_cache_[std::move(cache_key)] = fid;
+    fast_field_cache_.emplace(FastMemberKey{cls_handle, std::move(fname), std::move(fsig), is_static}, fid);
     return fid;
 }
 
@@ -824,34 +852,36 @@ void FakeJvm::WriteReturnValue(CpuContext& c, const JniVal& v, char ret_type) {
 void FakeJvm::DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
                                  const std::vector<JniVal>& args, char expected_ret,
                                  bool is_nonvirtual) {
-    JniMethodFn fn;
+    const JniMethodFn* fn_ptr = nullptr;
+    JniMethodFn override_fn;
     char ret_type = expected_ret;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = method_ids_.find(mid);
-        if (it != method_ids_.end()) {
-            fn = it->second.fn;
-            if (ret_type == '?') ret_type = it->second.ret_type;
-            if (!is_nonvirtual && !it->second.is_static && it->second.name != "<init>") {
+        if (const MethodIdInfo* info = LookupMethodLocked(mid)) {
+            fn_ptr = &info->fn;
+            if (ret_type == '?') ret_type = info->ret_type;
+            if (!is_nonvirtual && !info->is_static && info->name != "<init>") {
                 auto oit = objects_.find(target);
                 if (oit != objects_.end() && oit->second->kind == JniObject::Kind::Instance &&
-                    oit->second->class_name != it->second.class_name) {
+                    oit->second->class_name != info->class_name) {
                     std::string cur = oit->second->class_name;
-                    const std::string& mname = it->second.name;
-                    const std::string& msig = it->second.sig;
+                    const std::string& mname = info->name;
+                    const std::string& msig = info->sig;
                     while (!cur.empty()) {
                         auto cit = classes_.find(cur);
                         if (cit == classes_.end()) break;
                         const auto& tbl = cit->second.methods;
                         if (auto mit = tbl.find(mname + ":" + msig); mit != tbl.end()) {
-                            fn = mit->second;
+                            override_fn = mit->second;
+                            fn_ptr = &override_fn;
                             break;
                         }
                         if (auto mit = tbl.find(mname); mit != tbl.end()) {
-                            fn = mit->second;
+                            override_fn = mit->second;
+                            fn_ptr = &override_fn;
                             break;
                         }
-                        if (cur == it->second.class_name) break;
+                        if (cur == info->class_name) break;
                         cur = cit->second.super_name;
                     }
                 }
@@ -859,8 +889,8 @@ void FakeJvm::DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
         }
     }
     JniVal res{};
-    if (fn) {
-        res = fn(*this, target, args);
+    if (fn_ptr && *fn_ptr) {
+        res = (*fn_ptr)(*this, target, args);
     }
     WriteReturnValue(c, res, ret_type);
 }
@@ -1077,11 +1107,13 @@ void FakeJvm::InitTables() {
         uint64_t mid = c.GetX(2);
         if (!cls) { c.SetX(0, 0); return; }
         uint64_t inst = NewObjectInstance(cls->class_name);
-        std::vector<char> ptypes;
+        const MethodIdInfo* info = nullptr;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (auto it = method_ids_.find(mid); it != method_ids_.end()) ptypes = it->second.param_types;
+            info = LookupMethodLocked(mid);
         }
+        static const std::vector<char> kEmptyTypes;
+        const auto& ptypes = info ? info->param_types : kEmptyTypes;
         std::vector<JniVal> args = (mode == 0) ? ExtractArgsVariadic(c, ptypes, 3)
                                  : (mode == 1) ? ExtractArgsVaList(c, ptypes, c.GetX(3))
                                                : ExtractArgsArray(ptypes, c.GetX(3));
@@ -1125,13 +1157,13 @@ void FakeJvm::InitTables() {
                 uint64_t target = c.GetX(1);
                 uint64_t mid = is_nonvirtual ? c.GetX(3) : c.GetX(2);
                 int first_gp = is_nonvirtual ? 4 : 3;
-                std::vector<char> ptypes;
+                const MethodIdInfo* info = nullptr;
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
-                    if (auto it = method_ids_.find(mid); it != method_ids_.end()) {
-                        ptypes = it->second.param_types;
-                    }
+                    info = LookupMethodLocked(mid);
                 }
+                static const std::vector<char> kEmptyTypes;
+                const auto& ptypes = info ? info->param_types : kEmptyTypes;
                 std::vector<JniVal> args = (mode == 0) ? ExtractArgsVariadic(c, ptypes, first_gp)
                                          : (mode == 1) ? ExtractArgsVaList(c, ptypes, c.GetX(first_gp))
                                                        : ExtractArgsArray(ptypes, c.GetX(first_gp));
@@ -1179,20 +1211,20 @@ void FakeJvm::InitTables() {
     for (int i = 0; i < 9; ++i) {
         char ft = kFieldTypes[i];
         set_env(95 + i, (std::string("Get") + kNames[i] + "Field").c_str(), [this, ft](CpuContext& c) {
-            std::string fname;
+            const FieldIdInfo* fi = nullptr;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) fname = it->second.name;
+                fi = LookupFieldLocked(c.GetX(2));
             }
-            WriteReturnValue(c, GetInstanceField(c.GetX(1), fname), ft);
+            WriteReturnValue(c, fi ? GetInstanceField(c.GetX(1), fi->name) : JniVal{}, ft);
         });
         set_env(104 + i, (std::string("Set") + kNames[i] + "Field").c_str(), [this, ft, read_field_arg](CpuContext& c) {
-            std::string fname;
+            const FieldIdInfo* fi = nullptr;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) fname = it->second.name;
+                fi = LookupFieldLocked(c.GetX(2));
             }
-            SetInstanceField(c.GetX(1), fname, read_field_arg(c, ft));
+            if (fi) SetInstanceField(c.GetX(1), fi->name, read_field_arg(c, ft));
         });
     }
 
@@ -1212,26 +1244,20 @@ void FakeJvm::InitTables() {
     for (int i = 0; i < 9; ++i) {
         char ft = kFieldTypes[i];
         set_env(145 + i, (std::string("GetStatic") + kNames[i] + "Field").c_str(), [this, ft](CpuContext& c) {
-            std::string cname, fname;
+            const FieldIdInfo* fi = nullptr;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) {
-                    cname = it->second.class_name;
-                    fname = it->second.name;
-                }
+                fi = LookupFieldLocked(c.GetX(2));
             }
-            WriteReturnValue(c, GetStaticField(cname, fname), ft);
+            WriteReturnValue(c, fi ? GetStaticField(fi->class_name, fi->name) : JniVal{}, ft);
         });
         set_env(154 + i, (std::string("SetStatic") + kNames[i] + "Field").c_str(), [this, ft, read_field_arg](CpuContext& c) {
-            std::string cname, fname;
+            const FieldIdInfo* fi = nullptr;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) {
-                    cname = it->second.class_name;
-                    fname = it->second.name;
-                }
+                fi = LookupFieldLocked(c.GetX(2));
             }
-            SetStaticField(cname, fname, read_field_arg(c, ft));
+            if (fi) SetStaticField(fi->class_name, fi->name, read_field_arg(c, ft));
         });
     }
 

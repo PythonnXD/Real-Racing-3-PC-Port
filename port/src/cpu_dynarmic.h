@@ -42,8 +42,8 @@ struct CpuContext {
     // On Arm32, GetX(i) for i >= 4 reads the (i - 4)-th 32-bit stack slot above SP.
     uint64_t GetX(int idx) const;
     void SetX(int idx, uint64_t val);
-    uint32_t GetW(int idx) const;
-    void SetW(int idx, uint32_t val);
+    inline uint32_t GetW(int idx) const { return static_cast<uint32_t>(GetX(idx)); }
+    inline void SetW(int idx, uint32_t val) { SetX(idx, static_cast<uint64_t>(val)); }
 
     // 64-bit integer return (X0 on Arm64, R0:R1 pair on Arm32).
     void SetU64Ret(uint64_t val);
@@ -147,6 +147,10 @@ public:
     // Invalidates cached JIT blocks on the current thread after patching guest instructions in memory.
     void InvalidateCodeRange(uint64_t addr, size_t size);
 
+    // Registers an immutable read-only guest memory range (e.g. ELF .rodata) for JIT constant folding.
+    void AddReadOnlyRange(uint64_t lo, uint64_t hi);
+    bool IsReadOnlyAddr(uint64_t addr) const;
+
     // Sentinel stub address (SVC #0xFFFF; RET / BX LR) used as LR for CallGuest.
     uint64_t SentinelReturnAddr() const { return sentinel_stub_addr_; }
 
@@ -184,8 +188,10 @@ public:
     bool IsFaultFatal() const { return fault_fatal_; }
     std::shared_ptr<std::atomic<bool>> AliveToken() const { return alive_; }
     void SetSvcProfileEnabled(bool enabled) { profile_svc_enabled_ = enabled; }
+    void SetProfileMainThreadId(uint32_t tid) { profile_main_tid_ = tid; }
     void ResetSvcProfile();
     void DumpTopSvcs(int frame_num, double frame_ms, int top_n = 8) const;
+    void DumpPhaseSvcs(const char* label, double wall_ms, int top_n = 15) const;
 
     static const char* LastSvcName();
     static uint64_t LastSvcLR();
@@ -218,6 +224,8 @@ private:
         SvcHandlerFn handler;
         mutable uint64_t prof_calls = 0;
         mutable uint64_t prof_ns = 0;
+        mutable uint64_t prof_worker_calls = 0;
+        mutable uint64_t prof_worker_ns = 0;
     };
     std::vector<SvcEntry> svc_table_;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusive_monitor_;
@@ -226,6 +234,8 @@ private:
     std::mutex aligned_mtx64_;
     std::unordered_map<void*, size_t> aligned_allocs64_;
     std::atomic<size_t> aligned_count64_{0};
+    std::vector<std::pair<uint64_t, uint64_t>> ro_ranges_;
     bool fault_fatal_ = true;
     bool profile_svc_enabled_ = false;
+    uint32_t profile_main_tid_ = 0;
 };
