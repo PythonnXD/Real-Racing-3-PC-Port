@@ -767,14 +767,21 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
         }
     }
 
-    if (fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f) {
+    if (NeedsScaleFbo()) {
         RebuildScaleFbo();
     }
 
-    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d)\n",
+    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d%s%s)\n",
                  major, minor, gl_vendor_.c_str(), gl_renderer_.c_str(), gl_version_.c_str(),
-                 applied_anisotropy_, max_anisotropy_, scale, render_w_, render_h_);
+                 applied_anisotropy_, max_anisotropy_, scale, render_w_, render_h_,
+                 cfg_.fxaa ? ", fxaa=on" : "",
+                 cfg_.sharpen > 0.001f ? ", cas=on" : "");
     return true;
+}
+
+bool GlesBridge::NeedsScaleFbo() const {
+    const float scale = std::clamp(cfg_.render_scale, 0.25f, 4.0f);
+    return fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f || cfg_.fxaa || cfg_.sharpen > 0.001f;
 }
 
 void GlesBridge::Shutdown() {
@@ -802,6 +809,10 @@ void GlesBridge::DestroyScaleFbo() {
     if (scale_depth_rb_) { glDeleteRenderbuffers(1, &scale_depth_rb_); scale_depth_rb_ = 0; }
     if (blit_prog_) { glDeleteProgram(blit_prog_); blit_prog_ = 0; }
     if (blit_vbo_) { glDeleteBuffers(1, &blit_vbo_); blit_vbo_ = 0; }
+    blit_u_tex_ = -1;
+    blit_u_texel_ = -1;
+    blit_u_fxaa_ = -1;
+    blit_u_sharpen_ = -1;
 }
 
 void GlesBridge::RebuildScaleFbo() {
@@ -846,10 +857,64 @@ void GlesBridge::RebuildScaleFbo() {
             "varying vec2 vUv;\n"
             "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
         static const char* kFs =
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+            "precision highp float;\n"
+            "#else\n"
             "precision mediump float;\n"
+            "#endif\n"
             "varying vec2 vUv;\n"
             "uniform sampler2D uTex;\n"
-            "void main() { gl_FragColor = texture2D(uTex, vUv); }\n";
+            "uniform vec2 uTexelSize;\n"
+            "uniform float uFxaa;\n"
+            "uniform float uSharpen;\n"
+            "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+            "vec3 applyFxaa(vec2 uv, vec3 rgbM) {\n"
+            "    vec3 rgbNW = texture2D(uTex, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;\n"
+            "    vec3 rgbNE = texture2D(uTex, uv + vec2( 1.0, -1.0) * uTexelSize).rgb;\n"
+            "    vec3 rgbSW = texture2D(uTex, uv + vec2(-1.0,  1.0) * uTexelSize).rgb;\n"
+            "    vec3 rgbSE = texture2D(uTex, uv + vec2( 1.0,  1.0) * uTexelSize).rgb;\n"
+            "    float lumaNW = luma(rgbNW);\n"
+            "    float lumaNE = luma(rgbNE);\n"
+            "    float lumaSW = luma(rgbSW);\n"
+            "    float lumaSE = luma(rgbSE);\n"
+            "    float lumaM  = luma(rgbM);\n"
+            "    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));\n"
+            "    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));\n"
+            "    float lumaRange = lumaMax - lumaMin;\n"
+            "    if (lumaRange < max(0.0312, lumaMax * 0.125)) return rgbM;\n"
+            "    vec2 dir;\n"
+            "    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));\n"
+            "    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));\n"
+            "    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);\n"
+            "    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);\n"
+            "    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uTexelSize;\n"
+            "    vec3 rgbA = 0.5 * (\n"
+            "        texture2D(uTex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +\n"
+            "        texture2D(uTex, uv + dir * (2.0 / 3.0 - 0.5)).rgb);\n"
+            "    vec3 rgbB = rgbA * 0.5 + 0.25 * (\n"
+            "        texture2D(uTex, uv + dir * -0.5).rgb +\n"
+            "        texture2D(uTex, uv + dir *  0.5).rgb);\n"
+            "    float lumaB = luma(rgbB);\n"
+            "    return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;\n"
+            "}\n"
+            "vec3 applyCas(vec2 uv, vec3 c, float strength) {\n"
+            "    vec3 n = texture2D(uTex, uv + vec2( 0.0, -1.0) * uTexelSize).rgb;\n"
+            "    vec3 s = texture2D(uTex, uv + vec2( 0.0,  1.0) * uTexelSize).rgb;\n"
+            "    vec3 e = texture2D(uTex, uv + vec2( 1.0,  0.0) * uTexelSize).rgb;\n"
+            "    vec3 w = texture2D(uTex, uv + vec2(-1.0,  0.0) * uTexelSize).rgb;\n"
+            "    vec3 mn = min(c, min(min(n, s), min(e, w)));\n"
+            "    vec3 mx = max(c, max(max(n, s), max(e, w)));\n"
+            "    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0));\n"
+            "    vec3 weight = amp * (-0.125 * strength);\n"
+            "    return clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);\n"
+            "}\n"
+            "void main() {\n"
+            "    vec4 base = texture2D(uTex, vUv);\n"
+            "    vec3 col = base.rgb;\n"
+            "    if (uFxaa > 0.5) col = applyFxaa(vUv, col);\n"
+            "    if (uSharpen > 0.001) col = applyCas(vUv, col, uSharpen);\n"
+            "    gl_FragColor = vec4(col, base.a);\n"
+            "}\n";
         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
         glShaderSource(vs, 1, &kVs, nullptr);
         glCompileShader(vs);
@@ -861,8 +926,19 @@ void GlesBridge::RebuildScaleFbo() {
         glAttachShader(blit_prog_, fs);
         glBindAttribLocation(blit_prog_, 0, "aPos");
         glLinkProgram(blit_prog_);
+        GLint linked = 0;
+        glGetProgramiv(blit_prog_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[512]{};
+            glGetProgramInfoLog(blit_prog_, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[GLES] Post-process blit shader link failed: %s\n", log);
+        }
         glDeleteShader(vs);
         glDeleteShader(fs);
+        blit_u_tex_ = glGetUniformLocation(blit_prog_, "uTex");
+        blit_u_texel_ = glGetUniformLocation(blit_prog_, "uTexelSize");
+        blit_u_fxaa_ = glGetUniformLocation(blit_prog_, "uFxaa");
+        blit_u_sharpen_ = glGetUniformLocation(blit_prog_, "uSharpen");
 
         static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
         GLint prev_buf = 0;
@@ -975,7 +1051,14 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
 
     glUseProgram(blit_prog_);
     glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
-    glUniform1i(glGetUniformLocation(blit_prog_, "uTex"), 0);
+    if (blit_u_tex_ >= 0) glUniform1i(blit_u_tex_, 0);
+    if (blit_u_texel_ >= 0) {
+        glUniform2f(blit_u_texel_,
+                    1.0f / static_cast<float>(std::max(1, render_w_)),
+                    1.0f / static_cast<float>(std::max(1, render_h_)));
+    }
+    if (blit_u_fxaa_ >= 0) glUniform1f(blit_u_fxaa_, cfg_.fxaa ? 1.0f : 0.0f);
+    if (blit_u_sharpen_ >= 0) glUniform1f(blit_u_sharpen_, std::clamp(cfg_.sharpen, 0.0f, 1.0f));
     glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
@@ -1029,7 +1112,7 @@ bool GlesBridge::Resize(int window_w, int window_h) {
     bool changed = (new_rw != render_w_ || new_rh != render_h_);
     render_w_ = new_rw;
     render_h_ = new_rh;
-    if (std::fabs(scale - 1.0f) >= 0.01f && context_) {
+    if (NeedsScaleFbo() && context_) {
         RebuildScaleFbo();
     }
     return changed;

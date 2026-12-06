@@ -462,6 +462,115 @@ void test_keyboard_text_input() {
     std::printf("  [PASS] test_keyboard_text_input (showKeyboardInput/alnum/upper/maxLen/Backspace/Ctrl+A/Enter + TextField)\n");
 }
 
+void test_post_process_fxaa_and_cas() {
+    SDL_SetMainReady();
+    CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+    SDL_Window* win = SDL_CreateWindow("RR3 PostFX Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                       128, 128, SDL_WINDOW_HIDDEN);
+    CHECK(win != nullptr);
+    SDL_SysWMinfo wm{};
+    SDL_VERSION(&wm.version);
+    CHECK(SDL_GetWindowWMInfo(win, &wm));
+
+    // Guest AArch64 helper: X0 = glClearColor, X1 = float[4] RGBA pointer.
+    std::vector<uint32_t> clear_col_code = {
+        0xBD400020, // ldr s0, [x1, #0]
+        0xBD400421, // ldr s1, [x1, #4]
+        0xBD400822, // ldr s2, [x1, #8]
+        0xBD400C23, // ldr s3, [x1, #12]
+        0xD61F0000, // br  x0
+    };
+    void* col_page = AllocExecPage(clear_col_code);
+
+    auto run_scene = [&](bool fxaa, float sharpen, bool diagonal_scene, std::vector<uint8_t>& out_rgba) {
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        PcConfig cfg{};
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.render_scale = 1.0f;
+        cfg.vsync = false;
+        cfg.fxaa = fxaa;
+        cfg.sharpen = sharpen;
+        CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
+        CHECK(gles.HasScaleFbo() == (fxaa || sharpen > 0.001f));
+        gles.RegisterSymbols(loader);
+
+        const uint64_t fn_clear_color = loader.FindHostSymbol("glClearColor");
+        const uint64_t fn_clear = loader.FindHostSymbol("glClear");
+        const uint64_t fn_enable = loader.FindHostSymbol("glEnable");
+        const uint64_t fn_disable = loader.FindHostSymbol("glDisable");
+        const uint64_t fn_scissor = loader.FindHostSymbol("glScissor");
+        CHECK(fn_clear_color && fn_clear && fn_enable && fn_disable && fn_scissor);
+
+        auto set_color = [&](float r, float g, float b, float a) {
+            alignas(16) float rgba[4] = {r, g, b, a};
+            cpu.CallGuest(reinterpret_cast<uint64_t>(col_page),
+                          {fn_clear_color, reinterpret_cast<uint64_t>(rgba)});
+        };
+
+        if (diagonal_scene) {
+            set_color(0.0f, 0.0f, 0.0f, 1.0f);
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            set_color(1.0f, 1.0f, 1.0f, 1.0f);
+            cpu.CallGuest(fn_enable, {0x0C11ULL}); // GL_SCISSOR_TEST
+            for (int y = 16; y < 112; ++y) {
+                cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(y), static_cast<uint64_t>(y),
+                                           static_cast<uint64_t>(112 - y), 1ULL});
+                cpu.CallGuest(fn_clear, {0x4000ULL});
+            }
+            cpu.CallGuest(fn_disable, {0x0C11ULL});
+        } else {
+            // Soft mid-tone vertical split (0.4 left, 0.6 right) for CAS contrast testing.
+            set_color(0.4f, 0.4f, 0.4f, 1.0f);
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            set_color(0.6f, 0.6f, 0.6f, 1.0f);
+            cpu.CallGuest(fn_enable, {0x0C11ULL});
+            cpu.CallGuest(fn_scissor, {64ULL, 0ULL, 64ULL, 128ULL});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_disable, {0x0C11ULL});
+        }
+
+        int rw = 0, rh = 0;
+        CHECK(gles.ReadPixelsRgba(out_rgba, rw, rh, true, false));
+        CHECK(rw == 128 && rh == 128);
+        gles.Shutdown();
+    };
+
+    // 1. FXAA anti-aliases a sharp diagonal staircase into smooth intermediate grays.
+    std::vector<uint8_t> raw_diag, fxaa_diag;
+    run_scene(false, 0.0f, true, raw_diag);
+    run_scene(true, 0.0f, true, fxaa_diag);
+    int raw_mid_grays = 0, fxaa_mid_grays = 0;
+    for (size_t i = 0; i < raw_diag.size(); i += 4) {
+        if (raw_diag[i] > 15 && raw_diag[i] < 240) ++raw_mid_grays;
+        if (fxaa_diag[i] > 15 && fxaa_diag[i] < 240) ++fxaa_mid_grays;
+    }
+    CHECK(raw_mid_grays == 0);
+    CHECK(fxaa_mid_grays > 50);
+
+    // 2. CAS sharpening boosts contrast right along a mid-tone edge while keeping flat areas unchanged.
+    std::vector<uint8_t> cas_split;
+    run_scene(false, 1.0f, false, cas_split);
+    auto px = [&](int x, int y) { return static_cast<int>(cas_split[(static_cast<size_t>(y) * 128 + x) * 4]); };
+    const int flat_left = px(20, 64);
+    const int edge_left = px(63, 64);
+    const int edge_right = px(64, 64);
+    const int flat_right = px(108, 64);
+    CHECK(flat_left >= 100 && flat_left <= 104);
+    CHECK(flat_right >= 151 && flat_right <= 155);
+    CHECK(edge_left < flat_left - 4);
+    CHECK(edge_right > flat_right + 4);
+
+    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa_blended_px=%d, cas_edge=%d/%d vs flat=%d/%d)\n",
+                fxaa_mid_grays, edge_left, edge_right, flat_left, flat_right);
+
+    VirtualFree(col_page, 0, MEM_RELEASE);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+}
+
 } // namespace
 
 int main() {
@@ -471,6 +580,7 @@ int main() {
     test_fake_jvm_roundtrip();
     test_multi_gpu_extensions_and_decoders();
     test_keyboard_text_input();
+    test_post_process_fxaa_and_cas();
     std::printf("test_gles_jni ALL PASSED\n");
     return 0;
 }

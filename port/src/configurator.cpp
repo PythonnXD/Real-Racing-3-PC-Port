@@ -268,6 +268,10 @@ enum class HitKind {
     ToggleFpsOverlay,
     ToggleWinterTheme,
     ToggleExtDraw,
+    GraphicsSubTab,
+    ToggleFxaa,
+    SliderSharpen,
+    BtnResetPostFx,
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
@@ -1692,6 +1696,7 @@ public:
     GameDataStatus data_status;
 
     int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
+    int graphics_subtab = 0; // 0=Rendering, 1=Post-processing
     int controls_subtab = 0; // 0=Keyboard, 1=Mouse & Gamepad
     int res_idx = 0;
     int fps_idx = 0;
@@ -1725,6 +1730,8 @@ public:
     SpringState sp_fps_overlay;
     SpringState sp_winter;
     SpringState sp_ext_draw;
+    SpringState sp_gfx_subtab;
+    SpringState sp_fxaa;
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
@@ -2014,6 +2021,8 @@ public:
         sp_fps_overlay.Snap(cfg.show_fps_overlay ? 1.0f : 0.0f);
         sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
+        sp_gfx_subtab.Snap(static_cast<float>(graphics_subtab));
+        sp_fxaa.Snap(cfg.fxaa ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
@@ -2042,6 +2051,8 @@ public:
         moving |= sp_fps_overlay.Step(dt, 0.18f);
         moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_ext_draw.Step(dt, 0.18f);
+        moving |= sp_gfx_subtab.Step(dt, 0.22f);
+        moving |= sp_fxaa.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
@@ -2537,7 +2548,7 @@ public:
     static bool IsSliderKind(HitKind k) {
         return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
                k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength ||
-               k == HitKind::SliderCameraFov;
+               k == HitKind::SliderCameraFov || k == HitKind::SliderSharpen;
     }
 
     void ApplySliderAtX(HitKind k, int mx) {
@@ -2569,6 +2580,10 @@ public:
             case HitKind::SliderCameraFov: {
                 const int v = static_cast<int>(std::lround(70.0f + t * (150.0f - 70.0f)));
                 cfg.camera_fov = std::clamp(v, 70, 150);
+                break;
+            }
+            case HitKind::SliderSharpen: {
+                cfg.sharpen = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
                 break;
             }
             default:
@@ -2881,43 +2896,73 @@ public:
             DrawMiniKeycap(g, f_mono, kContentX + 370, 484, 34, L"F12");
             draw_txt(kContentX + 410, 484, 86, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
-            // Group 1: Rendering (y=64..324)
-            DrawGroupedContainer(g, kContentX, 64, kContentW, 260, {114, 164, 214, 266});
-            draw_txt(kContentX + 16, 64, 150, 50, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawSegmented(g, f_sub_semi, kContentX + 196, 73, 316, 32,
-                          {L"Low", L"Medium", L"High", L"Ultra"},
-                          static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
-
-            draw_txt(kContentX + 16, 114, 240, 50, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 123, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
-
-            draw_txt(kContentX + 16, 164, 240, 50, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 173, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
-
-            draw_txt(kContentX + 16, 214, 220, 50, L"Race camera FOV", pal.alt ? f_body_semi : f_body, br_card_txt);
-            {
-                wchar_t fov_buf[16];
-                std::swprintf(fov_buf, std::size(fov_buf), L"%d", cfg.camera_fov);
-                const float fov_norm = static_cast<float>(cfg.camera_fov - 70) / (150.0f - 70.0f);
-                DrawSlider(g, f_mono, kContentX + 250, 215, kContentW - 266, 48, fov_norm, fov_buf, HitKind::SliderCameraFov);
+            // Graphics sub-tab switcher (y=54..84)
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
+                          {L"Rendering", L"Post-processing"},
+                          graphics_subtab, sp_gfx_subtab.val, HitKind::GraphicsSubTab);
+            if (graphics_subtab == 1) {
+                DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
+                           L"Reset defaults", HitKind::BtnResetPostFx);
             }
 
-            draw_txt(kContentX + 16, 272, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 294, 430, 18, L"(uses more resources)", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 282, sp_ext_draw.val, HitKind::ToggleExtDraw);
+            if (graphics_subtab == 0) {
+                // Group 1: Rendering (y=96..348)
+                DrawGroupedContainer(g, kContentX, 96, kContentW, 252, {146, 196, 246, 296});
+                draw_txt(kContentX + 16, 96, 150, 50, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 196, 105, 316, 32,
+                              {L"Low", L"Medium", L"High", L"Ultra"},
+                              static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
 
-            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=338..504)
-            DrawGroupedContainer(g, kContentX, 338, kContentW, 166, {388, 446});
-            draw_txt(kContentX + 16, 338, 240, 50, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 351, sp_verbose.val, HitKind::ToggleVerbose);
+                draw_txt(kContentX + 16, 146, 240, 50, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawDropdownButton(g, f_body, kContentX + 372, 155, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
 
-            draw_txt(kContentX + 16, 396, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 418, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 406, sp_online_mode.val, HitKind::ToggleOnlineMode);
+                draw_txt(kContentX + 16, 196, 240, 50, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawDropdownButton(g, f_body, kContentX + 372, 205, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
 
-            draw_txt(kContentX + 16, 454, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 476, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 464, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+                draw_txt(kContentX + 16, 246, 220, 50, L"Race camera FOV", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t fov_buf[16];
+                    std::swprintf(fov_buf, std::size(fov_buf), L"%d", cfg.camera_fov);
+                    const float fov_norm = static_cast<float>(cfg.camera_fov - 70) / (150.0f - 70.0f);
+                    DrawSlider(g, f_mono, kContentX + 250, 247, kContentW - 266, 48, fov_norm, fov_buf, HitKind::SliderCameraFov);
+                }
+
+                draw_txt(kContentX + 16, 302, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 323, 430, 18, L"(uses more resources)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 311, sp_ext_draw.val, HitKind::ToggleExtDraw);
+
+                // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=360..526)
+                DrawGroupedContainer(g, kContentX, 360, kContentW, 166, {410, 468});
+                draw_txt(kContentX + 16, 360, 240, 50, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 373, sp_verbose.val, HitKind::ToggleVerbose);
+
+                draw_txt(kContentX + 16, 418, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 440, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 428, sp_online_mode.val, HitKind::ToggleOnlineMode);
+
+                draw_txt(kContentX + 16, 476, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 498, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 486, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+            } else {
+                // Sub-tab 1: Post-processing (y=96..196)
+                DrawGroupedContainer(g, kContentX, 96, kContentW, 100, {146});
+
+                draw_txt(kContentX + 16, 96, 260, 50, L"FXAA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 109, sp_fxaa.val, HitKind::ToggleFxaa);
+
+                draw_txt(kContentX + 16, 146, 220, 50, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t shp_buf[16];
+                    const int shp_pct = static_cast<int>(std::lround(cfg.sharpen * 100.0f));
+                    if (shp_pct <= 0) {
+                        wcscpy_s(shp_buf, L"Off");
+                    } else {
+                        std::swprintf(shp_buf, std::size(shp_buf), L"%d%%", shp_pct);
+                    }
+                    DrawSlider(g, f_mono, kContentX + 250, 147, kContentW - 266, 48,
+                               cfg.sharpen, shp_buf, HitKind::SliderSharpen);
+                }
+            }
         } else if (active_tab == 2) {
             // Controls sub-tab switcher + Reset button (y=54..84)
             DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
@@ -3348,6 +3393,30 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::GraphicsSubTab:
+                if (graphics_subtab != idx) {
+                    graphics_subtab = std::clamp(idx, 0, 1);
+                    sp_gfx_subtab.target = static_cast<float>(graphics_subtab);
+                    StartAnimTimer();
+                }
+                break;
+            case HitKind::ToggleFxaa:
+                cfg.fxaa = !cfg.fxaa;
+                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::BtnResetPostFx: {
+                PcConfig def;
+                cfg.fxaa = def.fxaa;
+                cfg.sharpen = def.sharpen;
+                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Post-processing reset", kColGreen);
+                StartAnimTimer();
+                break;
+            }
             case HitKind::ToggleVerbose:
                 cfg.verbose_logs = !cfg.verbose_logs;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
@@ -4006,7 +4075,8 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
     app.active_tab = std::clamp(opts.initial_tab, 0, 4);
-    app.controls_subtab = std::clamp(opts.initial_controls_subtab, 0, 1);
+    app.graphics_subtab = (app.active_tab == 1) ? std::clamp(opts.initial_controls_subtab, 0, 1) : 0;
+    app.controls_subtab = (app.active_tab == 2) ? std::clamp(opts.initial_controls_subtab, 0, 1) : 0;
     app.screenshot_out = opts.screenshot_out;
     app.update_popup_screenshot = opts.update_popup_screenshot;
     app.disable_update_check = opts.disable_update_check;

@@ -38,6 +38,7 @@ public:
     // Computes aspect-preserving presentation rect inside the current window backbuffer.
     void GetPresentRect(int& out_x, int& out_y, int& out_w, int& out_h) const;
     bool IsFixedHeightDynamicAspect() const { return fixed_render_h_ > 0; }
+    bool HasScaleFbo() const { return scale_fbo_ != 0; }
 
     // Reads back the current rendered frame as top-down RGBA8 pixels (for --dump-frame / screenshots).
     bool ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
@@ -86,6 +87,7 @@ public:
 
 private:
     uint64_t WrapDynamicProc(const char* name);
+    bool NeedsScaleFbo() const;
     void RebuildScaleFbo();
     void DestroyScaleFbo();
     void BlitScaleFboToBackbuffer();
@@ -112,6 +114,10 @@ private:
     uint32_t scale_depth_rb_ = 0;
     uint32_t blit_prog_ = 0;
     uint32_t blit_vbo_ = 0;
+    int blit_u_tex_ = -1;
+    int blit_u_texel_ = -1;
+    int blit_u_fxaa_ = -1;
+    int blit_u_sharpen_ = -1;
 
     // Top-left FPS / status overlay resources
     uint32_t overlay_prog_ = 0;

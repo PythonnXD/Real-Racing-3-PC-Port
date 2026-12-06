@@ -484,8 +484,12 @@ void TestConfigQualityVerboseAndDistTools() {
     out_cfg.verbose_logs = true;
     CHECK(!out_cfg.show_fps_overlay);
     CHECK(out_cfg.camera_fov == 90);
+    CHECK(!out_cfg.fxaa);
+    CHECK(std::fabs(out_cfg.sharpen) < 0.001f);
     out_cfg.show_fps_overlay = true;
     out_cfg.camera_fov = 115;
+    out_cfg.fxaa = true;
+    out_cfg.sharpen = 0.65f;
     out_cfg.fps_cap = 144;
     out_cfg.render_scale = 1.25f;
     out_cfg.anisotropy = 8;
@@ -498,6 +502,8 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(in_cfg.verbose_logs);
     CHECK(in_cfg.show_fps_overlay);
     CHECK(in_cfg.camera_fov == 115);
+    CHECK(in_cfg.fxaa);
+    CHECK(std::fabs(in_cfg.sharpen - 0.65f) < 0.01f);
     CHECK(in_cfg.fps_cap == 144);
     CHECK(std::fabs(in_cfg.render_scale - 1.25f) < 0.01f);
     CHECK(in_cfg.anisotropy == 8);

@@ -383,6 +383,10 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 cfg.extended_draw_distance = ParseBool(val);
             } else if (key == "camera_fov") {
                 cfg.camera_fov = std::clamp(std::stoi(val), 70, 150);
+            } else if (key == "fxaa") {
+                cfg.fxaa = ParseBool(val);
+            } else if (key == "sharpen") {
+                cfg.sharpen = std::clamp(std::stof(val), 0.0f, 1.0f);
             } else if (key == "verbose_logs" || key == "verbose") {
                 cfg.verbose_logs = ParseBool(val);
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
@@ -475,6 +479,8 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "msaa_samples=" << cfg.msaa_samples << "\n"
         << "extended_draw_distance=" << (cfg.extended_draw_distance ? "true" : "false") << "\n"
         << "camera_fov=" << cfg.camera_fov << "\n"
+        << "fxaa=" << (cfg.fxaa ? "true" : "false") << "\n"
+        << "sharpen=" << cfg.sharpen << "\n"
         << "\n[logging]\n"
         << "# verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs\n"
         << "verbose_logs=" << (cfg.verbose_logs ? "true" : "false") << "\n"
