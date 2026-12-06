@@ -955,10 +955,18 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     }
 
     const std::filesystem::path ro(cfg.readonly_files_dir);
-    st.has_depot = !cfg.readonly_files_dir.empty() && std::filesystem::is_directory(ro / ".depot", ec);
-    if (st.has_depot || st.is_project_resurrection) {
-        st.depot_profile = DetectDepotProfile(ro, std::filesystem::path(cfg.userdata_dir));
+    const std::filesystem::path ud(cfg.userdata_dir);
+    const bool has_ro_depot = !cfg.readonly_files_dir.empty() && std::filesystem::is_directory(ro / ".depot", ec);
+    const bool has_ud_depot_dir = !cfg.userdata_dir.empty() && std::filesystem::is_directory(ud / ".depot", ec);
+    if (has_ro_depot || has_ud_depot_dir || st.is_project_resurrection) {
+        st.depot_profile = DetectDepotProfile(ro, ud);
     }
+    const bool has_ud_depot_assets =
+        has_ud_depot_dir &&
+        (st.depot_profile.gui_tier != DepotGuiTier::Auto ||
+         st.depot_profile.atc_count > 0 || st.depot_profile.etc_count > 0 ||
+         st.depot_profile.dxt_count > 0 || st.depot_profile.pvrtc_count > 0);
+    st.has_depot = has_ro_depot || has_ud_depot_assets;
 
     const std::filesystem::path doc = std::filesystem::path(cfg.userdata_dir) / "doc";
     uintmax_t bytes = 0;
@@ -2336,18 +2344,23 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
             }
         }
     } else {
+        const bool had_prev_apk = !cfg.apk_path.empty();
         cfg.active_version = profile_id;
         cfg.userdata_dir = dst_ud.string();
         cfg.work_bins_dir = dst_abi.string();
-        if (is_prr && cfg.readonly_files_dir.empty()) {
-            cfg.online_mode = true;
+        if (is_prr && !had_prev_apk && cfg.readonly_files_dir.empty()) {
+            const DepotProfile ud_prof = DetectDepotProfile({}, dst_ud);
+            const bool has_ud_assets =
+                ud_prof.gui_tier != DepotGuiTier::Auto ||
+                ud_prof.atc_count > 0 || ud_prof.etc_count > 0 ||
+                ud_prof.dxt_count > 0 || ud_prof.pvrtc_count > 0;
+            if (!has_ud_assets) {
+                cfg.online_mode = true;
+            }
         }
     }
 
     cfg.apk_path = apk_path.string();
-    if (is_prr) {
-        cfg.online_mode = true;
-    }
 
     std::string dep_st;
     EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);

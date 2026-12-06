@@ -730,6 +730,16 @@ void TestConfigQualityVerboseAndDistTools() {
             GameDataStatus prr_st = CheckGameDataStatus(prr_cfg);
             CHECK(prr_st.has_libs && prr_st.is_project_resurrection && !prr_st.has_depot && prr_st.CanLaunch());
 
+            // Once assets are downloaded into userdata/.depot, CheckGameDataStatus recognizes it as a local depot.
+            fs::create_directories(fs::path(prr_cfg.userdata_dir) / ".depot" / "gui_assets" / "2048x1536", ec);
+            {
+                std::ofstream df(fs::path(prr_cfg.userdata_dir) / ".depot" / "gui_assets" / "2048x1536" / "ui_0.atc.dds.z");
+                df << "x";
+            }
+            GameDataStatus prr_dl = CheckGameDataStatus(prr_cfg);
+            CHECK(prr_dl.has_libs && prr_dl.is_project_resurrection && prr_dl.has_depot &&
+                  prr_dl.depot_profile.gui_tier == DepotGuiTier::Res2048x1536);
+
             // ClearPortRuntimeFolders deletes top-level work_bins and userdata cleanly
             fs::create_directories(fs::path(prr_cfg.userdata_dir) / "doc", ec);
             std::string cmsg;
@@ -804,7 +814,14 @@ void TestConfigQualityVerboseAndDistTools() {
                 CHECK(pid_ext_custom == "My-PRR-Snapshot");
                 CHECK(vcfg.active_version == "My-PRR-Snapshot");
                 CHECK(vcfg.apk_path == prr_apk.string());
+                CHECK(vcfg.online_mode);
                 CHECK(fs::is_regular_file(ver_base / "versions" / "My-PRR-Snapshot" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
+
+                // Turning Online mode OFF on an existing PRR profile must stay OFF on re-extract.
+                vcfg.online_mode = false;
+                CHECK(SaveVersionProfileMeta(ver_base, "My-PRR-Snapshot", vcfg));
+                CHECK(ExtractApkToVersionProfile(prr_apk, ver_base, vcfg, pid_ext_custom, vmsg));
+                CHECK(!vcfg.online_mode);
 
                 // Delete RR3-v14.0.1 while keeping PRR intact.
                 CHECK(DeleteVersionProfile(ver_base, "RR3-v14.0.1", {}, vmsg));

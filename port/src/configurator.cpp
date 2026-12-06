@@ -3653,13 +3653,6 @@ public:
                     SetToast(L"Set up your Android game files first", kColAmber);
                     break;
                 }
-                if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
-                    cfg.online_mode = true;
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
-                        SaveVersionProfileMeta(base, cfg.active_version, cfg);
-                    }
-                    SaveConfig(config_path, cfg);
-                }
                 StopWinterMusic(true);
                 launch_requested = true;
                 DestroyWindow(hwnd);

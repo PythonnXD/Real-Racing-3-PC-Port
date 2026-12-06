@@ -389,8 +389,7 @@ int main(int argc, char** argv) {
     {
         GameDataStatus launch_st = CheckGameDataStatus(cfg);
         if (launch_st.is_project_resurrection && !launch_st.has_depot && !cli_has_online && !cfg.online_mode) {
-            cfg.online_mode = true;
-            std::fprintf(stdout, "[RR3] Project Resurrection detected with no local .depot — enabling Online mode.\n");
+            std::fprintf(stdout, "[RR3] Project Resurrection has no local .depot and Online mode is OFF; enable Online mode in Graphics to download assets.\n");
         }
     }
 
