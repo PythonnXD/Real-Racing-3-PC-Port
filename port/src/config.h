@@ -41,6 +41,7 @@ struct PcConfig {
     bool unlock_menu_fps = true;
     QualityPreset quality_preset = QualityPreset::Ultra;
     bool high_quality_preset = true; // legacy alias (true -> Ultra, false -> High)
+    bool extended_draw_distance = false;
     bool verbose_logs = false;
     bool android_tv_mode = false;
     float steer_ramp_rate = 4.5f;

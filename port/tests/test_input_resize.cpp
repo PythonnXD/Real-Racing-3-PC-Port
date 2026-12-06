@@ -702,6 +702,8 @@ void TestConfigQualityVerboseAndDistTools() {
 
         // Config round-trip for updater & online_mode flags
         PcConfig uc;
+        CHECK(!uc.extended_draw_distance);
+        uc.extended_draw_distance = true;
         uc.auto_check_updates = true;
         uc.auto_install_updates = true;
         uc.skipped_update_version = "1.1.0";
@@ -709,7 +711,7 @@ void TestConfigQualityVerboseAndDistTools() {
         const fs::path uini = tmp / "upd_cfg.ini";
         CHECK(SaveConfig(uini, uc));
         PcConfig uc2 = LoadConfig(uini);
-        CHECK(uc2.auto_check_updates && uc2.auto_install_updates &&
+        CHECK(uc2.extended_draw_distance && uc2.auto_check_updates && uc2.auto_install_updates &&
               uc2.skipped_update_version == "1.1.0" && uc2.online_mode);
 
         // Verify patched Project Resurrection APK (rr3-b62.apk) is recognized version-independently

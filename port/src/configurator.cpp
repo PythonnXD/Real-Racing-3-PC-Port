@@ -266,6 +266,7 @@ enum class HitKind {
     ToggleVsync,
     ToggleMenuFps,
     ToggleWinterTheme,
+    ToggleExtDraw,
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
@@ -1719,6 +1720,7 @@ public:
     SpringState sp_vsync;
     SpringState sp_menu_fps;
     SpringState sp_winter;
+    SpringState sp_ext_draw;
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
@@ -2006,6 +2008,7 @@ public:
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
         sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
+        sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
@@ -2032,6 +2035,7 @@ public:
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
         moving |= sp_winter.Step(dt, 0.18f);
+        moving |= sp_ext_draw.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
@@ -2854,8 +2858,8 @@ public:
             DrawMiniKeycap(g, f_mono, kContentX + 206, 432, 34, L"F11");
             draw_txt(kContentX + 248, 432, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
-            // Group 1: Rendering (3 rows x 52px = 156px, y=68..224)
-            DrawGroupedContainer(g, kContentX, 68, kContentW, 156, {120, 172});
+            // Group 1: Rendering (y=68..284)
+            DrawGroupedContainer(g, kContentX, 68, kContentW, 216, {120, 172, 224});
             draw_txt(kContentX + 16, 68, 150, 52, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawSegmented(g, f_sub_semi, kContentX + 196, 78, 316, 32,
                           {L"Low", L"Medium", L"High", L"Ultra"},
@@ -2867,18 +2871,22 @@ public:
             draw_txt(kContentX + 16, 172, 240, 52, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawDropdownButton(g, f_body, kContentX + 372, 182, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
 
-            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=240..412)
-            DrawGroupedContainer(g, kContentX, 240, kContentW, 172, {292, 352});
-            draw_txt(kContentX + 16, 240, 240, 52, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 254, sp_verbose.val, HitKind::ToggleVerbose);
+            draw_txt(kContentX + 16, 232, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 254, 430, 18, L"Keep distant cars and track props detailed (uses more CPU)", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 242, sp_ext_draw.val, HitKind::ToggleExtDraw);
 
-            draw_txt(kContentX + 16, 300, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 322, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 310, sp_online_mode.val, HitKind::ToggleOnlineMode);
+            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=300..472)
+            DrawGroupedContainer(g, kContentX, 300, kContentW, 172, {352, 412});
+            draw_txt(kContentX + 16, 300, 240, 52, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 314, sp_verbose.val, HitKind::ToggleVerbose);
 
-            draw_txt(kContentX + 16, 360, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 382, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+            draw_txt(kContentX + 16, 360, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 382, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_online_mode.val, HitKind::ToggleOnlineMode);
+
+            draw_txt(kContentX + 16, 420, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 442, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 430, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
             // Controls sub-tab switcher + Reset button (y=54..84)
             DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
@@ -3294,6 +3302,13 @@ public:
                 SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
                 StartAnimTimer();
                 break;
+            case HitKind::ToggleExtDraw:
+                cfg.extended_draw_distance = !cfg.extended_draw_distance;
+                sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ToggleVerbose:
                 cfg.verbose_logs = !cfg.verbose_logs;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
@@ -3610,6 +3625,7 @@ public:
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
+                sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;

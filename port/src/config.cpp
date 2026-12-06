@@ -378,6 +378,8 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 explicit_quality = true;
             } else if (key == "high_quality_preset") {
                 cfg.high_quality_preset = ParseBool(val);
+            } else if (key == "extended_draw_distance") {
+                cfg.extended_draw_distance = ParseBool(val);
             } else if (key == "verbose_logs" || key == "verbose") {
                 cfg.verbose_logs = ParseBool(val);
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
@@ -467,6 +469,7 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "render_scale=" << cfg.render_scale << "\n"
         << "anisotropy=" << cfg.anisotropy << "\n"
         << "msaa_samples=" << cfg.msaa_samples << "\n"
+        << "extended_draw_distance=" << (cfg.extended_draw_distance ? "true" : "false") << "\n"
         << "\n[logging]\n"
         << "# verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs\n"
         << "verbose_logs=" << (cfg.verbose_logs ? "true" : "false") << "\n"

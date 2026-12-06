@@ -596,13 +596,23 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
     auto get_platform_dpy = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
         eglGetProcAddress("eglGetPlatformDisplayEXT"));
     if (get_platform_dpy) {
-        const EGLint dpy_attribs[] = {
+        const EGLint dpy_attribs_hp[] = {
             EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
             EGL_PLATFORM_ANGLE_MAX_VERSION_MAJOR_ANGLE, EGL_DONT_CARE,
             EGL_PLATFORM_ANGLE_MAX_VERSION_MINOR_ANGLE, EGL_DONT_CARE,
+            EGL_POWER_PREFERENCE_ANGLE, EGL_HIGH_POWER_ANGLE,
             EGL_NONE
         };
-        dpy = get_platform_dpy(EGL_PLATFORM_ANGLE_ANGLE, reinterpret_cast<void*>(hdc_), dpy_attribs);
+        dpy = get_platform_dpy(EGL_PLATFORM_ANGLE_ANGLE, reinterpret_cast<void*>(hdc_), dpy_attribs_hp);
+        if (dpy == EGL_NO_DISPLAY) {
+            const EGLint dpy_attribs[] = {
+                EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+                EGL_PLATFORM_ANGLE_MAX_VERSION_MAJOR_ANGLE, EGL_DONT_CARE,
+                EGL_PLATFORM_ANGLE_MAX_VERSION_MINOR_ANGLE, EGL_DONT_CARE,
+                EGL_NONE
+            };
+            dpy = get_platform_dpy(EGL_PLATFORM_ANGLE_ANGLE, reinterpret_cast<void*>(hdc_), dpy_attribs);
+        }
     }
     if (dpy == EGL_NO_DISPLAY) {
         dpy = eglGetDisplay(hdc_);

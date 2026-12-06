@@ -18,6 +18,12 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <windows.h>
+
+// Request the discrete GPU on NVIDIA Optimus and AMD PowerXpress laptops.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 #include <zlib.h>
 
 #include <algorithm>
@@ -1277,7 +1283,7 @@ int main(int argc, char** argv) {
                     };
 
                     const std::string orig_opp_lod = format_lod_map(0x98ULL);
-                    if (cfg.quality_preset == QualityPreset::High) {
+                    if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::High) {
                         *pix_norm = std::min(*pix_norm, 2);
                         *pix_cm_n = std::min(*pix_cm_n, 8);
                         *pix_cm_h = std::min(*pix_cm_h, 6);
@@ -1287,7 +1293,7 @@ int main(int argc, char** argv) {
                         boost_lod_map(0xc8ULL, false);  // CAR_LOD_MAPPING_WHEELS
                         boost_lod_map(0x128ULL, false); // CAR_LOD_MAPPING_DRIVER
                         boost_lod_map(0x158ULL, false); // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
-                    } else if (cfg.quality_preset == QualityPreset::Ultra) {
+                    } else if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::Ultra) {
                         *pix_norm = 1;
                         *pix_cm_n = std::min(*pix_cm_n, 4);
                         *pix_cm_h = std::min(*pix_cm_h, 3);
@@ -1301,10 +1307,11 @@ int main(int argc, char** argv) {
                     }
                     const std::string new_opp_lod = format_lod_map(0x98ULL);
                     std::fprintf(stdout,
-                                 "[RR3] DeviceSettings tuned (%s): 3D_SCENE_SCALE %.2f->%.2f, "
+                                 "[RR3] DeviceSettings tuned (%s, extDraw=%s): 3D_SCENE_SCALE %.2f->%.2f, "
                                  "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f, "
                                  "OPP_LOD [%s] -> [%s], WHEELS [%s]\n",
                                  QualityPresetToDisplayName(cfg.quality_preset),
+                                 cfg.extended_draw_distance ? "ON" : "OFF",
                                  orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov,
                                  orig_opp_lod.c_str(), new_opp_lod.c_str(),
                                  format_lod_map(0xc8ULL).c_str());
