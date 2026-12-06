@@ -70,15 +70,19 @@ void TestVfsReadOnlyIsolation() {
     // Subsequent read hits overlay
     CHECK(vfs.ResolveRead("/storage/rr3/doc/test_write.tmp") == wpath);
 
-    // Track & scene observer for Dynamic Discord Rich Presence
+    // Track & scene observer for Dynamic Discord Rich Presence (both .depot/Tracks/ and lowercase)
+    vfs.ResolveRead("/storage/rr3/.depot/Tracks/Monza/layout.bin");
+    CHECK(vfs.LastRaceTrackSlug() == "Monza" && vfs.LastTrackScene() == "race");
     vfs.ResolveRead("/storage/rr3/.depot/tracks/Spa/layout.bin");
     CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
-    vfs.ResolveRead("/storage/rr3/.depot/tracks/common/sky.pvr");
+    vfs.ResolveRead("/storage/rr3/.depot/Tracks/common/sky.pvr");
     CHECK(vfs.LastRaceTrackSlug() == "Spa" && vfs.LastTrackScene() == "race");
-    vfs.ResolveRead("/storage/rr3/.depot/tracks/garage_customization/floor.pvr");
+    vfs.ResolveRead("/storage/rr3/.depot/Tracks/garage_customization/floor.pvr");
     CHECK(vfs.LastTrackScene() == "garage" && vfs.LastRaceTrackSlug() == "Spa");
-    vfs.ResolveRead("/storage/rr3/.depot/tracks/Menu/bg.pvr");
+    vfs.ResolveRead("/storage/rr3/.depot/Tracks/Menu/bg.pvr");
     CHECK(vfs.LastTrackScene() == "menu");
+    vfs.ResolveRead("/storage/rr3/apk/res/Tracks/Bathurst/track.bin");
+    CHECK(vfs.LastRaceTrackSlug() == "Bathurst" && vfs.LastTrackScene() == "race");
 
     std::filesystem::remove_all(tmp_ud);
     if (use_tmp_ro) std::filesystem::remove_all(tmp_ro);

@@ -1672,7 +1672,7 @@ int main(int argc, char** argv) {
             pending_screenshot = false;
             std::vector<uint8_t> rgba;
             int sw = 0, sh = 0;
-            if (gles.ReadPixelsRgba(rgba, sw, sh, false)) {
+            if (gles.ReadPixelsRgba(rgba, sw, sh, true, false)) {
                 const auto shot_path = MakeScreenshotPath(GetPortBaseDir());
                 if (screenshot_worker.Enqueue(shot_path, std::move(rgba), sw, sh)) {
                     show_overlay_toast("Saved " + shot_path.filename().string());

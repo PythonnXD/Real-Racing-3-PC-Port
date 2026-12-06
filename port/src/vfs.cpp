@@ -1,6 +1,7 @@
 #include "vfs.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -273,11 +274,26 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
 }
 
 void LayeredVfs::ObserveTrackPath(std::string_view rel) const {
-    static constexpr std::string_view kPrefix = ".depot/tracks/";
-    if (rel.size() <= kPrefix.size() || rel.compare(0, kPrefix.size(), kPrefix) != 0) {
+    auto match_prefix_ci = [&](std::string_view prefix) -> bool {
+        if (rel.size() <= prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(rel[i])) !=
+                static_cast<unsigned char>(prefix[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    size_t start = 0;
+    if (match_prefix_ci(".depot/tracks/")) {
+        start = 14;
+    } else if (match_prefix_ci("apk/res/tracks/")) {
+        start = 15;
+    } else {
         return;
     }
-    const size_t start = kPrefix.size();
+
     const size_t slash = rel.find('/', start);
     const std::string slug = std::string(rel.substr(start, slash == std::string_view::npos ? rel.size() - start : slash - start));
     if (slug.empty()) return;

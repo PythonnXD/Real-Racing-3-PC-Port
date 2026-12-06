@@ -249,6 +249,7 @@ private:
         std::string guid;
         bool announced = false;
         std::vector<float> raw_axes;
+        std::vector<bool> axis_seen;
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> axes{};
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> prev_axes{};
         std::array<bool, static_cast<size_t>(Rr3Button::Count)> buttons{};

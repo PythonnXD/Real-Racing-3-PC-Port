@@ -415,8 +415,15 @@ void TestVirtualGamepadProfilesAndDetection() {
         SDL_Event je{};
         je.type = SDL_JOYAXISMOTION;
         je.jaxis.which = wjid;
-        je.jaxis.axis = 0; je.jaxis.value = 16384; // +0.50 steer right
+        je.jaxis.axis = 0; je.jaxis.value = 16384; // +0.50 steer right (pedals untouched!)
         winp.ProcessEvent(je);
+        {
+            // Untouched DirectInput pedal axes must stay at 0 instead of phantom 50% gas + brake.
+            float s0 = 0.0f, t0 = 0.0f, b0 = 0.0f;
+            winp.CurrentTelemetry(s0, t0, b0);
+            CHECK(s0 > 0.45f && s0 < 0.55f);
+            CHECK(t0 == 0.0f && b0 == 0.0f);
+        }
         je.jaxis.axis = 1; je.jaxis.value = -32767; // full inverted gas -> 1.0
         winp.ProcessEvent(je);
         je.jaxis.axis = 2; je.jaxis.value = 0; // half inverted brake -> 0.5

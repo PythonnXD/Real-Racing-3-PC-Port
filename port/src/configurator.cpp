@@ -3769,6 +3769,7 @@ public:
                     cfg.key_pause_2 = def.key_pause_2;
                     PopulateEditsFromConfig();
                     SetToast(L"Keys reset", kColGreen);
+                    StartAnimTimer();
                 } else if (controls_subtab == 1) {
                     cfg.pad_throttle = def.pad_throttle;
                     cfg.pad_throttle_2 = def.pad_throttle_2;
@@ -4021,12 +4022,18 @@ public:
                 sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
+                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
                 sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
                 sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
                 sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();

@@ -323,9 +323,14 @@ void PcInput::OpenWheel(int joystick_index) {
     st.guid = guid_buf;
     const int naxes = std::max(0, SDL_JoystickNumAxes(joy));
     st.raw_axes.assign(static_cast<size_t>(naxes), 0.0f);
+    st.axis_seen.assign(static_cast<size_t>(naxes), false);
     for (int a = 0; a < naxes; ++a) {
-        st.raw_axes[static_cast<size_t>(a)] = std::clamp(
-            static_cast<float>(SDL_JoystickGetAxis(joy, a)) / 32767.0f, -1.0f, 1.0f);
+        Sint16 init_val = 0;
+        if (SDL_JoystickGetAxisInitialState(joy, a, &init_val) == SDL_TRUE && init_val != 0) {
+            st.raw_axes[static_cast<size_t>(a)] = std::clamp(
+                static_cast<float>(init_val) / 32767.0f, -1.0f, 1.0f);
+            st.axis_seen[static_cast<size_t>(a)] = true;
+        }
     }
 
     std::fprintf(stdout, "[INPUT] Racing wheel connected: '%s' (devId=%d, axes=%d, btns=%d, guid=%s)\n",
@@ -652,8 +657,12 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
         if (it == wheels_.end()) return;
         auto& w = it->second;
         const size_t ax = static_cast<size_t>(e.jaxis.axis);
-        if (ax >= w.raw_axes.size()) w.raw_axes.resize(ax + 1, 0.0f);
+        if (ax >= w.raw_axes.size()) {
+            w.raw_axes.resize(ax + 1, 0.0f);
+            w.axis_seen.resize(ax + 1, false);
+        }
         w.raw_axes[ax] = std::clamp(static_cast<float>(e.jaxis.value) / 32767.0f, -1.0f, 1.0f);
+        w.axis_seen[ax] = true;
         ApplyWheelAxes(w);
     } else if (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_JOYBUTTONUP) {
         auto it = wheels_.find(e.jbutton.which);
@@ -811,24 +820,35 @@ void PcInput::ApplyPadBindings(PadState& p) const {
 }
 
 void PcInput::ApplyWheelAxes(WheelState& w) const {
+    auto axis_seen = [&](int idx) -> bool {
+        if (idx < 0 || static_cast<size_t>(idx) >= w.axis_seen.size()) return false;
+        return w.axis_seen[static_cast<size_t>(idx)];
+    };
     auto axis_val = [&](int idx) -> float {
         if (idx < 0 || static_cast<size_t>(idx) >= w.raw_axes.size()) return 0.0f;
         return w.raw_axes[static_cast<size_t>(idx)];
     };
-    const float raw_steer = axis_val(cfg_.wheel_steer_axis);
+    const float raw_steer = axis_seen(cfg_.wheel_steer_axis) ? axis_val(cfg_.wheel_steer_axis) : 0.0f;
     w.axes[static_cast<size_t>(Rr3Axis::LThumbX)] =
         ApplyStickCurve(raw_steer, cfg_.wheel_deadzone, cfg_.wheel_linearity);
 
     float gas = 0.0f;
     float brk = 0.0f;
     if (cfg_.wheel_combined_pedals) {
-        MapWheelCombinedPedal(axis_val(cfg_.wheel_throttle_axis),
-                              cfg_.wheel_invert_pedals, cfg_.wheel_deadzone, gas, brk);
+        if (axis_seen(cfg_.wheel_throttle_axis)) {
+            MapWheelCombinedPedal(axis_val(cfg_.wheel_throttle_axis),
+                                  cfg_.wheel_invert_pedals, cfg_.wheel_deadzone, gas, brk);
+        }
     } else {
-        gas = NormalizeWheelPedal(axis_val(cfg_.wheel_throttle_axis),
-                                  cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
-        brk = NormalizeWheelPedal(axis_val(cfg_.wheel_brake_axis),
-                                  cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
+        // Untouched DirectInput pedal axes start at 0 before first event; avoid phantom 50% pedal.
+        if (axis_seen(cfg_.wheel_throttle_axis)) {
+            gas = NormalizeWheelPedal(axis_val(cfg_.wheel_throttle_axis),
+                                      cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
+        }
+        if (axis_seen(cfg_.wheel_brake_axis)) {
+            brk = NormalizeWheelPedal(axis_val(cfg_.wheel_brake_axis),
+                                      cfg_.wheel_invert_pedals, cfg_.wheel_deadzone);
+        }
     }
     w.axes[static_cast<size_t>(Rr3Axis::RTrigger)] = gas;
     w.axes[static_cast<size_t>(Rr3Axis::LTrigger)] = brk;
