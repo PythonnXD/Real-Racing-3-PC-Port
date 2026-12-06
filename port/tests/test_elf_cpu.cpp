@@ -1,5 +1,6 @@
 #include "cpu_dynarmic.h"
 #include "elf_loader.h"
+#include "rr3_patches.h"
 
 #include <windows.h>
 
@@ -137,6 +138,47 @@ void TestElfLoadRealLibs() {
 
     std::printf("  [PASS] test_elf_load_real_libs (rr3_sha256=%s, init_array=%zu, remaining_external=%zu)\n",
                 rr3->sha256_hex.c_str(), rr3->init_array.size(), unresolved.size());
+
+    // Check that the scanner finds all 13 known v14.0.1 sites.
+    const Rr3PatchSites sites = DiscoverRr3PatchSites(*rr3);
+    const uint64_t b = rr3->load_bias;
+    std::printf("  [INFO] v14.0.1 universal patches: %s\n", sites.FormatSummary(b).c_str());
+    CHECK(!sites.is_arm32);
+    CHECK(sites.menu_usleep_lo != 0 && sites.menu_usleep_hi != 0);
+    CHECK(b + 0x12af104ULL >= sites.menu_usleep_lo && b + 0x12af104ULL <= sites.menu_usleep_hi);
+    CHECK(sites.resize_skip_insn == b + 0x12ae40cULL);
+    CHECK(sites.quality_tier_insns.size() == 2);
+    CHECK((sites.quality_tier_insns[0] == b + 0x12ad664ULL && sites.quality_tier_insns[1] == b + 0x12adbd4ULL) ||
+          (sites.quality_tier_insns[0] == b + 0x12adbd4ULL && sites.quality_tier_insns[1] == b + 0x12ad664ULL));
+    CHECK(sites.skip_2048_insn == b + 0x10f8edcULL);
+    CHECK(sites.optimized_logic_flag == b + 0x1f894f8ULL);
+    CHECK(sites.dev_cfg_got == b + 0x1f6df48ULL);
+    CHECK(sites.dev_cfg_member_off == 0u);
+    CHECK(sites.dev_scene_scale_off == 0x74u);
+    CHECK(sites.dev_pix_thresh_off == 0x3cu);
+    CHECK(sites.dev_prop_cov_off == 0x78u);
+    CHECK(sites.dev_opp_lod_off == 0x98u);
+    CHECK(sites.dev_wheels_lod_off == 0xc8u);
+    CHECK(sites.dev_driver_lod_off == 0x128u);
+    CHECK(sites.dev_mipmap_lod_off == 0x158u);
+    CHECK(sites.dev_lemans_hack_off == 0x1e8u);
+    CHECK(sites.g_screen_got == b + 0x1f6df40ULL);
+    CHECK(sites.g_gfx_got == b + 0x1f6df50ULL);
+    CHECK(sites.gfx_fbo_cache_off == 0x5a0u);
+    CHECK(sites.g_gui_layout_got == b + 0x1f6df18ULL);
+    CHECK(sites.fn_gui_set_dims == b + 0x11c07a4ULL);
+    CHECK(sites.fn_screen_set_vp == b + 0x11c3260ULL);
+    CHECK(sites.fn_screen_set_clip == b + 0x11c32f4ULL);
+
+    // Check that the patch helpers write the expected AArch64 instructions.
+    CHECK(sites.ApplyResizeSkipPatch());
+    CHECK(*reinterpret_cast<const uint32_t*>(sites.resize_skip_insn) == 0xd503201fu);
+    CHECK(sites.ApplyQualityTierPatch(3u) == 2);
+    CHECK(*reinterpret_cast<const uint32_t*>(b + 0x12ad664ULL) == (0x52800001u | (3u << 5)));
+    CHECK(*reinterpret_cast<const uint32_t*>(b + 0x12adbd4ULL) == (0x52800001u | (3u << 5)));
+    CHECK(sites.ApplySkip2048Patch());
+    CHECK(*reinterpret_cast<const uint32_t*>(sites.skip_2048_insn) == 0xd503201fu);
+    std::printf("  [PASS] test_universal_patch_discovery_14_0_1 (all 13 sites exact)\n");
 }
 
 void TestArm32JitThumbCp15AndReentrancy() {

@@ -11,6 +11,7 @@
 #include "java_firemint.h"
 #include "java_offline_stubs.h"
 #include "jni_env.h"
+#include "rr3_patches.h"
 #include "updater.h"
 #include "vfs.h"
 #include "../assets/rr3_icon.h"
@@ -696,47 +697,6 @@ int main(int argc, char** argv) {
         !cpu.IsArm32() && (mod_rr3->sha256_hex == kExpectedRr3SoSha256);
     const bool patched_14_0_1 =
         !cpu.IsArm32() && !exact_stock_14_0_1 && IsCompatibleRr3_14_0_1So(bin_dir / "libRealRacing3.so");
-    const bool known_rr3_14_0_1 = exact_stock_14_0_1 || patched_14_0_1;
-    if (cfg.unlock_menu_fps && known_rr3_14_0_1) {
-        bionic.SetSkipMenuUsleep(true);
-        bionic.SetMenuUsleepRange(mod_rr3->load_bias + 0x012af0d0ULL, mod_rr3->load_bias + 0x012af130ULL);
-    }
-    if (known_rr3_14_0_1) {
-        // Let RR3 run Display::SetScreen (0x1476f78) and GuiLayout::SetDimensions (0x11c07a4)
-        // on live aspect-ratio changes so buffers and HUD edges match the window.
-        // 0x12ae40c: cbnz x8, #0x12ae700 (0xb50017a8) -> nop (0xd503201f)
-        auto* resize_skip = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x12ae40cULL);
-        if (*resize_skip == 0xb50017a8u) {
-            *resize_skip = 0xd503201fu;
-        }
-        // Native RR3 quality tier selection (CGlobalAndroid::ApplyPlatformSettings(this, tier)):
-        // 0=AndroidLow, 1=AndroidMid, 2=AndroidMid2, 3=AndroidHigh, 4=AndroidXtraHigh.
-        // Patching callers 0x12ad664 and 0x12adbd4 (mov w1, w0 -> mov w1, #<tier>) loads the real
-        // .plist and .feats natively without triggering RR3's internal settings ID mismatch error.
-        uint32_t tier = 4u;
-        switch (cfg.quality_preset) {
-            case QualityPreset::Low:    tier = 0u; break;
-            case QualityPreset::Medium: tier = 1u; break;
-            case QualityPreset::High:   tier = 3u; break;
-            case QualityPreset::Ultra:  tier = 4u; break;
-        }
-        const uint32_t mov_w1_tier = 0x52800001u | (tier << 5);
-        for (uint64_t patch_off : {0x12ad664ULL, 0x12adbd4ULL}) {
-            auto* insn = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + patch_off);
-            if (*insn == 0x2a0003e1u) {
-                *insn = mov_w1_tier;
-            }
-        }
-        // Prevent GuiResourceManager::Init (0x10f8cf8) from rejecting 2048x1536 if it re-runs
-        // after boot/races on <2048px monitors when 960x640 is missing or only partially present.
-        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 &&
-            !IsDepotGuiTierInstalled(depot_profile, DepotGuiTier::Res960x640)) {
-            auto* skip_2048 = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x10f8edcULL);
-            if (*skip_2048 == 0x54fffd88u) {
-                *skip_2048 = 0xd503201fu; // nop
-            }
-        }
-    }
 
     if (cfg.gamepad_rumble && mod_fmod) {
         input.InstallFmodRumbleHooks(cpu, loader, mod_fmod);
@@ -744,15 +704,44 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> unresolved;
     loader.ApplyRelocations(&unresolved);
+
+    // Scan libRealRacing3.so for patch sites so stock, modded, and older builds work without fixed offsets.
+    const Rr3PatchSites patches = DiscoverRr3PatchSites(*mod_rr3);
+    if (cfg.unlock_menu_fps && patches.menu_usleep_lo && patches.menu_usleep_hi) {
+        bionic.SetSkipMenuUsleep(true);
+        bionic.SetMenuUsleepRange(patches.menu_usleep_lo, patches.menu_usleep_hi);
+    }
+    patches.ApplyResizeSkipPatch();
+    {
+        // Native RR3 quality tier selection (ApplyPlatformSettings / ndActivity::loadSettings):
+        // 0=AndroidLow, 1=AndroidMid, 2=AndroidMid2, 3=AndroidHigh, 4=AndroidXtraHigh.
+        uint32_t tier = 4u;
+        switch (cfg.quality_preset) {
+            case QualityPreset::Low:    tier = 0u; break;
+            case QualityPreset::Medium: tier = 1u; break;
+            case QualityPreset::High:   tier = 3u; break;
+            case QualityPreset::Ultra:  tier = 4u; break;
+        }
+        patches.ApplyQualityTierPatch(tier);
+    }
+    // Prevent GuiResourceManager::Init from rejecting 2048x1536 if it re-runs
+    // after boot/races on <2048px monitors when 960x640 is missing or only partially present.
+    if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 &&
+        !IsDepotGuiTierInstalled(depot_profile, DepotGuiTier::Res960x640)) {
+        patches.ApplySkip2048Patch();
+    }
+
     std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (arch=%s, bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
                  cpu.IsArm32() ? "ARMv7" : "ARM64",
                  static_cast<unsigned long long>(mod_rr3->load_bias),
                  mod_rr3->sha256_hex.c_str(),
-                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : (cpu.IsArm32() ? "armv7" : "unknown")),
+                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : (cpu.IsArm32() ? "armv7" : "universal")),
                  unresolved.size(),
                  QualityPresetToDisplayName(cfg.quality_preset),
                  cfg.online_mode ? "ON" : "OFF",
                  cfg.verbose_logs ? "ON" : "OFF");
+    std::fprintf(stdout, "[RR3] Universal patches: %s\n",
+                 patches.FormatSummary(mod_rr3->load_bias).c_str());
 
     loader.RunInitArrays();
 
@@ -966,10 +955,12 @@ int main(int argc, char** argv) {
                      tag, cur_w, cur_h, gles.RenderWidth(), gles.RenderHeight(),
                      render_changed ? "YES" : "NO");
         if (render_changed) {
-            if (known_rr3_14_0_1) {
-                auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            if (!cpu.IsArm32() && patches.g_screen_got) {
+                auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
                 pre_resize_scr = pp_scr ? *pp_scr : 0;
-                pre_resize_hdr = pre_resize_scr ? *reinterpret_cast<uint8_t*>(pre_resize_scr + 0x78ULL) : 0;
+                pre_resize_hdr = pre_resize_scr
+                    ? *reinterpret_cast<uint8_t*>(pre_resize_scr + patches.scr_hdr_flag_off)
+                    : 0;
                 pending_post_resize_sync = true;
                 pending_resize_frames = 0;
             }
@@ -1203,48 +1194,57 @@ int main(int argc, char** argv) {
             }
         }
 
-        // RR3 v14.0.1 (stock & compatible patched builds like Project Resurrection):
-        // 1) EA servers enabled "enable_optimized_logic" (0x1f894f8) to cache expired LTS event
-        //    lookups; leaving it 0 causes 6.8M/frame string scans (~16 FPS).
-        // 2) DeviceSettings (g_deviceConfig @ [bias + 0x1f6df48]):
-        //    - Pin 3D_SCENE_SCALE (+0x74) = 1.0f so EnterRaceScale never shrinks mtScreen/GuiLayout
-        //      during races (prevents post-race shrunken menu UI and keeps 3D races at native res).
-        //    - Boost draw distance on High and Ultra by lowering PIXEL_THRESHOLD_* (+0x3c..+0x48)
-        //      and PROP_MIN_COVERAGE (+0x78) so distant track props/buildings stay rendered longer.
-        if (known_rr3_14_0_1) {
-            auto* opt_flag = reinterpret_cast<uint8_t*>(mod_rr3->load_bias + 0x1f894f8ULL);
+        // Newer LTS builds check "enable_optimized_logic" to cache expired LTS event lookups.
+        // Leaving it 0 causes millions of per-frame string scans (~16 FPS).
+        if (patches.optimized_logic_flag) {
+            auto* opt_flag = reinterpret_cast<uint8_t*>(patches.optimized_logic_flag);
             if (*opt_flag == 0) *opt_flag = 1;
+        }
 
-            auto* pp_dev_cfg = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df48ULL);
-            uint64_t dev_cfg = pp_dev_cfg ? *pp_dev_cfg : 0;
+        // Pin 3D_SCENE_SCALE to 1.0f so EnterRaceScale keeps native resolution during races
+        // and does not shrink menu UI afterward. When Extended Draw Distance is enabled on
+        // High or Ultra, also lower pixel/prop thresholds and extend opponent car LOD ranges.
+        if (!cpu.IsArm32() && patches.dev_cfg_got && patches.dev_scene_scale_off) {
+            const uint64_t dev_cfg = patches.ResolveDeviceSettingsPtr();
             if (dev_cfg && dev_cfg != tuned_dev_cfg) {
-                auto* pix_norm = reinterpret_cast<int32_t*>(dev_cfg + 0x3cULL);
-                auto* pix_cm_n = reinterpret_cast<int32_t*>(dev_cfg + 0x40ULL);
-                auto* pix_cm_h = reinterpret_cast<int32_t*>(dev_cfg + 0x44ULL);
-                auto* pix_cm_l = reinterpret_cast<int32_t*>(dev_cfg + 0x48ULL);
-                auto* scene_scale = reinterpret_cast<float*>(dev_cfg + 0x74ULL);
-                auto* prop_cov = reinterpret_cast<float*>(dev_cfg + 0x78ULL);
-                auto* lemans_hack = reinterpret_cast<uint8_t*>(dev_cfg + 0x1e8ULL);
-
+                auto* scene_scale = reinterpret_cast<float*>(dev_cfg + patches.dev_scene_scale_off);
                 // Wait until DeviceSettings::Init has populated valid values (scene_scale > 0).
                 if (*scene_scale > 0.0f && *scene_scale <= 2.0f) {
                     tuned_dev_cfg = dev_cfg;
-                    const int32_t orig_pn = *pix_norm;
+                    auto* pix_norm = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off)
+                        : nullptr;
+                    auto* pix_cm_n = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 4ULL)
+                        : nullptr;
+                    auto* pix_cm_h = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 8ULL)
+                        : nullptr;
+                    auto* pix_cm_l = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 12ULL)
+                        : nullptr;
+                    auto* prop_cov = patches.dev_prop_cov_off
+                        ? reinterpret_cast<float*>(dev_cfg + patches.dev_prop_cov_off)
+                        : nullptr;
+                    auto* lemans_hack = patches.dev_lemans_hack_off
+                        ? reinterpret_cast<uint8_t*>(dev_cfg + patches.dev_lemans_hack_off)
+                        : nullptr;
+
+                    const int32_t orig_pn = pix_norm ? *pix_norm : 0;
                     const float orig_ss = *scene_scale;
-                    const float orig_pc = *prop_cov;
+                    const float orig_pc = prop_cov ? *prop_cov : 0.0f;
 
                     *scene_scale = 1.0f;
-                    // Adjust opponent car LOD mappings (+0x98 body, +0xc8 wheels, +0x128 driver, +0x158 mipmaps)
-                    // on High and Ultra so distant cars keep full 3D models. Each CarLodMapping is
-                    // {int32_t count, pad, int32_t* lod, int32_t* thr} ending with sentinel (lod=7 'H', thr=0)
-                    // from CarLodMapping::Parse (0x11782e4).
+                    // Each CarLodMapping is {int32_t count, pad, int32_t* lod, int32_t* thr}
+                    // ending with sentinel (lod=7 'H', thr=0).
                     struct GuestCarLodMapping {
                         int32_t count;
                         int32_t pad;
                         uint64_t lod_ptr;
                         uint64_t thr_ptr;
                     };
-                    auto format_lod_map = [&](uint64_t off) -> std::string {
+                    auto format_lod_map = [&](uint32_t off) -> std::string {
+                        if (!off) return "n/a";
                         auto* m = reinterpret_cast<const GuestCarLodMapping*>(dev_cfg + off);
                         if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
                             return "n/a";
@@ -1262,7 +1262,8 @@ int main(int argc, char** argv) {
                         }
                         return s;
                     };
-                    auto boost_lod_map = [&](uint64_t off, bool ultra_full_detail) -> bool {
+                    auto boost_lod_map = [&](uint32_t off, bool ultra_full_detail) -> bool {
+                        if (!off) return false;
                         auto* m = reinterpret_cast<GuestCarLodMapping*>(dev_cfg + off);
                         if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
                             return false;
@@ -1272,49 +1273,53 @@ int main(int argc, char** argv) {
                         if (lods[m->count - 1] != 7 || thrs[m->count - 1] != 0) return false;
                         const int32_t real_cnt = m->count - 1;
                         if (ultra_full_detail || real_cnt == 1) {
-                            // Ultra: use the top opponent LOD (lod[0]) at all distances.
                             thrs[0] = 0;
                         } else {
-                            // High: extend top LOD distance and floor far cars at lod[1].
                             thrs[0] = std::max<int32_t>(0, thrs[0] / 4);
                             thrs[1] = 0;
                         }
                         return true;
                     };
 
-                    const std::string orig_opp_lod = format_lod_map(0x98ULL);
+                    const std::string orig_opp_lod = format_lod_map(patches.dev_opp_lod_off);
                     if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::High) {
-                        *pix_norm = std::min(*pix_norm, 2);
-                        *pix_cm_n = std::min(*pix_cm_n, 8);
-                        *pix_cm_h = std::min(*pix_cm_h, 6);
-                        *pix_cm_l = std::min(*pix_cm_l, 12);
-                        if (*prop_cov > 0.002f) *prop_cov = 0.002f;
-                        boost_lod_map(0x98ULL, false);  // CAR_LOD_MAPPING_OPPONENT
-                        boost_lod_map(0xc8ULL, false);  // CAR_LOD_MAPPING_WHEELS
-                        boost_lod_map(0x128ULL, false); // CAR_LOD_MAPPING_DRIVER
-                        boost_lod_map(0x158ULL, false); // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
+                        if (pix_norm) {
+                            *pix_norm = std::min(*pix_norm, 2);
+                            *pix_cm_n = std::min(*pix_cm_n, 8);
+                            *pix_cm_h = std::min(*pix_cm_h, 6);
+                            *pix_cm_l = std::min(*pix_cm_l, 12);
+                        }
+                        if (prop_cov && *prop_cov > 0.002f) *prop_cov = 0.002f;
+                        boost_lod_map(patches.dev_opp_lod_off, false);
+                        boost_lod_map(patches.dev_wheels_lod_off, false);
+                        boost_lod_map(patches.dev_driver_lod_off, false);
+                        boost_lod_map(patches.dev_mipmap_lod_off, false);
                     } else if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::Ultra) {
-                        *pix_norm = 1;
-                        *pix_cm_n = std::min(*pix_cm_n, 4);
-                        *pix_cm_h = std::min(*pix_cm_h, 3);
-                        *pix_cm_l = std::min(*pix_cm_l, 6);
-                        if (*prop_cov > 0.0005f) *prop_cov = 0.0005f;
-                        *lemans_hack = 0;
-                        boost_lod_map(0x98ULL, true);   // CAR_LOD_MAPPING_OPPONENT
-                        boost_lod_map(0xc8ULL, true);   // CAR_LOD_MAPPING_WHEELS
-                        boost_lod_map(0x128ULL, true);  // CAR_LOD_MAPPING_DRIVER
-                        boost_lod_map(0x158ULL, true);  // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
+                        if (pix_norm) {
+                            *pix_norm = 1;
+                            *pix_cm_n = std::min(*pix_cm_n, 4);
+                            *pix_cm_h = std::min(*pix_cm_h, 3);
+                            *pix_cm_l = std::min(*pix_cm_l, 6);
+                        }
+                        if (prop_cov && *prop_cov > 0.0005f) *prop_cov = 0.0005f;
+                        if (lemans_hack) *lemans_hack = 0;
+                        boost_lod_map(patches.dev_opp_lod_off, true);
+                        boost_lod_map(patches.dev_wheels_lod_off, true);
+                        boost_lod_map(patches.dev_driver_lod_off, true);
+                        boost_lod_map(patches.dev_mipmap_lod_off, true);
                     }
-                    const std::string new_opp_lod = format_lod_map(0x98ULL);
+                    const std::string new_opp_lod = format_lod_map(patches.dev_opp_lod_off);
                     std::fprintf(stdout,
                                  "[RR3] DeviceSettings tuned (%s, extDraw=%s): 3D_SCENE_SCALE %.2f->%.2f, "
                                  "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f, "
                                  "OPP_LOD [%s] -> [%s], WHEELS [%s]\n",
                                  QualityPresetToDisplayName(cfg.quality_preset),
                                  cfg.extended_draw_distance ? "ON" : "OFF",
-                                 orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov,
+                                 orig_ss, *scene_scale,
+                                 orig_pn, pix_norm ? *pix_norm : 0,
+                                 orig_pc, prop_cov ? *prop_cov : 0.0f,
                                  orig_opp_lod.c_str(), new_opp_lod.c_str(),
-                                 format_lod_map(0xc8ULL).c_str());
+                                 format_lod_map(patches.dev_wheels_lod_off).c_str());
                 }
             }
         }
@@ -1323,10 +1328,12 @@ int main(int argc, char** argv) {
         if (need_post_boot_promote && frame == 12) {
             need_post_boot_promote = false;
             std::fprintf(stdout, "[RR3] Post-boot promote -> render=%dx%d\n", gles.RenderWidth(), gles.RenderHeight());
-            if (known_rr3_14_0_1) {
-                auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            if (!cpu.IsArm32() && patches.g_screen_got) {
+                auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
                 pre_resize_scr = pp_scr ? *pp_scr : 0;
-                pre_resize_hdr = pre_resize_scr ? *reinterpret_cast<uint8_t*>(pre_resize_scr + 0x78ULL) : 0;
+                pre_resize_hdr = pre_resize_scr
+                    ? *reinterpret_cast<uint8_t*>(pre_resize_scr + patches.scr_hdr_flag_off)
+                    : 0;
                 pending_post_resize_sync = true;
                 pending_resize_frames = 0;
             }
@@ -1356,9 +1363,9 @@ int main(int argc, char** argv) {
         }
         gles.ResetFrameCounters();
         cpu.CallGuest(fn_view_render, {env_ptr, act, 2ULL, 0ULL});
-        if (pending_post_resize_sync && known_rr3_14_0_1) {
+        if (pending_post_resize_sync && !cpu.IsArm32() && patches.g_screen_got) {
             ++pending_resize_frames;
-            auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
             uint64_t cur_scr = pp_scr ? *pp_scr : 0;
             // onViewChangedJNI executes Display::SetScreen asynchronously during fn_view_render.
             // Wait until Display::SetScreen has replaced mtScreenGL with the new render width,
@@ -1368,40 +1375,50 @@ int main(int argc, char** argv) {
                 pending_post_resize_sync = false;
                 if (cur_scr) {
                     if (pre_resize_hdr) {
-                        *reinterpret_cast<uint8_t*>(cur_scr + 0x78ULL) = pre_resize_hdr;
+                        *reinterpret_cast<uint8_t*>(cur_scr + patches.scr_hdr_flag_off) = pre_resize_hdr;
                     }
                     // Free any pause-blur RT captured during the transitional resize frame
                     // so MainMenuManager::Render recreates it at the new viewport size next frame.
                     uint64_t scr_vt = *reinterpret_cast<uint64_t*>(cur_scr);
-                    uint64_t fn_clear_blur = scr_vt ? *reinterpret_cast<uint64_t*>(scr_vt + 0xa0ULL) : 0;
-                    uint64_t blur_rt = *reinterpret_cast<uint64_t*>(cur_scr + 0xd0ULL);
+                    uint64_t fn_clear_blur = scr_vt
+                        ? *reinterpret_cast<uint64_t*>(scr_vt + patches.scr_clear_blur_vtable_off)
+                        : 0;
+                    uint64_t blur_rt = *reinterpret_cast<uint64_t*>(cur_scr + patches.scr_blur_rt_off);
                     if (blur_rt && fn_clear_blur) {
                         cpu.CallGuest(fn_clear_blur, {cur_scr});
                     }
                 }
-                auto* pp_gfx = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df50ULL);
-                uint64_t g_gfx = pp_gfx ? *pp_gfx : 0;
-                if (g_gfx) {
-                    *reinterpret_cast<uint64_t*>(g_gfx + 0x5a0ULL) = 0;
-                    *reinterpret_cast<uint64_t*>(g_gfx + 0x5a8ULL) = 0;
-                    *reinterpret_cast<uint32_t*>(g_gfx + 0x5b0ULL) = 0;
-                    uint64_t vtable = *reinterpret_cast<uint64_t*>(g_gfx);
-                    uint64_t fn_set_vp = vtable ? *reinterpret_cast<uint64_t*>(vtable + 0xf8ULL) : 0;
-                    if (fn_set_vp) {
-                        cpu.CallGuest(fn_set_vp, {
-                            g_gfx, 0ULL, 0ULL,
-                            static_cast<uint64_t>(gles.RenderWidth()),
-                            static_cast<uint64_t>(gles.RenderHeight())
-                        });
+                if (patches.g_gfx_got) {
+                    auto* pp_gfx = *reinterpret_cast<uint64_t**>(patches.g_gfx_got);
+                    uint64_t g_gfx = pp_gfx ? *pp_gfx : 0;
+                    if (g_gfx) {
+                        if (patches.gfx_fbo_cache_off) {
+                            *reinterpret_cast<uint64_t*>(g_gfx + patches.gfx_fbo_cache_off) = 0;
+                            *reinterpret_cast<uint64_t*>(g_gfx + patches.gfx_fbo_cache_off + 8ULL) = 0;
+                            *reinterpret_cast<uint32_t*>(g_gfx + patches.gfx_fbo_cache_off + 16ULL) = 0;
+                        }
+                        uint64_t vtable = *reinterpret_cast<uint64_t*>(g_gfx);
+                        uint64_t fn_set_vp = vtable
+                            ? *reinterpret_cast<uint64_t*>(vtable + patches.gfx_set_vp_vtable_off)
+                            : 0;
+                        if (fn_set_vp) {
+                            cpu.CallGuest(fn_set_vp, {
+                                g_gfx, 0ULL, 0ULL,
+                                static_cast<uint64_t>(gles.RenderWidth()),
+                                static_cast<uint64_t>(gles.RenderHeight())
+                            });
+                        }
                     }
                 }
             }
         }
-        if (known_rr3_14_0_1 && !need_post_boot_promote && !pending_post_resize_sync && frame > 20) {
+        if (!cpu.IsArm32() && patches.g_gui_layout_got && patches.g_screen_got &&
+            patches.fn_gui_set_dims && patches.fn_screen_set_vp && patches.fn_screen_set_clip &&
+            !need_post_boot_promote && !pending_post_resize_sync && frame > 20) {
             // Guard against post-race / mid-race controller-connect GuiLayout shrink:
             // keep GuiLayout dimensions synced to the active render viewport.
-            auto* pp_layout = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df18ULL);
-            auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            auto* pp_layout = *reinterpret_cast<uint64_t**>(patches.g_gui_layout_got);
+            auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
             uint64_t layout = pp_layout ? *pp_layout : 0;
             uint64_t cur_scr = pp_scr ? *pp_scr : 0;
             if (layout && cur_scr) {
@@ -1410,11 +1427,11 @@ int main(int argc, char** argv) {
                 const int rw = gles.RenderWidth();
                 const int rh = gles.RenderHeight();
                 if (lw > 0 && lh > 0 && (lw != rw || lh != rh)) {
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c07a4ULL,
+                    cpu.CallGuest(patches.fn_gui_set_dims,
                                   {layout, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c3260ULL,
+                    cpu.CallGuest(patches.fn_screen_set_vp,
                                   {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c32f4ULL,
+                    cpu.CallGuest(patches.fn_screen_set_clip,
                                   {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
                     if (IsVerboseLogging()) {
                         std::fprintf(stdout, "[RR3] Restored drifted GuiLayout %dx%d -> %dx%d\n", lw, lh, rw, rh);

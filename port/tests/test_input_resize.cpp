@@ -5,11 +5,13 @@
 #include "gles_bridge.h"
 #include "input_pc.h"
 #include "jni_env.h"
+#include "rr3_patches.h"
 #include "updater.h"
 #include "vfs.h"
 
 #include <SDL.h>
 #include <SDL_syswm.h>
+#include <zlib.h>
 
 #include <cmath>
 #include <cstdio>
@@ -1163,6 +1165,214 @@ void TestMouseScrollSteerStickCurveAndRumble() {
     std::printf("  [PASS] test_mouse_scroll_steer_stick_curve_and_rumble (INI, StickCurve, MouseSteer, WheelScroll, FMOD Rumble)\n");
 }
 
+bool ExtractSingleZipMember(const std::filesystem::path& zip_path,
+                            const std::string& target_member,
+                            const std::filesystem::path& out_path) {
+    std::ifstream f(zip_path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const auto fsize = static_cast<size_t>(f.tellg());
+    if (fsize < 22) return false;
+    const size_t tail = std::min<size_t>(fsize, 65557);
+    std::vector<uint8_t> buf(tail);
+    f.seekg(static_cast<std::streamoff>(fsize - tail));
+    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(tail));
+    size_t eocd = std::string::npos;
+    for (size_t i = tail - 22; ; --i) {
+        if (buf[i] == 0x50 && buf[i + 1] == 0x4b && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
+            eocd = i;
+            break;
+        }
+        if (i == 0) break;
+    }
+    if (eocd == std::string::npos) return false;
+    auto rd16 = [](const uint8_t* p) -> uint16_t { return static_cast<uint16_t>(p[0] | (p[1] << 8)); };
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    const uint32_t cd_size = rd32(buf.data() + eocd + 12);
+    const uint32_t cd_off = rd32(buf.data() + eocd + 16);
+    if (static_cast<uint64_t>(cd_off) + cd_size > fsize) return false;
+
+    std::vector<uint8_t> cd(cd_size);
+    f.seekg(static_cast<std::streamoff>(cd_off));
+    f.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cd_size));
+
+    size_t pos = 0;
+    while (pos + 46 <= cd_size) {
+        if (rd32(cd.data() + pos) != 0x02014b50u) break;
+        const uint16_t method = rd16(cd.data() + pos + 10);
+        const uint32_t comp_sz = rd32(cd.data() + pos + 20);
+        const uint32_t uncomp_sz = rd32(cd.data() + pos + 24);
+        const uint16_t name_len = rd16(cd.data() + pos + 28);
+        const uint16_t extra_len = rd16(cd.data() + pos + 30);
+        const uint16_t cmt_len = rd16(cd.data() + pos + 32);
+        const uint32_t lfh_off = rd32(cd.data() + pos + 42);
+        std::string name(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
+        pos += 46u + name_len + extra_len + cmt_len;
+        if (name != target_member) continue;
+
+        uint8_t lfh[30];
+        f.seekg(static_cast<std::streamoff>(lfh_off));
+        f.read(reinterpret_cast<char*>(lfh), 30);
+        if (rd32(lfh) != 0x04034b50u) return false;
+        const uint64_t data_off = static_cast<uint64_t>(lfh_off) + 30u + rd16(lfh + 26) + rd16(lfh + 28);
+        std::vector<uint8_t> comp(comp_sz);
+        f.seekg(static_cast<std::streamoff>(data_off));
+        f.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp_sz));
+
+        std::vector<uint8_t> raw;
+        if (method == 0) {
+            raw = std::move(comp);
+        } else if (method == 8) {
+            raw.resize(uncomp_sz);
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+            zs.next_in = comp.data();
+            zs.avail_in = comp_sz;
+            zs.next_out = raw.data();
+            zs.avail_out = uncomp_sz;
+            int rc = inflate(&zs, Z_FINISH);
+            inflateEnd(&zs);
+            if (rc != Z_STREAM_END) return false;
+        } else {
+            return false;
+        }
+        std::ofstream out(out_path, std::ios::binary);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        return out.good();
+    }
+    return false;
+}
+
+void TestUniversalPatchDiscoveryCrossVersion() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "rr3_test_universal_patches";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    int verified_binaries = 0;
+
+    auto scan_apk_so = [&](const fs::path& apk, const std::string& member,
+                           const char* label, GuestArch arch, auto&& verify_fn) {
+        if (!fs::is_regular_file(apk, ec)) return;
+        const fs::path so_path = tmp / (std::string(label) + ".so");
+        if (!ExtractSingleZipMember(apk, member, so_path)) return;
+        CpuRuntime cpu(arch);
+        ElfLoader loader(cpu);
+        LoadedModule* mod = loader.LoadModule(so_path);
+        CHECK(mod != nullptr);
+        std::vector<std::string> unres;
+        loader.ApplyRelocations(&unres);
+        const Rr3PatchSites s = DiscoverRr3PatchSites(*mod);
+        std::printf("  [INFO] %-18s: %s\n", label, s.FormatSummary(mod->load_bias).c_str());
+        verify_fn(*mod, s);
+        ++verified_binaries;
+        fs::remove(so_path, ec);
+    };
+
+    // v7.6.0 ARM64 (unstripped, 2-level DeviceSettings pointer, FBO cache at +0x578)
+    scan_apk_so(
+        R"(d:\Real Racing 3\Real_Racing_3_7.6.0-ROW_[min4.1(16)][targ9(28)][ES2.0][ARMv7-8].apk)",
+        "lib/arm64-v8a/libRealRacing3.so", "v7.6.0-arm64", GuestArch::Arm64,
+        [](const LoadedModule& mod, const Rr3PatchSites& s) {
+            const uint64_t b = mod.load_bias;
+            CHECK(!s.is_arm32);
+            CHECK(s.menu_usleep_lo != 0 && s.menu_usleep_hi > s.menu_usleep_lo);
+            CHECK(s.resize_skip_insn == b + 0x117f7ccULL);
+            CHECK(s.quality_tier_insns.size() == 2);
+            CHECK(s.skip_2048_insn == b + 0xfde1a4ULL);
+            CHECK(s.optimized_logic_flag == 0); // v7.6.0 does not have LTS optimized_logic flag
+            CHECK(s.dev_cfg_got == b + 0x1a6a6e8ULL);
+            CHECK(s.dev_cfg_member_off == 0x78u);
+            CHECK(s.dev_scene_scale_off == 0x74u);
+            CHECK(s.dev_pix_thresh_off == 0x3cu);
+            CHECK(s.dev_prop_cov_off == 0x78u);
+            CHECK(s.dev_opp_lod_off == 0x98u);
+            CHECK(s.g_screen_got == b + 0x1a6aa38ULL);
+            CHECK(s.g_gfx_got == b + 0x1a6aa40ULL);
+            CHECK(s.gfx_fbo_cache_off == 0x578u);
+            CHECK(s.g_gui_layout_got == b + 0x1a6aa10ULL);
+            CHECK(s.fn_gui_set_dims != 0);
+            CHECK(s.fn_screen_set_vp == b + 0x1088824ULL);
+            CHECK(s.fn_screen_set_clip == b + 0x10888b8ULL);
+            CHECK(s.ApplyResizeSkipPatch());
+            CHECK(s.ApplyQualityTierPatch(3u) == 2);
+            CHECK(s.ApplySkip2048Patch());
+        });
+
+    // v7.6.0 ARM32 (ARM mode, unstripped)
+    scan_apk_so(
+        R"(d:\Real Racing 3\Real_Racing_3_7.6.0-ROW_[min4.1(16)][targ9(28)][ES2.0][ARMv7-8].apk)",
+        "lib/armeabi-v7a/libRealRacing3.so", "v7.6.0-arm32", GuestArch::Arm32,
+        [](const LoadedModule& mod, const Rr3PatchSites& s) {
+            const uint64_t b = mod.load_bias;
+            CHECK(s.is_arm32 && !s.is_thumb);
+            CHECK(b + 0xfad738ULL >= s.menu_usleep_lo && b + 0xfad738ULL <= s.menu_usleep_hi);
+            CHECK(s.resize_skip_insn == b + 0xfaca04ULL);
+            CHECK(s.quality_tier_insns.size() == 2);
+            CHECK(s.ApplyResizeSkipPatch());
+            CHECK(*reinterpret_cast<const uint32_t*>(s.resize_skip_insn) == 0xE320F000u);
+            CHECK(s.ApplyQualityTierPatch(3u) == 2);
+            CHECK(*reinterpret_cast<const uint32_t*>(s.quality_tier_insns[0]) == 0xE3A01003u);
+        });
+
+    // Project Resurrection b62 ARM64 (modded stripped 14.0.1)
+    scan_apk_so(
+        R"(d:\Real Racing 3\rr3-b62.apk)",
+        "lib/arm64-v8a/libRealRacing3.so", "rr3-b62-arm64", GuestArch::Arm64,
+        [](const LoadedModule&, const Rr3PatchSites& s) {
+            CHECK(!s.is_arm32);
+            CHECK(s.menu_usleep_lo != 0 && s.resize_skip_insn != 0);
+            CHECK(s.quality_tier_insns.size() == 2);
+            CHECK(s.skip_2048_insn != 0 && s.optimized_logic_flag != 0);
+            CHECK(s.dev_cfg_got != 0 && s.dev_scene_scale_off != 0);
+            CHECK(s.g_screen_got != 0 && s.g_gfx_got != 0 && s.g_gui_layout_got != 0);
+            CHECK(s.fn_gui_set_dims != 0 && s.fn_screen_set_vp != 0 && s.fn_screen_set_clip != 0);
+        });
+
+    // Project Resurrection b62 ARM32 (stripped Thumb-2)
+    scan_apk_so(
+        R"(d:\Real Racing 3\rr3-b62.apk)",
+        "lib/armeabi-v7a/libRealRacing3.so", "rr3-b62-thumb2", GuestArch::Arm32,
+        [](const LoadedModule& mod, const Rr3PatchSites& s) {
+            const uint64_t b = mod.load_bias;
+            CHECK(s.is_arm32 && s.is_thumb);
+            CHECK(b + 0xb05130ULL >= s.menu_usleep_lo && b + 0xb05130ULL <= s.menu_usleep_hi);
+            CHECK(s.resize_skip_insn == b + 0xb04722ULL && s.resize_skip_is_thumb32);
+            CHECK(s.ApplyResizeSkipPatch());
+            uint32_t patched = 0;
+            std::memcpy(&patched, reinterpret_cast<const void*>(s.resize_skip_insn), 4);
+            CHECK(patched == 0xBF00BF00u);
+        });
+
+    // Premium Experience 7.6 ARM64 (modded v7.6)
+    scan_apk_so(
+        R"(d:\Real Racing 3\RR3_PremiumExperience_7-6.apk)",
+        "lib/arm64-v8a/libRealRacing3.so", "PE-7.6-arm64", GuestArch::Arm64,
+        [](const LoadedModule&, const Rr3PatchSites& s) {
+            CHECK(!s.is_arm32);
+            CHECK(s.menu_usleep_lo != 0 && s.resize_skip_insn != 0);
+            CHECK(s.quality_tier_insns.size() == 2 && s.skip_2048_insn != 0);
+            CHECK(s.dev_cfg_got != 0 && s.g_screen_got != 0 && s.g_gfx_got != 0 && s.fn_gui_set_dims != 0);
+        });
+
+    // Classic v3.6.0 ARM32 (ARM mode)
+    scan_apk_so(
+        R"(d:\Real Racing 3\com.ea.games.r3_row. 3.6.0 .apk)",
+        "lib/armeabi-v7a/libRealRacing3.so", "v3.6.0-arm32", GuestArch::Arm32,
+        [](const LoadedModule& mod, const Rr3PatchSites& s) {
+            const uint64_t b = mod.load_bias;
+            CHECK(s.is_arm32 && !s.is_thumb);
+            CHECK(b + 0xb3a8ccULL >= s.menu_usleep_lo && b + 0xb3a8ccULL <= s.menu_usleep_hi);
+        });
+
+    fs::remove_all(tmp, ec);
+    std::printf("  [PASS] test_universal_patch_discovery_cross_version (verified=%d binaries)\n", verified_binaries);
+}
+
 } // namespace
 
 int main() {
@@ -1176,6 +1386,7 @@ int main() {
     TestWindowAutoFitAndModes();
     TestConfigQualityVerboseAndDistTools();
     TestMouseScrollSteerStickCurveAndRumble();
+    TestUniversalPatchDiscoveryCrossVersion();
 
     SDL_Quit();
     std::printf("test_input_resize ALL PASSED\n");
