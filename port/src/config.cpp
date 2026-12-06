@@ -53,6 +53,36 @@ bool IsVerboseLogging() {
     return g_verbose_logging.load(std::memory_order_relaxed);
 }
 
+std::string PathToUtf8(const std::filesystem::path& p) {
+    const std::wstring& w = p.native();
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::filesystem::path Utf8ToPath(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        // Fallback for legacy CP_ACP paths written by older config files.
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(cp, flags, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(cp, flags, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
+    return std::filesystem::path(std::move(w));
+}
+
 std::filesystem::path GetExecutableDir() {
     wchar_t buf[32768]{};
     DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
@@ -103,19 +133,19 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
             }
         }
         if (safe) {
-            const auto ver_root = (base_dir / "versions" / cfg.active_version).lexically_normal();
-            cfg.userdata_dir = (ver_root / "userdata").lexically_normal().string();
-            cfg.work_bins_dir = resolve_bins(ver_root).string();
+            const auto ver_root = (base_dir / "versions" / Utf8ToPath(cfg.active_version)).lexically_normal();
+            cfg.userdata_dir = PathToUtf8((ver_root / "userdata").lexically_normal());
+            cfg.work_bins_dir = PathToUtf8(resolve_bins(ver_root));
         } else {
             cfg.active_version.clear();
         }
     }
 
     if (cfg.userdata_dir.empty()) {
-        cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
+        cfg.userdata_dir = PathToUtf8((base_dir / "userdata").lexically_normal());
     }
     if (cfg.work_bins_dir.empty()) {
-        cfg.work_bins_dir = resolve_bins(base_dir).string();
+        cfg.work_bins_dir = PathToUtf8(resolve_bins(base_dir));
     }
     // Only auto-discover legacy root data/APK paths when no versioned profile is active.
     if (!cfg.active_version.empty()) {
@@ -129,23 +159,23 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
         };
         for (const auto& c : candidates) {
             if (std::filesystem::is_directory(c / ".depot", ec)) {
-                cfg.readonly_files_dir = c.lexically_normal().string();
+                cfg.readonly_files_dir = PathToUtf8(c.lexically_normal());
                 break;
             }
         }
         if (cfg.readonly_files_dir.empty()) {
-            cfg.readonly_files_dir = (base_dir / "com.ea.games.r3_row" / "files").lexically_normal().string();
+            cfg.readonly_files_dir = PathToUtf8((base_dir / "com.ea.games.r3_row" / "files").lexically_normal());
         }
     }
     if (cfg.apk_path.empty()) {
         const std::filesystem::path apk_candidates[] = {
             base_dir / "RR3 14.0.1.apk",
             base_dir / ".." / "RR3 14.0.1.apk",
-            std::filesystem::path(cfg.readonly_files_dir).parent_path().parent_path() / "RR3 14.0.1.apk",
+            Utf8ToPath(cfg.readonly_files_dir).parent_path().parent_path() / "RR3 14.0.1.apk",
         };
         for (const auto& c : apk_candidates) {
             if (std::filesystem::is_regular_file(c, ec)) {
-                cfg.apk_path = c.lexically_normal().string();
+                cfg.apk_path = PathToUtf8(c.lexically_normal());
                 break;
             }
         }
@@ -154,7 +184,7 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
             const std::filesystem::path search_dirs[] = {
                 base_dir,
                 base_dir / "..",
-                std::filesystem::path(cfg.readonly_files_dir).parent_path().parent_path(),
+                Utf8ToPath(cfg.readonly_files_dir).parent_path().parent_path(),
             };
             std::filesystem::path first_apk;
             std::filesystem::path rr3_apk;
@@ -164,9 +194,9 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
                 for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
                     if (ec) break;
                     if (!entry.is_regular_file(ec)) continue;
-                    std::string ext = ToLower(entry.path().extension().string());
+                    std::string ext = ToLower(PathToUtf8(entry.path().extension()));
                     if (ext != ".apk") continue;
-                    std::string name = ToLower(entry.path().filename().string());
+                    std::string name = ToLower(PathToUtf8(entry.path().filename()));
                     if (name.find("rr3") != std::string::npos ||
                         name.find("r3_row") != std::string::npos ||
                         name.find("realracing") != std::string::npos) {
@@ -180,9 +210,9 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
                 if (!rr3_apk.empty()) break;
             }
             if (!rr3_apk.empty()) {
-                cfg.apk_path = rr3_apk.string();
+                cfg.apk_path = PathToUtf8(rr3_apk);
             } else if (!first_apk.empty()) {
-                cfg.apk_path = first_apk.string();
+                cfg.apk_path = PathToUtf8(first_apk);
             }
         }
     }
@@ -329,17 +359,13 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
     std::string legacy_handbrake;
     auto parse_opt_key = [](const std::string& v) -> std::string {
         std::string low = ToLower(Trim(v));
-        if (low.empty() || low == "none" || low == "unbound" || low == "-") return {};
+        if (low.empty() || low == "none" || low == "unbound") return {};
         return v;
     };
     std::string line;
     while (std::getline(in, line)) {
-        auto hash = line.find_first_of("#;");
-        if (hash != std::string::npos) {
-            line.erase(hash);
-        }
         line = Trim(line);
-        if (line.empty() || line.front() == '[') {
+        if (line.empty() || line.front() == '#' || line.front() == ';' || line.front() == '[') {
             continue;
         }
         auto eq = line.find('=');

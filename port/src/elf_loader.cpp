@@ -258,9 +258,13 @@ void ElfLoader::RegisterHostData(const std::string& name, void* host_ptr) {
 }
 
 LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
+    auto p_utf8 = [](const std::filesystem::path& p) {
+        const auto u8 = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    };
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in.is_open()) {
-        std::fprintf(stderr, "[ELF] Failed to open %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Failed to open %s\n", p_utf8(path).c_str());
         return nullptr;
     }
     const auto file_size = static_cast<size_t>(in.tellg());
@@ -270,7 +274,7 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     in.close();
 
     if (file_size < sizeof(Elf32Ehdr) || std::memcmp(file_data.data(), "\x7f""ELF", 4) != 0) {
-        std::fprintf(stderr, "[ELF] Invalid ELF header: %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Invalid ELF header: %s\n", p_utf8(path).c_str());
         return nullptr;
     }
 
@@ -278,20 +282,20 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     if (ei_class == 1) {
         // ---- ARMv7 ELF32 ----
         if (!cpu_.IsArm32()) {
-            std::fprintf(stderr, "[ELF] ELF32 module %s loaded into Arm64 CpuRuntime\n", path.string().c_str());
+            std::fprintf(stderr, "[ELF] ELF32 module %s loaded into Arm64 CpuRuntime\n", p_utf8(path).c_str());
             return nullptr;
         }
         Elf32Ehdr ehdr{};
         std::memcpy(&ehdr, file_data.data(), sizeof(ehdr));
         if (ehdr.e_machine != EM_ARM) {
-            std::fprintf(stderr, "[ELF] Not an ARM32 ELF32 (e_machine=%u): %s\n", ehdr.e_machine, path.string().c_str());
+            std::fprintf(stderr, "[ELF] Not an ARM32 ELF32 (e_machine=%u): %s\n", ehdr.e_machine, p_utf8(path).c_str());
             return nullptr;
         }
 
         LoadedModule mod;
         mod.is_elf32 = true;
         mod.path = path;
-        mod.name = path.filename().string();
+        mod.name = p_utf8(path.filename());
         mod.sha256_hex = ComputeFileSha256(path);
         mod.phnum = ehdr.e_phnum;
         mod.phentsize = ehdr.e_phentsize;
@@ -461,18 +465,18 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     Elf64Ehdr ehdr{};
     std::memcpy(&ehdr, file_data.data(), sizeof(ehdr));
     if (ehdr.e_ident[4] != 2 || ehdr.e_machine != EM_AARCH64) {
-        std::fprintf(stderr, "[ELF] Not an AArch64 ELF64: %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Not an AArch64 ELF64: %s\n", p_utf8(path).c_str());
         return nullptr;
     }
     if (cpu_.IsArm32()) {
-        std::fprintf(stderr, "[ELF] ELF64 module %s loaded into Arm32 CpuRuntime\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] ELF64 module %s loaded into Arm32 CpuRuntime\n", p_utf8(path).c_str());
         return nullptr;
     }
 
     LoadedModule mod;
     mod.is_elf32 = false;
     mod.path = path;
-    mod.name = path.filename().string();
+    mod.name = p_utf8(path.filename());
     mod.sha256_hex = ComputeFileSha256(path);
     mod.phnum = ehdr.e_phnum;
     mod.phentsize = ehdr.e_phentsize;

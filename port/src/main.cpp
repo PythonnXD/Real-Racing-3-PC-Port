@@ -70,13 +70,13 @@ void HandleFatalCrash(uint32_t ex_code, uint64_t ex_addr, const std::string& msg
         std::filesystem::path dmp_path = txt_path;
         dmp_path.replace_extension(".dmp");
         if (WriteCrashMinidumpFile(dmp_path, ep_ptr)) {
-            ctx.minidump_name = dmp_path.filename().string();
+            ctx.minidump_name = PathToUtf8(dmp_path.filename());
             std::ofstream append(txt_path, std::ios::binary | std::ios::app);
             if (append.is_open()) {
                 append << "Minidump       : " << ctx.minidump_name << "\n";
             }
         }
-        std::fprintf(stderr, "[RR3] Crash report saved to %s\n", txt_path.string().c_str());
+        std::fprintf(stderr, "[RR3] Crash report saved to %s\n", PathToUtf8(txt_path).c_str());
         std::fflush(stderr);
 
         if (g_crash_dialog_allowed.load(std::memory_order_acquire)) {
@@ -191,7 +191,7 @@ private:
             }
             const bool ok = SaveRgbaPng(job.path, job.rgba.data(), job.w, job.h);
             std::fprintf(stdout, "[RR3] Screenshot (%dx%d) -> %s (%s)\n",
-                         job.w, job.h, job.path.string().c_str(), ok ? "OK" : "FAILED");
+                         job.w, job.h, PathToUtf8(job.path).c_str(), ok ? "OK" : "FAILED");
         }
     }
 
@@ -656,9 +656,13 @@ int main(int argc, char** argv) {
 
     // Core subsystems
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
+    const std::filesystem::path apk_fs = Utf8ToPath(cfg.apk_path);
+    const std::filesystem::path ro_fs = Utf8ToPath(cfg.readonly_files_dir);
+    const std::filesystem::path ud_fs = Utf8ToPath(cfg.userdata_dir);
+    const std::filesystem::path bin_dir = Utf8ToPath(cfg.work_bins_dir);
     {
         std::string dep_st;
-        EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+        EnsureDepotOverlayConsistent(ro_fs, ud_fs, dep_st);
         if (!dep_st.empty()) {
             std::fprintf(stdout, "[RR3] %s\n", dep_st.c_str());
         }
@@ -666,14 +670,14 @@ int main(int argc, char** argv) {
     // Ensure Android APK res/ (shaders, asset lists, core gui) exists in readonly or userdata overlay
     {
         std::string apk_res_status;
-        if (!EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, apk_res_status)) {
+        if (!EnsureApkResExtracted(apk_fs, ro_fs, ud_fs, apk_res_status)) {
             std::fprintf(stderr, "[RR3] Warning: %s\n", apk_res_status.c_str());
         } else if (apk_res_status.rfind("Unpacked ", 0) == 0) {
             std::fprintf(stdout, "[RR3] %s\n", apk_res_status.c_str());
         }
     }
 
-    const DepotProfile depot_profile = DetectDepotProfile(cfg.readonly_files_dir, cfg.userdata_dir);
+    const DepotProfile depot_profile = DetectDepotProfile(ro_fs, ud_fs);
     std::fprintf(stdout,
                  "[RR3] Depot profile: gpu=%s (atc=%zu etc=%zu dxt=%zu pvrtc=%zu) | gui=%s (2048=%zu 960=%zu 480=%zu) | apk_res=%s | cache_build=%s\n",
                  DepotGpuFormatToString(depot_profile.gpu_format),
@@ -687,21 +691,20 @@ int main(int argc, char** argv) {
         renderer_override = DepotGpuDefaultRenderer(depot_profile.gpu_format);
     }
 
-    const std::filesystem::path bin_dir(cfg.work_bins_dir);
     GuestArch guest_arch = GuestArch::Arm64;
     if (!ElfLoader::DetectElfArch(bin_dir / "libRealRacing3.so", guest_arch)) {
         std::fprintf(stderr, "[RR3] Failed to detect ELF architecture of %s\n",
-                     (bin_dir / "libRealRacing3.so").string().c_str());
+                     PathToUtf8(bin_dir / "libRealRacing3.so").c_str());
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
 
     LayeredVfs vfs;
-    vfs.Initialize(cfg.readonly_files_dir, cfg.userdata_dir, guest_arch == GuestArch::Arm32);
+    vfs.Initialize(ro_fs, ud_fs, guest_arch == GuestArch::Arm32);
     {
         std::string bak_st;
-        if (CreateRollingSaveBackup(cfg.userdata_dir, 5, bak_st) && !bak_st.empty()) {
+        if (CreateRollingSaveBackup(ud_fs, 5, bak_st) && !bak_st.empty()) {
             std::fprintf(stdout, "[RR3] %s\n", bak_st.c_str());
         }
     }
@@ -709,8 +712,8 @@ int main(int argc, char** argv) {
     if (depot_profile.gui_tier != DepotGuiTier::Auto) {
         vfs.SetPreferredGuiTier(DepotGuiTierToDirName(depot_profile.gui_tier));
     }
-    if (!cfg.apk_path.empty()) {
-        vfs.SetApkPath(cfg.apk_path);
+    if (!apk_fs.empty()) {
+        vfs.SetApkPath(apk_fs);
     }
 
     CpuRuntime cpu(guest_arch);

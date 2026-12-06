@@ -2918,9 +2918,12 @@ void BionicRuntime::RegisterAll() {
         for (const auto& dir : dirs) {
             std::error_code ec;
             for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-                std::string nm = entry.path().filename().string();
+                if (ec) break;
+                const auto u8 = entry.path().filename().u8string();
+                std::string nm(reinterpret_cast<const char*>(u8.data()), u8.size());
                 if (seen.find(nm) == seen.end()) {
-                    seen[nm] = entry.is_directory() ? 4 : 8;
+                    std::error_code dec;
+                    seen[nm] = entry.is_directory(dec) ? 4 : 8;
                 }
             }
         }

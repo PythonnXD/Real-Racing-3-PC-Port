@@ -879,6 +879,9 @@ void TestConfigQualityVerboseAndDistTools() {
         CHECK(IsTrustedGithubUrl("https://objects.githubusercontent.com/github-production-release-asset/foo.zip"));
         CHECK(!IsTrustedGithubUrl("http://github.com/foo.zip"));
         CHECK(!IsTrustedGithubUrl("https://evil-github.com.attacker.test/foo.zip"));
+        CHECK(!IsTrustedGithubUrl("https://evil.com?.github.com/foo.zip"));
+        CHECK(!IsTrustedGithubUrl("https://evil.com#.github.com/foo.zip"));
+        CHECK(!IsTrustedGithubUrl("https://github.com@evil.com/foo.zip"));
 
         const std::string sample_json = R"({
             "tag_name": "v1.2.0",
@@ -886,7 +889,7 @@ void TestConfigQualityVerboseAndDistTools() {
             "draft": false,
             "prerelease": false,
             "html_url": "https://github.com/PythonnXD/Real-Racing-3-PC-Port/releases/tag/v1.2.0",
-            "body": "Line 1\r\n- Fix A\r\n- Fix \"B\"",
+            "body": "Line 1\r\n- Fix A\r\n- Fix \"B\" \uD83D\uDE80",
             "assets": [
                 {"name": "checksums.txt", "size": 128, "browser_download_url": "https://github.com/PythonnXD/Real-Racing-3-PC-Port/releases/download/v1.2.0/checksums.txt"},
                 {"name": "RealRacing3-PC-Port.zip", "size": 7458423, "browser_download_url": "https://github.com/PythonnXD/Real-Racing-3-PC-Port/releases/download/v1.2.0/RealRacing3-PC-Port.zip"}
@@ -896,6 +899,8 @@ void TestConfigQualityVerboseAndDistTools() {
         CHECK(rel.ok && rel.update_available);
         CHECK(rel.latest_version == "1.2.0" && rel.asset_name == "RealRacing3-PC-Port.zip" && rel.asset_size == 7458423);
         CHECK(rel.release_notes.find("Fix \"B\"") != std::string::npos);
+        // UTF-16 surrogate pair \uD83D\uDE80 must decode to valid 4-byte UTF-8 U+1F680 (F0 9F 9A 80).
+        CHECK(rel.release_notes.find("\xF0\x9F\x9A\x80") != std::string::npos);
 
         ReleaseInfo same = ParseLatestReleaseJson(sample_json, "1.2.0");
         CHECK(same.ok && !same.update_available);
@@ -913,6 +918,52 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(fs::is_regular_file(stage / "rr3_pc.exe", ec));
             CHECK(fs::is_regular_file(stage / "SDL2.dll", ec));
             CHECK(!fs::exists(stage / "rr3_pc.ini", ec)); // user's existing INI must NOT be overwritten!
+        }
+
+        // UTF-8 path roundtrip (Latin, Cyrillic, CJK), INI '#' / ';' / '-' preservation,
+        // version folders with spaces, online_mode isolation, and single-file self-import safety.
+        {
+            const fs::path uni_dir = tmp / L"Jos\u00E9_\u0418\u0432\u0430\u043D_\u6E38\u620F #2";
+            fs::create_directories(uni_dir, ec);
+            const std::string uni_u8 = PathToUtf8(uni_dir);
+            CHECK(!uni_u8.empty());
+            CHECK(Utf8ToPath(uni_u8) == uni_dir);
+
+            PcConfig sc;
+            sc.apk_path = PathToUtf8(uni_dir / "RR3 #2.apk");
+            sc.key_camera = ";";
+            sc.key_camera_2 = "-";
+            const fs::path sini = uni_dir / "special.ini";
+            CHECK(SaveConfig(sini, sc));
+            PcConfig sc2 = LoadConfig(sini);
+            CHECK(sc2.apk_path == sc.apk_path);
+            CHECK(sc2.key_camera == ";");
+            CHECK(sc2.key_camera_2 == "-");
+
+            // Version folder with space in name must load and delete without mismatching sanitized ID.
+            const fs::path sp_base = tmp / "space_ver_base";
+            const fs::path sp_dir = sp_base / "versions" / "RR3 14.0.1";
+            fs::create_directories(sp_dir / "userdata", ec);
+            {
+                std::ofstream pf(sp_dir / "profile.ini");
+                pf << "apk_path=C:\\test.apk\nreadonly_files_dir=C:\\data\n";
+            }
+            PcConfig sp_cfg;
+            sp_cfg.online_mode = true; // must reset to false when profile.ini omits online_mode
+            CHECK(LoadVersionProfileMeta(sp_base, "RR3 14.0.1", sp_cfg));
+            CHECK(sp_cfg.active_version == "RR3 14.0.1");
+            CHECK(!sp_cfg.online_mode);
+            std::string del_st;
+            CHECK(DeleteVersionProfile(sp_base, "RR3 14.0.1", {}, del_st));
+            CHECK(!fs::exists(sp_dir, ec));
+
+            // Single-file self-import from inside userdata/doc must succeed without self-copy error.
+            const fs::path self_ud = tmp / "self_import_ud";
+            fs::create_directories(self_ud / "doc", ec);
+            const fs::path self_save = self_ud / "doc" / "character.2.dat";
+            { std::ofstream sf(self_save, std::ios::binary); sf << "SAVE_DATA"; }
+            std::string imp_st;
+            CHECK(ImportUserData(self_save, self_ud, imp_st));
         }
 
         // Config round-trip for updater & online_mode flags

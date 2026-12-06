@@ -571,24 +571,39 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
 std::string VkToSdlKeyName(WPARAM vk, LPARAM lparam) {
     if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
     if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return "Keypad " + std::to_string(vk - VK_NUMPAD0);
+    }
     switch (vk) {
-        case VK_SPACE:   return "Space";
-        case VK_RETURN:  return "Return";
-        case VK_ESCAPE:  return "Escape";
-        case VK_TAB:     return "Tab";
-        case VK_BACK:    return "Backspace";
-        case VK_DELETE:  return "Delete";
-        case VK_UP:      return "Up";
-        case VK_DOWN:    return "Down";
-        case VK_LEFT:    return "Left";
-        case VK_RIGHT:   return "Right";
-        case VK_SHIFT:   return ((MapVirtualKeyW((lparam >> 16) & 0xFF, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT) ? "Right Shift" : "Left Shift");
-        case VK_CONTROL: return ((lparam & (1 << 24)) ? "Right Ctrl" : "Left Ctrl");
-        case VK_MENU:    return ((lparam & (1 << 24)) ? "Right Alt" : "Left Alt");
+        case VK_SPACE:    return "Space";
+        case VK_RETURN:   return (lparam & (1 << 24)) ? "Keypad Enter" : "Return";
+        case VK_ESCAPE:   return "Escape";
+        case VK_TAB:      return "Tab";
+        case VK_BACK:     return "Backspace";
+        case VK_DELETE:   return "Delete";
+        case VK_INSERT:   return "Insert";
+        case VK_HOME:     return "Home";
+        case VK_END:      return "End";
+        case VK_PRIOR:    return "PageUp";
+        case VK_NEXT:     return "PageDown";
+        case VK_CAPITAL:  return "CapsLock";
+        case VK_MULTIPLY: return "Keypad *";
+        case VK_ADD:      return "Keypad +";
+        case VK_SUBTRACT: return "Keypad -";
+        case VK_DECIMAL:  return "Keypad .";
+        case VK_DIVIDE:   return "Keypad /";
+        case VK_UP:       return "Up";
+        case VK_DOWN:     return "Down";
+        case VK_LEFT:     return "Left";
+        case VK_RIGHT:    return "Right";
+        case VK_SHIFT:    return ((MapVirtualKeyW((lparam >> 16) & 0xFF, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT) ? "Right Shift" : "Left Shift");
+        case VK_CONTROL:  return ((lparam & (1 << 24)) ? "Right Ctrl" : "Left Ctrl");
+        case VK_MENU:     return ((lparam & (1 << 24)) ? "Right Alt" : "Left Alt");
         case VK_OEM_COMMA:  return ",";
         case VK_OEM_PERIOD: return ".";
         case VK_OEM_MINUS:  return "-";
         case VK_OEM_PLUS:   return "=";
+        case VK_OEM_3:      return "`";
         case VK_OEM_4:      return "[";
         case VK_OEM_6:      return "]";
         case VK_OEM_1:      return ";";
@@ -652,6 +667,38 @@ bool PickSaveFilesDialog(HWND owner, const wchar_t* title, const wchar_t* filter
 
 bool SaveFileDialog(HWND owner, const wchar_t* title, const wchar_t* filter,
                     const wchar_t* default_name, std::filesystem::path& out_path) {
+    IFileSaveDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        if (title) dlg->SetTitle(title);
+        static const COMDLG_FILTERSPEC kSaveFilters[] = {
+            {L"RR3 Save File (*.dat)", L"*.dat"},
+            {L"Full Save Backup (*.zip)", L"*.zip"},
+        };
+        dlg->SetFileTypes(2, kSaveFilters);
+        dlg->SetFileTypeIndex(1);
+        dlg->SetDefaultExtension(L"dat");
+        if (default_name) dlg->SetFileName(default_name);
+        bool ok = false;
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out_path = path;
+                    CoTaskMemFree(path);
+                    ok = true;
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return ok;
+    }
+
     wchar_t buf[32768]{};
     if (default_name) wcscpy_s(buf, default_name);
     OPENFILENAMEW ofn{};
@@ -664,8 +711,10 @@ bool SaveFileDialog(HWND owner, const wchar_t* title, const wchar_t* filter,
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return false;
     out_path = buf;
-    if (!out_path.has_extension()) {
-        out_path += (ofn.nFilterIndex == 2) ? L".zip" : L".dat";
+    if (ofn.nFilterIndex == 2 && _wcsicmp(out_path.extension().c_str(), L".zip") != 0) {
+        out_path.replace_extension(L".zip");
+    } else if (!out_path.has_extension()) {
+        out_path += L".dat";
     }
     return true;
 }
@@ -779,50 +828,52 @@ struct PopupState {
                 HBITMAP mbm = CreateCompatibleBitmap(hdc, cw, ch);
                 HGDIOBJ old = SelectObject(mdc, mbm);
 
-                Gdiplus::Graphics g(mdc);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+                {
+                    Gdiplus::Graphics g(mdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::SolidBrush br_bg(ToGdip(st->pal.popup_bg));
-                g.FillRectangle(&br_bg, 0, 0, cw, ch);
-                Gdiplus::Pen pen_bd(ToGdip(st->pal.border_col, st->pal.alt ? 150 : 36), 1.0f);
-                g.DrawRectangle(&pen_bd, 0.5f, 0.5f, static_cast<float>(cw) - 1.0f, static_cast<float>(ch) - 1.0f);
+                    Gdiplus::SolidBrush br_bg(ToGdip(st->pal.popup_bg));
+                    g.FillRectangle(&br_bg, 0, 0, cw, ch);
+                    Gdiplus::Pen pen_bd(ToGdip(st->pal.border_col, st->pal.alt ? 150 : 36), 1.0f);
+                    g.DrawRectangle(&pen_bd, 0.5f, 0.5f, static_cast<float>(cw) - 1.0f, static_cast<float>(ch) - 1.0f);
 
-                Gdiplus::FontFamily ff(L"Segoe UI");
-                Gdiplus::Font font(&ff, st->Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                Gdiplus::StringFormat sf;
-                sf.SetAlignment(Gdiplus::StringAlignmentNear);
-                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    Gdiplus::FontFamily ff(L"Segoe UI");
+                    Gdiplus::Font font(&ff, st->Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::StringFormat sf;
+                    sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-                int pad = st->S(4);
-                int row_h = st->S(30);
-                for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
-                    int y = pad + i * row_h;
-                    if (i == st->hovered) {
-                        Gdiplus::SolidBrush br_h(ToGdip(st->pal.popup_hov));
-                        FillRoundRect(g, static_cast<float>(pad), static_cast<float>(y),
-                                      static_cast<float>(cw - pad * 2), static_cast<float>(row_h),
-                                      st->Sf(6.0f), br_h);
+                    int pad = st->S(4);
+                    int row_h = st->S(30);
+                    for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
+                        int y = pad + i * row_h;
+                        if (i == st->hovered) {
+                            Gdiplus::SolidBrush br_h(ToGdip(st->pal.popup_hov));
+                            FillRoundRect(g, static_cast<float>(pad), static_cast<float>(y),
+                                          static_cast<float>(cw - pad * 2), static_cast<float>(row_h),
+                                          st->Sf(6.0f), br_h);
+                        }
+                        if (i == st->selected) {
+                            COLORREF ck_col = (st->pal.alt && i == st->hovered) ? RGB(255, 255, 255) : st->pal.accent;
+                            Gdiplus::Pen ck(ToGdip(ck_col), 1.7f * st->dpi / 96.0f);
+                            ck.SetStartCap(Gdiplus::LineCapRound);
+                            ck.SetEndCap(Gdiplus::LineCapRound);
+                            ck.SetLineJoin(Gdiplus::LineJoinRound);
+                            float x0 = static_cast<float>(pad + st->S(10));
+                            float y0 = static_cast<float>(y + row_h / 2);
+                            float sc = static_cast<float>(st->dpi) / 96.0f;
+                            g.DrawLine(&ck, x0, y0, x0 + 3.0f * sc, y0 + 3.0f * sc);
+                            g.DrawLine(&ck, x0 + 3.0f * sc, y0 + 3.0f * sc, x0 + 8.5f * sc, y0 - 3.5f * sc);
+                        }
+                        COLORREF row_fg = (st->pal.alt && i == st->hovered)
+                                              ? RGB(255, 255, 255)
+                                              : (i == st->selected ? st->pal.popup_fg : st->pal.secondary);
+                        Gdiplus::SolidBrush br_t(ToGdip(row_fg));
+                        Gdiplus::RectF tr(static_cast<float>(pad + st->S(26)), static_cast<float>(y),
+                                          static_cast<float>(cw - pad * 2 - st->S(32)), static_cast<float>(row_h));
+                        g.DrawString(st->items[i].c_str(), -1, &font, tr, &sf, &br_t);
                     }
-                    if (i == st->selected) {
-                        COLORREF ck_col = (st->pal.alt && i == st->hovered) ? RGB(255, 255, 255) : st->pal.accent;
-                        Gdiplus::Pen ck(ToGdip(ck_col), 1.7f * st->dpi / 96.0f);
-                        ck.SetStartCap(Gdiplus::LineCapRound);
-                        ck.SetEndCap(Gdiplus::LineCapRound);
-                        ck.SetLineJoin(Gdiplus::LineJoinRound);
-                        float x0 = static_cast<float>(pad + st->S(10));
-                        float y0 = static_cast<float>(y + row_h / 2);
-                        float sc = static_cast<float>(st->dpi) / 96.0f;
-                        g.DrawLine(&ck, x0, y0, x0 + 3.0f * sc, y0 + 3.0f * sc);
-                        g.DrawLine(&ck, x0 + 3.0f * sc, y0 + 3.0f * sc, x0 + 8.5f * sc, y0 - 3.5f * sc);
-                    }
-                    COLORREF row_fg = (st->pal.alt && i == st->hovered)
-                                          ? RGB(255, 255, 255)
-                                          : (i == st->selected ? st->pal.popup_fg : st->pal.secondary);
-                    Gdiplus::SolidBrush br_t(ToGdip(row_fg));
-                    Gdiplus::RectF tr(static_cast<float>(pad + st->S(26)), static_cast<float>(y),
-                                      static_cast<float>(cw - pad * 2 - st->S(32)), static_cast<float>(row_h));
-                    g.DrawString(st->items[i].c_str(), -1, &font, tr, &sf, &br_t);
                 }
 
                 BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
@@ -833,9 +884,16 @@ struct PopupState {
                 return 0;
             }
             case WM_MOUSEMOVE: {
+                int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
-                int idx = (my - st->S(4)) / st->S(30);
-                if (idx < 0 || idx >= static_cast<int>(st->items.size())) idx = -1;
+                RECT rc{};
+                GetClientRect(h, &rc);
+                POINT pt{mx, my};
+                int idx = -1;
+                if (PtInRect(&rc, pt) && my >= st->S(4)) {
+                    idx = (my - st->S(4)) / st->S(30);
+                    if (idx < 0 || idx >= static_cast<int>(st->items.size())) idx = -1;
+                }
                 if (idx != st->hovered) {
                     st->hovered = idx;
                     InvalidateRect(h, nullptr, FALSE);
@@ -934,13 +992,19 @@ int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client
     SetCapture(popup);
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (GetCapture() == popup) ReleaseCapture();
     DestroyWindow(popup);
-    return st.chosen;
+    return IsWindow(owner) ? st.chosen : -1;
 }
 
 // Modal GDI+ dialog for creating a named version folder under versions/<name>/
@@ -1027,94 +1091,96 @@ struct NewVersionPopupState {
         HGDIOBJ old = SelectObject(mdc, mbm);
         zones.clear();
 
-        Gdiplus::Graphics g(mdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
-        g.FillRectangle(&br_bg, 0, 0, cw, ch);
-
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::FontFamily ff_mono(L"Consolas");
-        Gdiplus::Font f_title(&ff, Sf(17.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-        Gdiplus::SolidBrush br_txt(ToGdip(pal.text));
-        Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
-        Gdiplus::SolidBrush br_err(ToGdip(pal.alt ? kAltCrimson : kColRed));
-        Gdiplus::StringFormat sf_left;
-        sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-        Gdiplus::StringFormat sf_wrap;
-        sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-        Gdiplus::StringFormat sf_center;
-        sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        g.DrawString(L"New version", -1, &f_title,
-                     Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
-        g.DrawString(L"Makes a folder in versions/ so this build keeps its own saves and game files.",
-                     -1, &f_sub,
-                     Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
-
-        // Input box shell (y=80..112)
         {
-            Gdiplus::SolidBrush br_in(ToGdip(pal.raised));
-            Gdiplus::Pen bd_in(ToGdip(pal.accent, 220), 1.0f);
-            FillRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), br_in);
-            DrawRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), bd_in);
-        }
+            Gdiplus::Graphics g(mdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        // Folder preview or validation error (y=118..136)
-        if (!error_text.empty()) {
-            g.DrawString(error_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_err);
-        } else {
-            std::string cur = ReadInput();
-            bool has_alnum = false;
-            for (unsigned char c : cur) {
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                    has_alnum = true;
-                    break;
+            Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
+            g.FillRectangle(&br_bg, 0, 0, cw, ch);
+
+            Gdiplus::FontFamily ff(L"Segoe UI");
+            Gdiplus::FontFamily ff_mono(L"Consolas");
+            Gdiplus::Font f_title(&ff, Sf(17.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+            Gdiplus::SolidBrush br_txt(ToGdip(pal.text));
+            Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
+            Gdiplus::SolidBrush br_err(ToGdip(pal.alt ? kAltCrimson : kColRed));
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            Gdiplus::StringFormat sf_wrap;
+            sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+            g.DrawString(L"New version", -1, &f_title,
+                         Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
+            g.DrawString(L"Makes a folder in versions/ so this build keeps its own saves and game files.",
+                         -1, &f_sub,
+                         Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
+
+            // Input box shell (y=80..112)
+            {
+                Gdiplus::SolidBrush br_in(ToGdip(pal.raised));
+                Gdiplus::Pen bd_in(ToGdip(pal.accent, 220), 1.0f);
+                FillRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), br_in);
+                DrawRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), bd_in);
+            }
+
+            // Folder preview or validation error (y=118..136)
+            if (!error_text.empty()) {
+                g.DrawString(error_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_err);
+            } else {
+                std::string cur = ReadInput();
+                bool has_alnum = false;
+                for (unsigned char c : cur) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                        has_alnum = true;
+                        break;
+                    }
                 }
+                std::wstring prev = has_alnum
+                                        ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
+                                        : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
+                g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
+                             Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
             }
-            std::wstring prev = has_alnum
-                                    ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
-                                    : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
-            g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
-                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
-        }
 
-        // Buttons (y=144..176)
-        auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
-            zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
-            bool hov = (hovered == b);
-            bool prs = (pressed == b);
-            COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
-                                  : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised));
-            COLORREF fg = primary ? pal.primary_fg : pal.ctrl_text;
-            Gdiplus::SolidBrush br(ToGdip(bg));
-            FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                          Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
-            if (!primary) {
-                Gdiplus::Pen bd(ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha), 1.0f);
-                DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
-            }
-            Gdiplus::SolidBrush tb(ToGdip(fg));
-            g.DrawString(txt, -1, primary ? &f_semi : &f_body,
-                         Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                                        Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
-                         &sf_center, &tb);
-        };
-        draw_btn(184, 144, 82, 32, L"Cancel", Btn::Cancel, false);
-        draw_btn(274, 144, 86, 32, L"Create", Btn::Create, true);
+            // Buttons (y=144..176)
+            auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
+                zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
+                bool hov = (hovered == b);
+                bool prs = (pressed == b);
+                COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
+                                      : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised));
+                COLORREF fg = primary ? pal.primary_fg : pal.ctrl_text;
+                Gdiplus::SolidBrush br(ToGdip(bg));
+                FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
+                if (!primary) {
+                    Gdiplus::Pen bd(ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha), 1.0f);
+                    DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                  Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+                }
+                Gdiplus::SolidBrush tb(ToGdip(fg));
+                g.DrawString(txt, -1, primary ? &f_semi : &f_body,
+                             Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                            Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
+                             &sf_center, &tb);
+            };
+            draw_btn(184, 144, 82, 32, L"Cancel", Btn::Cancel, false);
+            draw_btn(274, 144, 86, 32, L"Create", Btn::Create, true);
+        }
 
         BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
         SelectObject(mdc, old);
@@ -1270,7 +1336,13 @@ bool ShowNewVersionPopup(HWND owner, HINSTANCE hinst, UINT dpi, const ThemePalet
     if (st.ed_name) SetFocus(st.ed_name);
 
     MSG msg{};
-    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.closed) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_RETURN) {
                 st.TryAccept();
@@ -1319,6 +1391,7 @@ struct UpdatePopupState {
     bool closed = false;
 
     std::atomic<bool> cancel_flag{false};
+    std::atomic<bool> helper_launched{false};
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::thread worker;
 
@@ -1394,8 +1467,10 @@ struct UpdatePopupState {
                     }
                 },
                 &cancel_flag, err);
-            if (!ok) {
-                post_done(false, Utf8ToWide(err));
+            if (!ok || cancel_flag.load(std::memory_order_acquire)) {
+                std::error_code ec;
+                std::filesystem::remove(zip_path, ec);
+                post_done(false, Utf8ToWide(ok ? "Update cancelled." : err));
                 return;
             }
 
@@ -1403,7 +1478,16 @@ struct UpdatePopupState {
             if (!ExtractUpdateZipToStaging(zip_path, staging_dir, install_dir, err)) {
                 std::error_code ec;
                 std::filesystem::remove(zip_path, ec);
+                std::filesystem::remove_all(staging_dir, ec);
                 post_done(false, Utf8ToWide(err));
+                return;
+            }
+
+            if (cancel_flag.load(std::memory_order_acquire)) {
+                std::error_code ec;
+                std::filesystem::remove(zip_path, ec);
+                std::filesystem::remove_all(staging_dir, ec);
+                post_done(false, L"Update cancelled.");
                 return;
             }
 
@@ -1412,6 +1496,7 @@ struct UpdatePopupState {
                 post_done(false, Utf8ToWide(err));
                 return;
             }
+            helper_launched.store(true, std::memory_order_release);
             post_done(true, L"Installing update...");
         });
     }
@@ -1436,119 +1521,121 @@ struct UpdatePopupState {
         HGDIOBJ old = SelectObject(mdc, mbm);
         zones.clear();
 
-        Gdiplus::Graphics g(mdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        Gdiplus::SolidBrush br_bg(ToGdip(kColBg));
-        g.FillRectangle(&br_bg, 0, 0, cw, ch);
-
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::FontFamily ff_mono(L"Consolas");
-        Gdiplus::Font f_title(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
-        Gdiplus::SolidBrush br_txt(ToGdip(kColText));
-        Gdiplus::SolidBrush br_sec(ToGdip(kColSecondary));
-        Gdiplus::SolidBrush br_mut(ToGdip(kColMuted));
-        Gdiplus::StringFormat sf_left;
-        sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::StringFormat sf_center;
-        sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        // Header + Version Pill
-        g.DrawString(L"Update available", -1, &f_title,
-                     Gdiplus::RectF(Sf(22.0f), Sf(16.0f), Sf(240.0f), Sf(28.0f)), &sf_left, &br_txt);
-
-        std::wstring pill_txt = L"v" + Utf8ToWide(rel.current_version) + L"  ->  v" + Utf8ToWide(rel.latest_version);
         {
-            float px = Sf(290.0f), py = Sf(18.0f), pw = Sf(148.0f), ph = Sf(24.0f);
-            Gdiplus::SolidBrush pbg(Gdiplus::Color(44, 47, 129, 247));
-            Gdiplus::Pen pbd(Gdiplus::Color(110, 47, 129, 247), 1.0f);
-            FillRoundRect(g, px, py, pw, ph, Sf(12.0f), pbg);
-            DrawRoundRect(g, px, py, pw, ph, Sf(12.0f), pbd);
-            Gdiplus::SolidBrush ptxt(ToGdip(RGB(130, 184, 255)));
-            g.DrawString(pill_txt.c_str(), -1, &f_mono, Gdiplus::RectF(px, py, pw, ph), &sf_center, &ptxt);
-        }
+            Gdiplus::Graphics g(mdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        std::wstring sub = Utf8ToWide(rel.release_name);
-        if (rel.asset_size > 0) sub += L"  ·  " + FormatBytes(rel.asset_size);
-        g.DrawString(sub.c_str(), -1, &f_sub,
-                     Gdiplus::RectF(Sf(22.0f), Sf(46.0f), Sf(416.0f), Sf(20.0f)), &sf_left, &br_sec);
+            Gdiplus::SolidBrush br_bg(ToGdip(kColBg));
+            g.FillRectangle(&br_bg, 0, 0, cw, ch);
 
-        // Release notes card (y=76..252)
-        {
-            Gdiplus::SolidBrush cbg(ToGdip(kColCard));
-            Gdiplus::Pen cbd(Gdiplus::Color(22, 255, 255, 255), 1.0f);
-            FillRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbg);
-            DrawRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbd);
+            Gdiplus::FontFamily ff(L"Segoe UI");
+            Gdiplus::FontFamily ff_mono(L"Consolas");
+            Gdiplus::Font f_title(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-            std::wstring notes = rel.release_notes.empty()
-                                     ? L"A new update is ready to install.\nYour saves, settings, and Android files won't be touched."
-                                     : Utf8ToWide(rel.release_notes);
-            Gdiplus::StringFormat sf_wrap;
-            sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
-            sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            sf_wrap.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
-            sf_wrap.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
-            g.DrawString(notes.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(36.0f), Sf(88.0f), Sf(388.0f), Sf(150.0f)), &sf_wrap, &br_sec);
-        }
+            Gdiplus::SolidBrush br_txt(ToGdip(kColText));
+            Gdiplus::SolidBrush br_sec(ToGdip(kColSecondary));
+            Gdiplus::SolidBrush br_mut(ToGdip(kColMuted));
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-        // Progress / Status row (y=262..294)
-        if (phase == Phase::Downloading || phase == Phase::Extracting) {
-            g.DrawString(status_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(260.0f), Sf(416.0f), Sf(18.0f)), &sf_left, &br_txt);
-            Gdiplus::SolidBrush trk(ToGdip(kColRaised));
-            FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f), Sf(6.0f), Sf(3.0f), trk);
-            float frac = (phase == Phase::Extracting) ? 1.0f : std::clamp(progress_pct / 100.0f, 0.04f, 1.0f);
-            Gdiplus::SolidBrush fill(ToGdip(phase == Phase::Extracting ? kColGreen : kColAccent));
-            FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f * frac), Sf(6.0f), Sf(3.0f), fill);
-        } else if (phase == Phase::Error) {
-            Gdiplus::SolidBrush br_err(ToGdip(kColRed));
-            g.DrawString(status_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(416.0f), Sf(24.0f)), &sf_left, &br_err);
-        } else if (!rel.html_url.empty()) {
-            zones.push_back({{S(22), S(264), S(220), S(288)}, Btn::ReleaseLink});
-            Gdiplus::SolidBrush br_lnk(ToGdip(hovered == Btn::ReleaseLink ? kColAccentHov : kColAccent));
-            g.DrawString(L"Open release on GitHub", -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(220.0f), Sf(24.0f)), &sf_left, &br_lnk);
-        }
+            // Header + Version Pill
+            g.DrawString(L"Update available", -1, &f_title,
+                         Gdiplus::RectF(Sf(22.0f), Sf(16.0f), Sf(240.0f), Sf(28.0f)), &sf_left, &br_txt);
 
-        // Bottom action buttons (y=304..338)
-        auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
-            zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
-            bool hov = (hovered == b);
-            bool prs = (pressed == b);
-            COLORREF bg = primary ? (prs ? RGB(214, 214, 218) : (hov ? RGB(252, 252, 253) : RGB(237, 237, 239)))
-                                  : (prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised));
-            COLORREF fg = primary ? RGB(17, 17, 19) : kColText;
-            Gdiplus::SolidBrush br(ToGdip(bg));
-            FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                          Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
-            if (!primary) {
-                Gdiplus::Pen bd(Gdiplus::Color(hov ? 38 : 22, 255, 255, 255), 1.0f);
-                DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+            std::wstring pill_txt = L"v" + Utf8ToWide(rel.current_version) + L"  ->  v" + Utf8ToWide(rel.latest_version);
+            {
+                float px = Sf(290.0f), py = Sf(18.0f), pw = Sf(148.0f), ph = Sf(24.0f);
+                Gdiplus::SolidBrush pbg(Gdiplus::Color(44, 47, 129, 247));
+                Gdiplus::Pen pbd(Gdiplus::Color(110, 47, 129, 247), 1.0f);
+                FillRoundRect(g, px, py, pw, ph, Sf(12.0f), pbg);
+                DrawRoundRect(g, px, py, pw, ph, Sf(12.0f), pbd);
+                Gdiplus::SolidBrush ptxt(ToGdip(RGB(130, 184, 255)));
+                g.DrawString(pill_txt.c_str(), -1, &f_mono, Gdiplus::RectF(px, py, pw, ph), &sf_center, &ptxt);
             }
-            Gdiplus::SolidBrush tb(ToGdip(fg));
-            g.DrawString(txt, -1, primary ? &f_semi : &f_body,
-                         Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                                        Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
-                         &sf_center, &tb);
-        };
 
-        if (phase == Phase::Downloading || phase == Phase::Extracting) {
-            draw_btn(342, 304, 96, 34, L"Cancel", Btn::Cancel, false);
-        } else {
-            draw_btn(22, 304, 106, 34, L"Skip version", Btn::Skip, false);
-            draw_btn(232, 304, 78, 34, L"Later", Btn::Later, false);
-            draw_btn(318, 304, 120, 34, phase == Phase::Error ? L"Retry" : L"Update now", Btn::UpdateNow, true);
+            std::wstring sub = Utf8ToWide(rel.release_name);
+            if (rel.asset_size > 0) sub += L"  ·  " + FormatBytes(rel.asset_size);
+            g.DrawString(sub.c_str(), -1, &f_sub,
+                         Gdiplus::RectF(Sf(22.0f), Sf(46.0f), Sf(416.0f), Sf(20.0f)), &sf_left, &br_sec);
+
+            // Release notes card (y=76..252)
+            {
+                Gdiplus::SolidBrush cbg(ToGdip(kColCard));
+                Gdiplus::Pen cbd(Gdiplus::Color(22, 255, 255, 255), 1.0f);
+                FillRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbg);
+                DrawRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbd);
+
+                std::wstring notes = rel.release_notes.empty()
+                                         ? L"A new update is ready to install.\nYour saves, settings, and Android files won't be touched."
+                                         : Utf8ToWide(rel.release_notes);
+                Gdiplus::StringFormat sf_wrap;
+                sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
+                sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
+                sf_wrap.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+                sf_wrap.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
+                g.DrawString(notes.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(36.0f), Sf(88.0f), Sf(388.0f), Sf(150.0f)), &sf_wrap, &br_sec);
+            }
+
+            // Progress / Status row (y=262..294)
+            if (phase == Phase::Downloading || phase == Phase::Extracting) {
+                g.DrawString(status_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(260.0f), Sf(416.0f), Sf(18.0f)), &sf_left, &br_txt);
+                Gdiplus::SolidBrush trk(ToGdip(kColRaised));
+                FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f), Sf(6.0f), Sf(3.0f), trk);
+                float frac = (phase == Phase::Extracting) ? 1.0f : std::clamp(progress_pct / 100.0f, 0.04f, 1.0f);
+                Gdiplus::SolidBrush fill(ToGdip(phase == Phase::Extracting ? kColGreen : kColAccent));
+                FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f * frac), Sf(6.0f), Sf(3.0f), fill);
+            } else if (phase == Phase::Error) {
+                Gdiplus::SolidBrush br_err(ToGdip(kColRed));
+                g.DrawString(status_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(416.0f), Sf(24.0f)), &sf_left, &br_err);
+            } else if (!rel.html_url.empty()) {
+                zones.push_back({{S(22), S(264), S(220), S(288)}, Btn::ReleaseLink});
+                Gdiplus::SolidBrush br_lnk(ToGdip(hovered == Btn::ReleaseLink ? kColAccentHov : kColAccent));
+                g.DrawString(L"Open release on GitHub", -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(220.0f), Sf(24.0f)), &sf_left, &br_lnk);
+            }
+
+            // Bottom action buttons (y=304..338)
+            auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
+                zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
+                bool hov = (hovered == b);
+                bool prs = (pressed == b);
+                COLORREF bg = primary ? (prs ? RGB(214, 214, 218) : (hov ? RGB(252, 252, 253) : RGB(237, 237, 239)))
+                                      : (prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised));
+                COLORREF fg = primary ? RGB(17, 17, 19) : kColText;
+                Gdiplus::SolidBrush br(ToGdip(bg));
+                FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
+                if (!primary) {
+                    Gdiplus::Pen bd(Gdiplus::Color(hov ? 38 : 22, 255, 255, 255), 1.0f);
+                    DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                  Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+                }
+                Gdiplus::SolidBrush tb(ToGdip(fg));
+                g.DrawString(txt, -1, primary ? &f_semi : &f_body,
+                             Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                            Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
+                             &sf_center, &tb);
+            };
+
+            if (phase == Phase::Downloading || phase == Phase::Extracting) {
+                draw_btn(342, 304, 96, 34, L"Cancel", Btn::Cancel, false);
+            } else {
+                draw_btn(22, 304, 106, 34, L"Skip version", Btn::Skip, false);
+                draw_btn(232, 304, 78, 34, L"Later", Btn::Later, false);
+                draw_btn(318, 304, 120, 34, phase == Phase::Error ? L"Retry" : L"Update now", Btn::UpdateNow, true);
+            }
         }
 
         BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
@@ -1676,8 +1763,8 @@ struct UpdatePopupState {
                 }
                 return 0;
             case WM_CLOSE:
-                if (st->phase == Phase::Downloading) {
-                    st->cancel_flag.store(true, std::memory_order_relaxed);
+                if (st->phase == Phase::Downloading || st->phase == Phase::Extracting) {
+                    st->cancel_flag.store(true, std::memory_order_release);
                 }
                 st->closed = true;
                 return 0;
@@ -1732,14 +1819,23 @@ UpdatePopupResult ShowUpdatePopup(HWND owner, HINSTANCE hinst, UINT dpi,
     UpdateWindow(dlg);
 
     MSG msg{};
-    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.closed) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     st.alive->store(false, std::memory_order_release);
-    st.cancel_flag.store(true, std::memory_order_relaxed);
+    st.cancel_flag.store(true, std::memory_order_release);
     if (st.worker.joinable()) st.worker.join();
+    if (st.helper_launched.load(std::memory_order_acquire)) {
+        st.result = UpdatePopupResult::ApplyingUpdate;
+    }
     DestroyWindow(dlg);
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
@@ -2056,7 +2152,13 @@ public:
                 RECT cur{};
                 GetWindowRect(hwnd, &cur);
                 RECT work{};
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(mon, &mi)) {
+                    work = mi.rcWork;
+                } else {
+                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                }
                 int nx = std::clamp<int>(cur.left, work.left, std::max<int>(work.left, work.right - nw));
                 int ny = std::clamp<int>(cur.top, work.top, std::max<int>(work.top, work.bottom - nh));
                 SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2249,11 +2351,13 @@ public:
             if (cfg.active_version.empty()) {
                 const auto leg_ud = base / "userdata";
                 const auto leg_meta = leg_ud / "profile.ini";
-                if (std::filesystem::is_directory(leg_ud, ec) && !std::filesystem::exists(leg_meta, ec)) {
+                if ((std::filesystem::is_directory(leg_ud, ec) ||
+                     std::filesystem::is_directory(base / "work_bins", ec)) &&
+                    !std::filesystem::exists(leg_meta, ec)) {
                     SaveVersionProfileMeta(base, "", cfg);
                 }
             } else {
-                const auto ver_meta = base / "versions" / cfg.active_version / "profile.ini";
+                const auto ver_meta = base / "versions" / Utf8ToPath(cfg.active_version) / "profile.ini";
                 if (std::filesystem::is_regular_file(ver_meta, ec)) {
                     LoadVersionProfileMeta(base, cfg.active_version, cfg);
                 }
@@ -2274,8 +2378,8 @@ public:
             VersionProfileInfo cur;
             cur.id = cfg.active_version;
             cur.display_name = cfg.active_version.empty() ? "Default" : cfg.active_version;
-            cur.userdata_dir = cfg.userdata_dir;
-            cur.work_bins_dir = cfg.work_bins_dir;
+            cur.userdata_dir = Utf8ToPath(cfg.userdata_dir);
+            cur.work_bins_dir = Utf8ToPath(cfg.work_bins_dir);
             cur.is_legacy = cfg.active_version.empty();
             version_profiles.push_back(std::move(cur));
         }
@@ -2291,9 +2395,9 @@ public:
             VersionProfileInfo cur;
             cur.id = cfg.active_version;
             cur.display_name = cfg.active_version;
-            cur.root_dir = GetPortBaseDir() / "versions" / cfg.active_version;
-            cur.userdata_dir = cfg.userdata_dir;
-            cur.work_bins_dir = cfg.work_bins_dir;
+            cur.root_dir = GetPortBaseDir() / "versions" / Utf8ToPath(cfg.active_version);
+            cur.userdata_dir = Utf8ToPath(cfg.userdata_dir);
+            cur.work_bins_dir = Utf8ToPath(cfg.work_bins_dir);
             version_profiles.insert(version_profiles.begin(), std::move(cur));
             version_idx = 0;
         }
@@ -2362,9 +2466,8 @@ public:
                 cfg.height = (h <= 0) ? 0 : std::max(360, h);
             } catch (...) {}
         }
-        cfg.fps_cap = kFpsChoices[fps_idx].fps;
-        cfg.render_scale = kScaleChoices[scale_idx].scale;
-        cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
+        // Leave cfg.fps_cap, cfg.render_scale, and cfg.anisotropy alone here so custom INI values
+        // are preserved until the user explicitly picks a preset from their dropdowns.
 
         try { cfg.steer_ramp_rate = std::clamp(std::stof(ReadEditText(ed_ramp)), 0.5f, 20.0f); } catch (...) {}
         try { cfg.steer_return_rate = std::clamp(std::stof(ReadEditText(ed_return)), 0.5f, 30.0f); } catch (...) {}
@@ -2780,6 +2883,7 @@ public:
 
         hit_zones.clear();
 
+        {
         Gdiplus::Graphics g(mem_dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
@@ -2828,7 +2932,9 @@ public:
 
         // Sidebar title and version
         if (h_icon_large) {
-            DrawIconEx(mem_dc, S(20), S(18), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            HDC gdc = g.GetHDC();
+            DrawIconEx(gdc, S(20), S(18), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            g.ReleaseHDC(gdc);
         }
         draw_txt(72, 18, 132, 22, L"Real Racing 3", f_brand, br_text);
         std::wstring ver_sub = L"v" + Utf8ToWide(effective_version);
@@ -2968,7 +3074,10 @@ public:
             DrawToggleSwitch(g, kContentX + kContentW - 60, 202, sp_vsync.val, HitKind::ToggleVsync);
 
             draw_txt(kContentX + 16, 240, 200, 52, L"FPS limit", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, kFpsChoices[fps_idx].label, HitKind::DropFps);
+            std::wstring fps_lbl = (cfg.fps_cap == kFpsChoices[fps_idx].fps)
+                                       ? std::wstring(kFpsChoices[fps_idx].label)
+                                       : (std::to_wstring(cfg.fps_cap) + L" FPS");
+            DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, fps_lbl.c_str(), HitKind::DropFps);
 
             draw_txt(kContentX + 16, 298, 240, 20, L"Unlock menu FPS", pal.alt ? f_body_semi : f_body, br_card_txt);
             draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
@@ -3013,10 +3122,16 @@ public:
                               static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
 
                 draw_txt(kContentX + 16, 146, 240, 50, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawDropdownButton(g, f_body, kContentX + 372, 155, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
+                std::wstring scale_lbl = (std::fabs(cfg.render_scale - kScaleChoices[scale_idx].scale) < 0.01f)
+                                             ? std::wstring(kScaleChoices[scale_idx].label)
+                                             : (std::to_wstring(static_cast<int>(std::lround(cfg.render_scale * 100.0f))) + L"%");
+                DrawDropdownButton(g, f_body, kContentX + 372, 155, 140, 32, scale_lbl.c_str(), HitKind::DropScale);
 
                 draw_txt(kContentX + 16, 196, 240, 50, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawDropdownButton(g, f_body, kContentX + 372, 205, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
+                std::wstring aniso_lbl = (cfg.anisotropy == kAnisoChoices[aniso_idx].aniso)
+                                             ? std::wstring(kAnisoChoices[aniso_idx].label)
+                                             : (cfg.anisotropy <= 1 ? L"Off" : (std::to_wstring(cfg.anisotropy) + L"x"));
+                DrawDropdownButton(g, f_body, kContentX + 372, 205, 140, 32, aniso_lbl.c_str(), HitKind::DropAniso);
 
                 draw_txt(kContentX + 16, 246, 220, 50, L"Race camera FOV", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
@@ -3291,7 +3406,7 @@ public:
             draw_txt(kContentX + 200, 306, kContentW - 200, 20, cnt.c_str(), f_mono, pal.alt ? br_sec : br_mut, &sf_right);
 
             DrawGroupedContainer(g, kContentX, 330, kContentW, 124, {392});
-            std::wstring save_path = Utf8ToWide((std::filesystem::path(cfg.userdata_dir) / "doc").string());
+            std::wstring save_path = (Utf8ToPath(cfg.userdata_dir) / "doc").wstring();
             Gdiplus::StringFormat sf_path;
             sf_path.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_path.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -3328,7 +3443,9 @@ public:
             // Card 1: Project info + GitHub & Buy Me a Coffee links (y=68..194)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 126, {136});
             if (h_icon_large) {
-                DrawIconEx(mem_dc, S(kContentX + 16), S(82), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+                HDC gdc = g.GetHDC();
+                DrawIconEx(gdc, S(kContentX + 16), S(82), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+                g.ReleaseHDC(gdc);
             }
             std::wstring app_hdr = L"Real Racing 3 PC Port  v" + Utf8ToWide(effective_version);
             draw_txt(kContentX + 68, 80, kContentW - 84, 22, app_hdr.c_str(), f_brand, br_card_txt);
@@ -3392,6 +3509,7 @@ public:
             PaintSnowpile(g, cw, ch);
             PaintSnowflakes(g);
         }
+        }
 
         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bm);
@@ -3439,8 +3557,13 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& r : kResChoices) items.emplace_back(r.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, res_idx, pal);
+                if (!IsWindow(hwnd)) break;
                 if (pick >= 0 && pick != res_idx) {
                     res_idx = pick;
+                    if (!IsCustomRes()) {
+                        cfg.width = kResChoices[res_idx].w;
+                        cfg.height = kResChoices[res_idx].h;
+                    }
                     dirty = true;
                     UpdateTabVisibility();
                     SetToast(L"Unsaved changes");
@@ -3451,7 +3574,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& f : kFpsChoices) items.emplace_back(f.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, fps_idx, pal);
-                if (pick >= 0 && pick != fps_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != fps_idx || cfg.fps_cap != kFpsChoices[pick].fps)) {
                     fps_idx = pick;
                     cfg.fps_cap = kFpsChoices[fps_idx].fps;
                     dirty = true;
@@ -3463,7 +3587,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& s : kScaleChoices) items.emplace_back(s.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, scale_idx, pal);
-                if (pick >= 0 && pick != scale_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != scale_idx || std::fabs(cfg.render_scale - kScaleChoices[pick].scale) >= 0.01f)) {
                     scale_idx = pick;
                     cfg.render_scale = kScaleChoices[scale_idx].scale;
                     dirty = true;
@@ -3475,7 +3600,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& a : kAnisoChoices) items.emplace_back(a.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, aniso_idx, pal);
-                if (pick >= 0 && pick != aniso_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != aniso_idx || cfg.anisotropy != kAnisoChoices[pick].aniso)) {
                     aniso_idx = pick;
                     cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
                     dirty = true;
@@ -3490,11 +3616,15 @@ public:
                     items.push_back(Utf8ToWide(vp.display_name));
                 }
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, version_idx, pal);
+                if (!IsWindow(hwnd)) break;
                 if (pick >= 0 && pick < static_cast<int>(version_profiles.size()) && pick != version_idx) {
+                    ReadEditsToConfig();
                     const auto base = GetPortBaseDir();
                     std::error_code ec;
                     // Persist current profile settings without reading unextracted text from ed_apk.
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    if (!cfg.active_version.empty() ||
+                        std::filesystem::is_directory(base / "userdata", ec) ||
+                        std::filesystem::is_directory(base / "work_bins", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
                     LoadVersionProfileMeta(base, version_profiles[pick].id, cfg);
@@ -3510,9 +3640,13 @@ public:
             case HitKind::BtnNewVersion: {
                 std::string raw_name;
                 if (ShowNewVersionPopup(hwnd, hinst, dpi, pal, raw_name)) {
+                    if (!IsWindow(hwnd)) break;
+                    ReadEditsToConfig();
                     const auto base = GetPortBaseDir();
                     std::error_code ec;
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    if (!cfg.active_version.empty() ||
+                        std::filesystem::is_directory(base / "userdata", ec) ||
+                        std::filesystem::is_directory(base / "work_bins", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
                     std::string created_id;
@@ -3553,10 +3687,12 @@ public:
                 StartAnimTimer();
                 break;
             case HitKind::ToggleWinterTheme:
+                ReadEditsToConfig();
                 cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 ApplyThemeChrome(true);
                 SaveConfig(config_path, cfg);
+                dirty = false;
                 SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
                 StartAnimTimer();
                 break;
@@ -3621,6 +3757,7 @@ public:
                     for (const auto& c : kPadButtonChoices) items.push_back(c.label);
                     const int cur = FindPadChoiceIndex(cfg.*(kPadSlots[idx].field));
                     int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind, idx), items, cur, pal);
+                    if (!IsWindow(hwnd)) break;
                     if (pick >= 0 && pick < static_cast<int>(std::size(kPadButtonChoices)) && pick != cur) {
                         const std::string chosen = kPadButtonChoices[pick].token;
                         const std::string prev = cfg.*(kPadSlots[idx].field);
@@ -3646,6 +3783,7 @@ public:
                     int* field = (idx == 0) ? &cfg.wheel_steer_axis
                                             : ((idx == 1) ? &cfg.wheel_throttle_axis : &cfg.wheel_brake_axis);
                     int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind, idx), items, *field, pal);
+                    if (!IsWindow(hwnd)) break;
                     if (pick >= 0 && pick < 8 && pick != *field) {
                         *field = pick;
                         dirty = true;
@@ -3830,7 +3968,7 @@ public:
                     std::filesystem::path norm;
                     std::string st;
                     if (NormalizeGameDataDir(dir, norm, st)) {
-                        cfg.readonly_files_dir = norm.string();
+                        cfg.readonly_files_dir = PathToUtf8(norm);
                         SetWindowTextW(ed_data, norm.c_str());
                         SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                         data_status = CheckGameDataStatus(cfg);
@@ -3846,7 +3984,7 @@ public:
             case HitKind::BtnOpenVersionDir: {
                 std::filesystem::path dir = cfg.active_version.empty()
                                                 ? GetPortBaseDir()
-                                                : (GetPortBaseDir() / "versions" / cfg.active_version);
+                                                : (GetPortBaseDir() / "versions" / Utf8ToPath(cfg.active_version));
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
                 ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3857,7 +3995,7 @@ public:
                 const std::wstring target_disp = target_id.empty() ? L"Default (legacy)" : Utf8ToWide(target_id);
                 const std::filesystem::path target_root = target_id.empty()
                                                               ? GetPortBaseDir()
-                                                              : (GetPortBaseDir() / "versions" / target_id);
+                                                              : (GetPortBaseDir() / "versions" / Utf8ToPath(target_id));
                 std::wstring msg =
                     L"Delete \"" + target_disp + L"\"?\n\n" +
                     (target_id.empty()
@@ -3869,7 +4007,7 @@ public:
                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if (ans == IDYES) {
                     std::string st;
-                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, cfg.readonly_files_dir, st);
+                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, Utf8ToPath(cfg.readonly_files_dir), st);
                     if (ok) {
                         auto remaining = ListVersionProfiles(GetPortBaseDir());
                         if (!remaining.empty()) {
@@ -3880,6 +4018,7 @@ public:
                             cfg.readonly_files_dir.clear();
                             cfg.userdata_dir.clear();
                             cfg.work_bins_dir.clear();
+                            cfg.online_mode = false;
                             ApplyPortableDefaultPaths(cfg);
                         }
                         SaveConfig(config_path, cfg);
@@ -3911,7 +4050,7 @@ public:
                 if (PickSaveFilesDialog(hwnd, L"Import save file",
                                         L"RR3 Save Files (*.dat;*.zip)\0*.dat;*.zip\0All Files (*.*)\0*.*\0", files)) {
                     std::string st;
-                    bool ok = ImportSaveFiles(files, cfg.userdata_dir, st);
+                    bool ok = ImportSaveFiles(files, Utf8ToPath(cfg.userdata_dir), st);
                     data_status = CheckGameDataStatus(cfg);
                     SetToast(ok ? L"Save imported" : L"Import failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Import complete" : L"Import failed",
@@ -3926,7 +4065,7 @@ public:
                                    L"RR3 Save File (*.dat)\0*.dat\0Full Save Backup (*.zip)\0*.zip\0",
                                    L"character.2.dat", dst)) {
                     std::string st;
-                    bool ok = ExportSaveFile(cfg.userdata_dir, dst, st);
+                    bool ok = ExportSaveFile(Utf8ToPath(cfg.userdata_dir), dst, st);
                     SetToast(ok ? L"Save exported" : L"Export failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Export complete" : L"Export failed",
                                 MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
@@ -3935,7 +4074,8 @@ public:
             }
             case HitKind::BtnRestoreBackup: {
                 ReadEditsToConfig();
-                const auto backups = ListSaveBackups(cfg.userdata_dir);
+                const auto ud_p = Utf8ToPath(cfg.userdata_dir);
+                const auto backups = ListSaveBackups(ud_p);
                 if (backups.empty()) {
                     SetToast(L"No backups yet", kColAmber);
                     break;
@@ -3948,6 +4088,7 @@ public:
                 RECT anchor = FindZoneRect(kind);
                 anchor.left = anchor.right - S(280);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, anchor, items, 0, pal);
+                if (!IsWindow(hwnd)) break;
                 if (pick >= 0 && pick < static_cast<int>(backups.size())) {
                     const auto& sel = backups[pick];
                     std::wstring msg = L"Restore save backup?\n\n" + Utf8ToWide(sel.display_label) +
@@ -3955,7 +4096,7 @@ public:
                     if (MessageBoxW(hwnd, msg.c_str(), L"Restore save backup",
                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                         std::string st;
-                        bool ok = RestoreSaveBackup(sel.path, cfg.userdata_dir, st);
+                        bool ok = RestoreSaveBackup(sel.path, ud_p, st);
                         data_status = CheckGameDataStatus(cfg);
                         SetToast(ok ? L"Save restored" : L"Restore failed", ok ? kColGreen : kColRed);
                         MessageBoxW(hwnd, Utf8ToWide(st).c_str(),
@@ -3967,7 +4108,7 @@ public:
             }
             case HitKind::BtnOpenSaveDir: {
                 ReadEditsToConfig();
-                auto doc = std::filesystem::path(cfg.userdata_dir) / "doc";
+                auto doc = Utf8ToPath(cfg.userdata_dir) / "doc";
                 std::error_code ec;
                 std::filesystem::create_directories(doc, ec);
                 ShellExecuteW(hwnd, L"open", doc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3981,10 +4122,10 @@ public:
                 break;
             }
             case HitKind::ToggleAutoUpdate:
+                ReadEditsToConfig();
                 cfg.auto_install_updates = !cfg.auto_install_updates;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
-                dirty = true;
-                SaveConfig(config_path, cfg);
+                dirty = !SaveConfig(config_path, cfg);
                 SetToast(cfg.auto_install_updates ? L"Auto-update on" : L"Auto-update off", kColGreen);
                 StartAnimTimer();
                 break;
@@ -4045,11 +4186,13 @@ public:
                 ReadEditsToConfig();
                 const auto base = GetPortBaseDir();
                 std::error_code ec;
-                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                if (!cfg.active_version.empty() ||
+                    std::filesystem::is_directory(base / "userdata", ec) ||
+                    std::filesystem::is_directory(base / "work_bins", ec)) {
                     SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 bool ok = SaveConfig(config_path, cfg);
-                data_status = CheckGameDataStatus(cfg);
+                PopulateEditsFromConfig();
                 dirty = !ok;
                 SetToast(ok ? L"Settings saved" : L"Couldn't save settings", ok ? kColGreen : kColRed);
                 break;
@@ -4058,7 +4201,9 @@ public:
                 ReadEditsToConfig();
                 const auto base = GetPortBaseDir();
                 std::error_code ec;
-                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                if (!cfg.active_version.empty() ||
+                    std::filesystem::is_directory(base / "userdata", ec) ||
+                    std::filesystem::is_directory(base / "work_bins", ec)) {
                     SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 SaveConfig(config_path, cfg);
@@ -4106,7 +4251,7 @@ public:
         UpdateWindow(hwnd);
         std::string profile_id;
         std::string st;
-        bool ok = ExtractApkToVersionProfile(chosen_apk, GetPortBaseDir(), cfg, profile_id, st);
+        bool ok = ExtractApkToVersionProfile(Utf8ToPath(chosen_apk), GetPortBaseDir(), cfg, profile_id, st);
         if (!ok) {
             cfg.apk_path = saved_apk;
             cfg.readonly_files_dir = saved_ro;
@@ -4148,6 +4293,7 @@ public:
             return;
         }
 
+        ReadEditsToConfig();
         if (active_tab != 3) {
             active_tab = 3;
             sp_nav_y.target = 3.0f;
@@ -4157,11 +4303,10 @@ public:
 
         if (cls.kind == DroppedItemKind::Apk) {
             SetWindowTextW(ed_apk, cls.single_path.c_str());
-            ExtractApkFromPath(cls.single_path.string());
+            ExtractApkFromPath(PathToUtf8(cls.single_path));
         } else if (cls.kind == DroppedItemKind::SaveFiles) {
-            ReadEditsToConfig();
             std::string st;
-            bool ok = ImportSaveFiles(cls.save_files, cfg.userdata_dir, st);
+            bool ok = ImportSaveFiles(cls.save_files, Utf8ToPath(cfg.userdata_dir), st);
             data_status = CheckGameDataStatus(cfg);
             SetToast(ok ? L"Save imported" : L"Import failed", ok ? kColGreen : kColRed);
             MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Import complete" : L"Import failed",
@@ -4171,7 +4316,7 @@ public:
             std::filesystem::path norm;
             std::string st;
             if (NormalizeGameDataDir(cls.single_path, norm, st)) {
-                cfg.readonly_files_dir = norm.string();
+                cfg.readonly_files_dir = PathToUtf8(norm);
                 SetWindowTextW(ed_data, norm.c_str());
                 SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                 data_status = CheckGameDataStatus(cfg);
@@ -4323,7 +4468,23 @@ public:
                         HandleAction(pk, pi);
                     }
                 }
-                StartAnimTimer();
+                if (IsWindow(hwnd)) {
+                    StartAnimTimer();
+                }
+                return 0;
+            }
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE: {
+                if (dragging_slider != HitKind::None || pressed_kind != HitKind::None) {
+                    dragging_slider = HitKind::None;
+                    pressed_kind = HitKind::None;
+                    pressed_index = -1;
+                    sp_press.target = 1.0f;
+                    if (IsWindow(hwnd)) {
+                        StartAnimTimer();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
                 return 0;
             }
             case WM_KEYDOWN:

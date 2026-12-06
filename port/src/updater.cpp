@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "config.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -68,14 +69,16 @@ bool InflateRaw(const uint8_t* comp, size_t comp_size, std::vector<uint8_t>& out
     out.assign(expected_size, 0);
     z_stream zs{};
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
-    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(comp));
+    uint8_t dummy_in = 0;
+    uint8_t dummy_out = 0;
+    zs.next_in = comp_size ? const_cast<Bytef*>(reinterpret_cast<const Bytef*>(comp)) : &dummy_in;
     zs.avail_in = static_cast<uInt>(comp_size);
-    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.next_out = out.empty() ? &dummy_out : reinterpret_cast<Bytef*>(out.data());
     zs.avail_out = static_cast<uInt>(out.size());
     int rc = inflate(&zs, Z_FINISH);
     size_t produced = zs.total_out;
     inflateEnd(&zs);
-    if (rc != Z_STREAM_END && rc != Z_OK) return false;
+    if (rc != Z_STREAM_END) return false;
     out.resize(produced);
     return true;
 }
@@ -110,15 +113,30 @@ bool ParseJsonString(const std::string& s, size_t& i, std::string& out) {
                         std::string hex = s.substr(i, 4);
                         i += 4;
                         try { code = static_cast<unsigned>(std::stoul(hex, nullptr, 16)); } catch (...) { code = '?'; }
-                        if (code < 0x80) {
+                        // Decode UTF-16 surrogate pairs (\uD800..\uDBFF followed by \uDC00..\uDFFF) to 4-byte UTF-8.
+                        if (code >= 0xD800u && code <= 0xDBFFu &&
+                            i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                            unsigned lo = 0;
+                            try { lo = static_cast<unsigned>(std::stoul(s.substr(i + 2, 4), nullptr, 16)); } catch (...) { lo = 0; }
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                i += 6;
+                                code = 0x10000u + (((code - 0xD800u) << 10) | (lo - 0xDC00u));
+                            }
+                        }
+                        if (code < 0x80u) {
                             out.push_back(static_cast<char>(code));
-                        } else if (code < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        } else if (code < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (code >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
+                        } else if (code < 0x10000u) {
+                            out.push_back(static_cast<char>(0xE0u | (code >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
+                        } else if (code <= 0x10FFFFu) {
+                            out.push_back(static_cast<char>(0xF0u | (code >> 18)));
+                            out.push_back(static_cast<char>(0x80u | ((code >> 12) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
                         }
                     }
                     break;
@@ -289,12 +307,31 @@ int CompareSemver(const std::string& a, const std::string& b) {
 }
 
 bool IsTrustedGithubUrl(const std::string& url) {
-    std::string low = ToLowerAscii(url);
-    if (low.rfind("https://", 0) != 0) return false;
-    size_t host_start = 8;
-    size_t host_end = low.find('/', host_start);
-    std::string host = (host_end == std::string::npos) ? low.substr(host_start)
-                                                       : low.substr(host_start, host_end - host_start);
+    if (url.empty()) return false;
+    std::wstring wurl = Utf8ToWide(url);
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host_buf[256]{};
+    wchar_t user_buf[64]{};
+    wchar_t pass_buf[64]{};
+    uc.lpszHostName = host_buf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
+    uc.lpszUserName = user_buf;
+    uc.dwUserNameLength = static_cast<DWORD>(std::size(user_buf));
+    uc.lpszPassword = pass_buf;
+    uc.dwPasswordLength = static_cast<DWORD>(std::size(pass_buf));
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        return false;
+    }
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.dwUserNameLength != 0 || uc.dwPasswordLength != 0) {
+        return false;
+    }
+    std::string host;
+    host.reserve(uc.dwHostNameLength);
+    for (DWORD k = 0; k < uc.dwHostNameLength; ++k) {
+        if (host_buf[k] > 0x7Fu) return false;
+        host.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(host_buf[k]))));
+    }
     if (host == "github.com" || host == "api.github.com") return true;
     static constexpr const char* kSuffix1 = ".github.com";
     static constexpr const char* kSuffix2 = ".githubusercontent.com";
@@ -519,7 +556,7 @@ bool DownloadFileWithProgress(const std::string& url,
         return false;
     }
 
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(h_req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
     BOOL ok = WinHttpSendRequest(h_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -691,7 +728,15 @@ bool ExtractUpdateZipToStaging(const std::filesystem::path& zip_path,
         pos += 46 + name_len + extra_len + comment_len;
         std::replace(name.begin(), name.end(), '\\', '/');
         if (name.empty() || name.back() == '/') continue;
-        while (!name.empty() && name.front() == '/') name.erase(name.begin());
+        while (!name.empty()) {
+            if (name.front() == '/') {
+                name.erase(name.begin());
+            } else if (name.rfind("./", 0) == 0) {
+                name.erase(0, 2);
+            } else {
+                break;
+            }
+        }
         if (name.empty() || name.find("..") != std::string::npos || name.find(':') != std::string::npos) {
             continue;
         }
@@ -710,13 +755,20 @@ bool ExtractUpdateZipToStaging(const std::filesystem::path& zip_path,
         uint8_t lfh[30]{};
         in.seekg(lfh_off, std::ios::beg);
         in.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
-        if (!in.good() || ReadLe32(lfh) != 0x04034b50u) continue;
+        if (!in.good() || ReadLe32(lfh) != 0x04034b50u) {
+            in.clear();
+            continue;
+        }
         const int64_t data_off = static_cast<int64_t>(lfh_off) + 30 + ReadLe16(lfh + 26) + ReadLe16(lfh + 28);
         if (data_off + comp_sz > fsz) continue;
 
         std::vector<uint8_t> raw(comp_sz);
         in.seekg(data_off, std::ios::beg);
         in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(comp_sz));
+        if (!in.good()) {
+            in.clear();
+            continue;
+        }
 
         std::vector<uint8_t> decoded;
         const uint8_t* wptr = nullptr;
@@ -732,9 +784,15 @@ bool ExtractUpdateZipToStaging(const std::filesystem::path& zip_path,
             continue;
         }
 
-        const auto dst = (staging_dir / std::filesystem::path(name)).lexically_normal();
+        const auto dst = (staging_dir / Utf8ToPath(name)).lexically_normal();
         const auto canon_dst = std::filesystem::weakly_canonical(dst, ec);
-        if (canon_dst.wstring().rfind(canon_root.wstring(), 0) != 0) continue;
+        const std::wstring root_w = canon_root.wstring();
+        const std::wstring dst_w = canon_dst.wstring();
+        if (root_w.empty() || dst_w.size() <= root_w.size() ||
+            dst_w.rfind(root_w, 0) != 0 ||
+            (root_w.back() != L'\\' && dst_w[root_w.size()] != L'\\')) {
+            continue;
+        }
 
         if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
         std::ofstream out(dst, std::ios::binary | std::ios::trunc);
@@ -771,34 +829,44 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
         out_error = "Couldn't write the updater script. This folder might be read-only.";
         return false;
     }
-    const std::string stage_s = staging_dir.string();
-    const std::string dst_s = install_dir.string();
-    const std::string zip_s = zip_path.string();
-    const std::string exe_s = (install_dir / "rr3_pc.exe").string();
+    auto esc_bat = [](const std::filesystem::path& p) {
+        std::string s = PathToUtf8(p);
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (char c : s) {
+            if (c == '%') out += "%%";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    const std::string stage_s = esc_bat(staging_dir);
+    const std::string dst_s = esc_bat(install_dir);
+    const std::string zip_s = esc_bat(zip_path);
+    const std::string exe_s = esc_bat(install_dir / "rr3_pc.exe");
 
+    // Avoid EnableDelayedExpansion so literal '!' in install paths is never stripped by cmd.exe.
     bat << "@echo off\r\n"
-        << "setlocal EnableDelayedExpansion\r\n"
+        << "chcp 65001 >nul\r\n"
+        << "setlocal\r\n"
         << "set \"PID=" << pid << "\"\r\n"
         << "set /a TRIES=0\r\n"
         << ":wait_exit\r\n"
-        << "tasklist /NH /FI \"PID eq !PID!\" 2>nul | find /I \"!PID!\" >nul\r\n"
-        << "if not errorlevel 1 (\r\n"
-        << "  set /a TRIES+=1\r\n"
-        << "  if !TRIES! GEQ 60 goto apply_now\r\n"
-        << "  ping 127.0.0.1 -n 2 >nul\r\n"
-        << "  goto wait_exit\r\n"
-        << ")\r\n"
+        << "tasklist /NH /FI \"PID eq %PID%\" 2>nul | find /I \"%PID%\" >nul\r\n"
+        << "if errorlevel 1 goto apply_now\r\n"
+        << "set /a TRIES+=1\r\n"
+        << "if %TRIES% GEQ 60 goto apply_now\r\n"
+        << "ping 127.0.0.1 -n 2 >nul\r\n"
+        << "goto wait_exit\r\n"
         << ":apply_now\r\n"
         << "set /a COPY_TRIES=0\r\n"
         << ":copy_retry\r\n"
         << "xcopy /E /Y /I /Q \"" << stage_s << "\\*\" \"" << dst_s << "\\\" >nul 2>&1\r\n"
-        << "if errorlevel 1 (\r\n"
-        << "  set /a COPY_TRIES+=1\r\n"
-        << "  if !COPY_TRIES! LSS 15 (\r\n"
-        << "    ping 127.0.0.1 -n 2 >nul\r\n"
-        << "    goto copy_retry\r\n"
-        << "  )\r\n"
-        << ")\r\n"
+        << "if not errorlevel 1 goto copy_done\r\n"
+        << "set /a COPY_TRIES+=1\r\n"
+        << "if %COPY_TRIES% GEQ 15 goto copy_done\r\n"
+        << "ping 127.0.0.1 -n 2 >nul\r\n"
+        << "goto copy_retry\r\n"
+        << ":copy_done\r\n"
         << "rmdir /S /Q \"" << stage_s << "\" >nul 2>&1\r\n"
         << "del /F /Q \"" << zip_s << "\" >nul 2>&1\r\n"
         << "start \"\" /D \"" << dst_s << "\" \"" << exe_s << "\"\r\n"

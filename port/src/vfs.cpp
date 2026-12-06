@@ -15,6 +15,11 @@ std::string NormalizeSlashes(std::string_view s) {
     }
     return out;
 }
+
+std::filesystem::path Utf8ViewToPath(std::string_view s) {
+    std::u8string u8(reinterpret_cast<const char8_t*>(s.data()), s.size());
+    return std::filesystem::path(u8);
+}
 } // namespace
 
 void LayeredVfs::Initialize(const std::filesystem::path& readonly_files_dir,
@@ -87,33 +92,42 @@ bool LayeredVfs::StripToRelative(std::string_view android_path, std::string& out
         return true;
     }
     static const char* kPrefixes[] = {
-        "/storage/rr3/",
         "/storage/rr3",
-        "/sdcard/Android/data/com.ea.games.r3_row/files/",
-        "/storage/emulated/0/Android/data/com.ea.games.r3_row/files/",
-        "/data/data/com.ea.games.r3_row/files/",
-        "/data/user/0/com.ea.games.r3_row/files/",
+        "/sdcard/Android/data/com.ea.games.r3_row/files",
+        "/storage/emulated/0/Android/data/com.ea.games.r3_row/files",
+        "/data/data/com.ea.games.r3_row/files",
+        "/data/user/0/com.ea.games.r3_row/files",
+    };
+    auto strip_leading_rel = [](std::string& s) {
+        while (!s.empty()) {
+            if (s.front() == '/') s.erase(s.begin());
+            else if (s.rfind("./", 0) == 0) s.erase(0, 2);
+            else break;
+        }
     };
     for (const char* pref : kPrefixes) {
         size_t len = std::strlen(pref);
         if (p.rfind(pref, 0) == 0) {
-            if (p.size() > len && pref[len - 1] != '/' && p[len] != '/') continue;
+            if (p.size() > len && p[len] != '/') continue;
             out_rel = p.substr(len);
-            while (!out_rel.empty() && out_rel.front() == '/') out_rel.erase(out_rel.begin());
+            strip_leading_rel(out_rel);
             return true;
         }
     }
     if (p.rfind("/data/data/com.ea.games.r3_row/", 0) == 0) {
         out_rel = p.substr(31);
+        strip_leading_rel(out_rel);
         return true;
     }
     if (p.rfind("/data/user/0/com.ea.games.r3_row/", 0) == 0) {
         out_rel = p.substr(33);
+        strip_leading_rel(out_rel);
         return true;
     }
     // Relative path (e.g. ".depot/..." or "doc/...")
     if (!p.empty() && p[0] != '/' && !(p.size() >= 2 && p[1] == ':')) {
         out_rel = p;
+        strip_leading_rel(out_rel);
         return true;
     }
     return false;
@@ -143,12 +157,13 @@ std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) con
     if (StripToRelative(p, rel)) {
         ObserveTrackPath(rel);
         std::error_code ec;
-        auto overlay = userdata_dir_ / std::filesystem::path(rel);
+        const auto rel_p = Utf8ViewToPath(rel);
+        auto overlay = userdata_dir_ / rel_p;
         if (std::filesystem::exists(overlay, ec)) {
             return overlay;
         }
         if (!readonly_files_dir_.empty()) {
-            auto ro = readonly_files_dir_ / std::filesystem::path(rel);
+            auto ro = readonly_files_dir_ / rel_p;
             if (std::filesystem::exists(ro, ec)) {
                 return ro;
             }
@@ -177,10 +192,11 @@ std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) con
                         for (const char* cand : candidates) {
                             if (!cand || req_tier == cand) continue;
                             std::string alt_rel = std::string(gpref) + cand + "/" + rest;
-                            auto alt_ov = userdata_dir_ / std::filesystem::path(alt_rel);
+                            const auto alt_p = Utf8ViewToPath(alt_rel);
+                            auto alt_ov = userdata_dir_ / alt_p;
                             if (std::filesystem::exists(alt_ov, ec)) return alt_ov;
                             if (!readonly_files_dir_.empty()) {
-                                auto alt_ro = readonly_files_dir_ / std::filesystem::path(alt_rel);
+                                auto alt_ro = readonly_files_dir_ / alt_p;
                                 if (std::filesystem::exists(alt_ro, ec)) return alt_ro;
                             }
                         }
@@ -192,7 +208,7 @@ std::filesystem::path LayeredVfs::ResolveRead(std::string_view android_path) con
         // Default to overlay path if neither exists yet
         return overlay;
     }
-    return std::filesystem::path(android_path);
+    return Utf8ViewToPath(android_path);
 }
 
 std::vector<std::filesystem::path> LayeredVfs::ResolveReadDirs(std::string_view android_path) const {
@@ -201,17 +217,18 @@ std::vector<std::filesystem::path> LayeredVfs::ResolveReadDirs(std::string_view 
     std::string rel;
     if (StripToRelative(p, rel)) {
         ObserveTrackPath(rel);
-        auto overlay = userdata_dir_ / std::filesystem::path(rel);
+        const auto rel_p = Utf8ViewToPath(rel);
+        auto overlay = userdata_dir_ / rel_p;
         std::error_code ec;
         if (std::filesystem::is_directory(overlay, ec)) dirs.push_back(overlay);
         if (!readonly_files_dir_.empty()) {
-            auto ro = readonly_files_dir_ / std::filesystem::path(rel);
+            auto ro = readonly_files_dir_ / rel_p;
             ec.clear();
             if (std::filesystem::is_directory(ro, ec) && ro != overlay) dirs.push_back(ro);
         }
         return dirs;
     }
-    std::filesystem::path direct(android_path);
+    std::filesystem::path direct = Utf8ViewToPath(android_path);
     std::error_code ec;
     if (std::filesystem::is_directory(direct, ec)) dirs.push_back(direct);
     return dirs;
@@ -235,7 +252,7 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
     std::string p = NormalizeSlashes(android_path);
     std::string rel;
     if (StripToRelative(p, rel)) {
-        auto candidate = (userdata_dir_ / std::filesystem::path(rel)).lexically_normal();
+        auto candidate = (userdata_dir_ / Utf8ViewToPath(rel)).lexically_normal();
         // Reject '..' traversal escaping userdata_dir_!
         if (!is_within(candidate, userdata_dir_)) {
             return {};
@@ -247,7 +264,7 @@ std::filesystem::path LayeredVfs::ResolveWrite(std::string_view android_path) co
         return candidate;
     }
     // Non-virtual host path: redirect read-only inputs into userdata_dir_, block writes outside userdata_dir_!
-    std::filesystem::path direct(android_path);
+    std::filesystem::path direct = Utf8ViewToPath(android_path);
     if (is_within(direct, userdata_dir_)) {
         if (direct.has_parent_path()) {
             std::error_code ec;

@@ -125,6 +125,8 @@ void SetVerboseLogging(bool enabled);
 bool IsVerboseLogging();
 
 // Portable path resolution (works in both standalone release folder and dev port/build/ tree).
+std::string PathToUtf8(const std::filesystem::path& p);
+std::filesystem::path Utf8ToPath(const std::string& utf8);
 std::filesystem::path GetExecutableDir();
 std::filesystem::path GetPortBaseDir();
 std::filesystem::path ResolveDefaultConfigPath();
