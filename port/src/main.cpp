@@ -716,6 +716,11 @@ int main(int argc, char** argv) {
         bionic.SetSkipMenuUsleep(true);
         bionic.SetMenuUsleepRange(patches.menu_usleep_lo, patches.menu_usleep_hi);
     }
+    int camera_fov = std::clamp(cfg.camera_fov, 70, 150);
+    if (patches.race_fov_tanf_lo && patches.race_fov_tanf_hi) {
+        bionic.SetRaceFovTanfRange(patches.race_fov_tanf_lo, patches.race_fov_tanf_hi);
+        bionic.SetRaceFovDegrees(camera_fov);
+    }
     patches.ApplyResizeSkipPatch();
     {
         // Native RR3 quality tier selection (ApplyPlatformSettings / ndActivity::loadSettings):
@@ -1199,6 +1204,23 @@ int main(int argc, char** argv) {
                 if (nw > 0 && nh > 0 && (nw != cur_w || nh != cur_h)) {
                     do_resize(nw, nh, "Mode cycled");
                 }
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
+                       patches.race_fov_tanf_lo &&
+                       (e.key.keysym.sym == SDLK_LEFTBRACKET ||
+                        e.key.keysym.sym == SDLK_RIGHTBRACKET ||
+                        e.key.keysym.sym == SDLK_BACKSLASH) &&
+                       !input.IsKeyBound(e.key.keysym.sym)) {
+                if (e.key.keysym.sym == SDLK_LEFTBRACKET) {
+                    camera_fov = std::clamp(camera_fov - 5, 70, 150);
+                } else if (e.key.keysym.sym == SDLK_RIGHTBRACKET) {
+                    camera_fov = std::clamp(camera_fov + 5, 70, 150);
+                } else {
+                    camera_fov = 90;
+                }
+                bionic.SetRaceFovDegrees(camera_fov);
+                char fov_msg[48];
+                std::snprintf(fov_msg, sizeof(fov_msg), "FOV %d", camera_fov);
+                show_overlay_toast(fov_msg, 1.8);
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
                        input.IsMouseSteeringEnabled() &&
                        e.key.keysym.sym == SDLK_m && !input.IsKeyBound(SDLK_m)) {

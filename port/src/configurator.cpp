@@ -279,6 +279,7 @@ enum class HitKind {
     SliderGamepadSens,
     ToggleRumble,
     SliderRumbleStrength,
+    SliderCameraFov,
     KeyBind,
     BtnResetKeys,
     BtnNewVersion,
@@ -2533,7 +2534,8 @@ public:
 
     static bool IsSliderKind(HitKind k) {
         return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
-               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength;
+               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength ||
+               k == HitKind::SliderCameraFov;
     }
 
     void ApplySliderAtX(HitKind k, int mx) {
@@ -2560,6 +2562,11 @@ public:
             }
             case HitKind::SliderRumbleStrength: {
                 cfg.gamepad_rumble_strength = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            case HitKind::SliderCameraFov: {
+                const int v = static_cast<int>(std::lround(70.0f + t * (150.0f - 70.0f)));
+                cfg.camera_fov = std::clamp(v, 70, 150);
                 break;
             }
             default:
@@ -2870,35 +2877,43 @@ public:
             DrawMiniKeycap(g, f_mono, kContentX + 356, 484, 34, L"F12");
             draw_txt(kContentX + 396, 484, 96, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
-            // Group 1: Rendering (y=68..284)
-            DrawGroupedContainer(g, kContentX, 68, kContentW, 216, {120, 172, 224});
-            draw_txt(kContentX + 16, 68, 150, 52, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawSegmented(g, f_sub_semi, kContentX + 196, 78, 316, 32,
+            // Group 1: Rendering (y=64..324)
+            DrawGroupedContainer(g, kContentX, 64, kContentW, 260, {114, 164, 214, 266});
+            draw_txt(kContentX + 16, 64, 150, 50, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawSegmented(g, f_sub_semi, kContentX + 196, 73, 316, 32,
                           {L"Low", L"Medium", L"High", L"Ultra"},
                           static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
 
-            draw_txt(kContentX + 16, 120, 240, 52, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 130, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
+            draw_txt(kContentX + 16, 114, 240, 50, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawDropdownButton(g, f_body, kContentX + 372, 123, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
 
-            draw_txt(kContentX + 16, 172, 240, 52, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 182, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
+            draw_txt(kContentX + 16, 164, 240, 50, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawDropdownButton(g, f_body, kContentX + 372, 173, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
 
-            draw_txt(kContentX + 16, 232, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 254, 430, 18, L"Keep distant cars and track props detailed (uses more CPU)", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 242, sp_ext_draw.val, HitKind::ToggleExtDraw);
+            draw_txt(kContentX + 16, 214, 220, 50, L"Race camera FOV", pal.alt ? f_body_semi : f_body, br_card_txt);
+            {
+                wchar_t fov_buf[16];
+                std::swprintf(fov_buf, std::size(fov_buf), L"%d", cfg.camera_fov);
+                const float fov_norm = static_cast<float>(cfg.camera_fov - 70) / (150.0f - 70.0f);
+                DrawSlider(g, f_mono, kContentX + 250, 215, kContentW - 266, 48, fov_norm, fov_buf, HitKind::SliderCameraFov);
+            }
 
-            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=300..472)
-            DrawGroupedContainer(g, kContentX, 300, kContentW, 172, {352, 412});
-            draw_txt(kContentX + 16, 300, 240, 52, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 314, sp_verbose.val, HitKind::ToggleVerbose);
+            draw_txt(kContentX + 16, 272, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 294, 430, 18, L"(uses more resources)", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 282, sp_ext_draw.val, HitKind::ToggleExtDraw);
 
-            draw_txt(kContentX + 16, 360, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 382, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_online_mode.val, HitKind::ToggleOnlineMode);
+            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=338..504)
+            DrawGroupedContainer(g, kContentX, 338, kContentW, 166, {388, 446});
+            draw_txt(kContentX + 16, 338, 240, 50, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 351, sp_verbose.val, HitKind::ToggleVerbose);
 
-            draw_txt(kContentX + 16, 420, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 442, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 430, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+            draw_txt(kContentX + 16, 396, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 418, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 406, sp_online_mode.val, HitKind::ToggleOnlineMode);
+
+            draw_txt(kContentX + 16, 454, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 476, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 464, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
             // Controls sub-tab switcher + Reset button (y=54..84)
             DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,

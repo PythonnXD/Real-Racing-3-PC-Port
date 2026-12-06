@@ -16,6 +16,10 @@ struct Rr3PatchSites {
     uint64_t menu_usleep_lo = 0;
     uint64_t menu_usleep_hi = 0;
 
+    // Race camera FOV hook: tanf() call site inside RaceCamera::CreateProjection.
+    uint64_t race_fov_tanf_lo = 0;
+    uint64_t race_fov_tanf_hi = 0;
+
     // Resize guard branch inside OnViewChanged
     // (ARM64: cbnz xR, ARM32: bne, Thumb-2: bne.w).
     uint64_t resize_skip_insn = 0;

@@ -40,6 +40,8 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo render_scale=1.0
     echo anisotropy=16
     echo msaa_samples=0
+    echo extended_draw_distance=false
+    echo camera_fov=90
     echo.
     echo [logging]
     echo # verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs

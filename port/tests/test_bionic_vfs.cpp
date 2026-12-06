@@ -367,6 +367,47 @@ void TestAarch64StringMemStubsAndMergedDir() {
     CHECK(total_out == sizeof(zmsg) && std::memcmp(zinf_out, zmsg, sizeof(zmsg)) == 0);
     CHECK(static_cast<int>(cpu.CallGuest(fn_inf_end, {reinterpret_cast<uint64_t>(lp64_zs)})) == 0);
 
+    // Test scoped RaceCamera FOV tanf() multiplier (scales only when LR is inside the configured range).
+    uint64_t fn_tanf = loader.FindHostSymbol("tanf");
+    CHECK(fn_tanf != 0);
+    void* fov_page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(fov_page != nullptr);
+    // stp x29, x30, [sp, #-16]!; blr x0; fmov w0, s0; ldp x29, x30, [sp], #16; ret
+    const uint32_t tanf_tramp[5] = {
+        0xA9BF7BFDu, // stp x29, x30, [sp, #-16]!
+        0xD63F0000u, // blr x0   (LR after call = fov_page + 8)
+        0x1E260000u, // fmov w0, s0
+        0xA8C17BFDu, // ldp x29, x30, [sp], #16
+        0xD65F03C0u, // ret
+    };
+    std::memcpy(fov_page, tanf_tramp, sizeof(tanf_tramp));
+    const uint64_t fov_fn = reinterpret_cast<uint64_t>(fov_page);
+    auto call_tanf_bits = [&](float rad) -> float {
+        uint32_t bits = static_cast<uint32_t>(cpu.CallGuestTyped(fov_fn, {
+            GuestCallArg::Ptr(fn_tanf),
+            GuestCallArg::F32(rad),
+        }));
+        float out = 0.0f;
+        std::memcpy(&out, &bits, 4);
+        return out;
+    };
+    // Outside range -> untouched tanf(0.5f)
+    bionic.SetRaceFovTanfRange(fov_fn + 0x100, fov_fn + 0x120);
+    bionic.SetRaceFovDegrees(120);
+    CHECK(std::fabs(call_tanf_bits(0.5f) - std::tanf(0.5f)) < 1e-5f);
+    // Inside range -> 90 is stock (1.0x), 120 scales tangent by tan(60 deg)
+    bionic.SetRaceFovTanfRange(fov_fn, fov_fn + 16);
+    bionic.SetRaceFovDegrees(90);
+    CHECK(std::fabs(call_tanf_bits(0.5f) - std::tanf(0.5f)) < 1e-5f);
+    bionic.SetRaceFovDegrees(120);
+    const float expected_120 = std::tanf(0.5f) * std::tanf(120.0f * (3.1415926535f / 360.0f));
+    CHECK(std::fabs(call_tanf_bits(0.5f) - expected_120) < 1e-5f);
+    // Extreme input clamps safely at 5.0 so frustum never explodes
+    bionic.SetRaceFovDegrees(150);
+    CHECK(std::fabs(call_tanf_bits(1.20f) - 5.0f) < 1e-5f);
+    bionic.SetRaceFovDegrees(90);
+    VirtualFree(fov_page, 0, MEM_RELEASE);
+
     std::filesystem::remove_all(tmp_ro);
     std::filesystem::remove_all(tmp_ud);
     std::printf("  [PASS] test_aarch64_string_mem_stubs_and_merged_dir\n");

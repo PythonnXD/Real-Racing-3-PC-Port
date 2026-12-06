@@ -4,6 +4,7 @@
 #include "elf_loader.h"
 #include "vfs.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -93,6 +94,11 @@ public:
     // Set optional range [lo, hi) of libRealRacing3.so where menu usleep lives.
     void SetMenuUsleepRange(uint64_t lo, uint64_t hi) { menu_usleep_lo_ = lo; menu_usleep_hi_ = hi; }
 
+    // Scales tanf() inside RaceCamera::CreateProjection using FPS-style FOV (70..150, 90 = stock).
+    void SetRaceFovTanfRange(uint64_t lo, uint64_t hi) { race_fov_tanf_lo_ = lo; race_fov_tanf_hi_ = hi; }
+    void SetRaceFovDegrees(int fov_deg) { race_fov_deg_.store(fov_deg, std::memory_order_relaxed); }
+    int RaceFovDegrees() const { return race_fov_deg_.load(std::memory_order_relaxed); }
+
     // Enables or disables real Winsock2 POSIX socket bridging (false = strict offline mode).
     void SetOnlineMode(bool enabled);
     bool IsOnlineMode() const { return online_mode_; }
@@ -112,5 +118,8 @@ private:
     bool online_mode_ = false;
     uint64_t menu_usleep_lo_ = 0;
     uint64_t menu_usleep_hi_ = 0;
+    uint64_t race_fov_tanf_lo_ = 0;
+    uint64_t race_fov_tanf_hi_ = 0;
+    std::atomic<int> race_fov_deg_{90};
     uint8_t* data_page_ = nullptr;
 };

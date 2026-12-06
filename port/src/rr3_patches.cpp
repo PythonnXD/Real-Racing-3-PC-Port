@@ -838,6 +838,46 @@ void DiscoverArm64(const LoadedModule& mod,
             if (out.gfx_fbo_cache_off) break;
         }
     }
+
+    // RaceCamera::CreateProjection tanf() call site for adjustable race FOV.
+    {
+        std::unordered_set<uint64_t> tanf_plts;
+        for (const auto& r : exec_ranges) {
+            for (uint64_t pc = r.lo; pc + 16 <= r.hi; pc += 4) {
+                uint32_t w0 = *reinterpret_cast<const uint32_t*>(pc);
+                if ((w0 & 0x9F00001Fu) != 0x90000010u) continue;
+                std::string psym;
+                uint64_t ptgt = 0;
+                if (ResolveA64Plt(mod, exec_ranges, all_ranges, ridx, pc, psym, ptgt) && psym == "tanf") {
+                    tanf_plts.insert(pc);
+                }
+            }
+        }
+        if (!tanf_plts.empty()) {
+            for (const auto& r : exec_ranges) {
+                for (uint64_t pc = r.lo + 40; pc + 4 <= r.hi; pc += 4) {
+                    uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
+                    bool is_link = false;
+                    uint64_t tgt = 0;
+                    if (!DecodeA64Branch(pc, w, is_link, tgt) || !is_link || !tanf_plts.count(tgt)) continue;
+                    // Near/far clamping (two fcsel ..., hi) plus aspect ratio fdiv immediately precede bl tanf.
+                    int fcsel_hi = 0;
+                    bool has_fdiv = false;
+                    for (uint64_t back = 4; back <= 40; back += 4) {
+                        uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
+                        if ((wb & 0xFFE0FC00u) == 0x1E208C00u) ++fcsel_hi; // fcsel sD, sN, sM, hi
+                        if ((wb & 0xFFE0FC00u) == 0x1E201800u) has_fdiv = true; // fdiv sD, sN, sM
+                    }
+                    if (fcsel_hi >= 2 && has_fdiv) {
+                        out.race_fov_tanf_lo = pc - 4ULL;
+                        out.race_fov_tanf_hi = pc + 12ULL;
+                        break;
+                    }
+                }
+                if (out.race_fov_tanf_lo) break;
+            }
+        }
+    }
 }
 
 // ARM32 and Thumb-2 decoders
@@ -1131,6 +1171,71 @@ void DiscoverArm32(const LoadedModule& mod,
             }
         }
     }
+
+    // RaceCamera::CreateProjection tanf() call site for adjustable race FOV.
+    {
+        std::unordered_set<uint64_t> tanf_plts;
+        for (const auto& r : exec_ranges) {
+            for (uint64_t pc = r.lo; pc + 12 <= r.hi; pc += 4) {
+                std::string psym;
+                if (ResolveA32Plt(exec_ranges, ridx, pc, psym) && psym == "tanf") {
+                    tanf_plts.insert(pc);
+                }
+            }
+        }
+        if (!tanf_plts.empty()) {
+            const uint64_t cp_sym = FindExportAddr(mod, "_ZN10RaceCamera16CreateProjectionEv");
+            if (cp_sym && (cp_sym & 1ULL) == 0) {
+                for (uint64_t off = 0; off < 0x140; off += 4) {
+                    const uint64_t pc = cp_sym + off;
+                    uint32_t w = 0;
+                    if (!ReadU32(exec_ranges, pc, w)) break;
+                    bool is_link = false;
+                    uint32_t cond = 0;
+                    uint64_t tgt = 0;
+                    if (DecodeA32Branch(pc, w, is_link, cond, tgt) && is_link && tanf_plts.count(tgt)) {
+                        out.race_fov_tanf_lo = pc - 4ULL;
+                        out.race_fov_tanf_hi = pc + 12ULL;
+                        break;
+                    }
+                }
+            } else if (out.is_thumb) {
+                for (const auto& r : exec_ranges) {
+                    for (uint64_t pc = r.lo + 20; pc + 4 <= r.hi; pc += 2) {
+                        uint16_t h1 = 0, h2 = 0;
+                        std::memcpy(&h1, reinterpret_cast<const void*>(pc), 2);
+                        std::memcpy(&h2, reinterpret_cast<const void*>(pc + 2), 2);
+                        bool is_cond = false, is_blx = false;
+                        uint32_t cond = 0;
+                        uint64_t tgt = 0;
+                        if (!DecodeThumb32Branch(pc, h1, h2, is_cond, is_blx, cond, tgt) ||
+                            !is_blx || !tanf_plts.count(tgt)) {
+                            continue;
+                        }
+                        bool has_it_hi = false;
+                        bool has_vdiv = false;
+                        for (uint64_t back = 2; back <= 20; back += 2) {
+                            uint16_t b1 = 0, b2 = 0;
+                            std::memcpy(&b1, reinterpret_cast<const void*>(pc - back), 2);
+                            if (b1 == 0xBF88u) has_it_hi = true; // it hi
+                            if (back >= 4) {
+                                std::memcpy(&b2, reinterpret_cast<const void*>(pc - back + 2), 2);
+                                if ((b1 & 0xFFB0u) == 0xEE80u && (b2 & 0x0F50u) == 0x0A00u) {
+                                    has_vdiv = true; // vdiv.f32
+                                }
+                            }
+                        }
+                        if (has_it_hi && has_vdiv) {
+                            out.race_fov_tanf_lo = pc - 4ULL;
+                            out.race_fov_tanf_hi = pc + 12ULL;
+                            break;
+                        }
+                    }
+                    if (out.race_fov_tanf_lo) break;
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -1222,10 +1327,11 @@ std::string Rr3PatchSites::FormatSummary(uint64_t load_bias) const {
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "arch=%s usleep=0x%llx resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
+        "arch=%s usleep=0x%llx fov=0x%llx resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
         "devCfg=0x%llx(+0x%x/ss=0x%x/pix=0x%x/lod=0x%x) scr=0x%llx gfx=0x%llx(fbo=0x%x) layout=0x%llx(set=0x%llx)",
         is_arm32 ? (is_thumb ? "thumb2" : "arm32") : "arm64",
         menu_usleep_lo ? rel((menu_usleep_lo + menu_usleep_hi) / 2) : 0ULL,
+        race_fov_tanf_lo ? rel(race_fov_tanf_lo + 4ULL) : 0ULL,
         rel(resize_skip_insn),
         quality_tier_insns.size(),
         rel(skip_2048_insn),

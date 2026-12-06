@@ -146,6 +146,7 @@ void TestElfLoadRealLibs() {
     CHECK(!sites.is_arm32);
     CHECK(sites.menu_usleep_lo != 0 && sites.menu_usleep_hi != 0);
     CHECK(b + 0x12af104ULL >= sites.menu_usleep_lo && b + 0x12af104ULL <= sites.menu_usleep_hi);
+    CHECK(b + 0x1340fecULL >= sites.race_fov_tanf_lo && b + 0x1340fecULL <= sites.race_fov_tanf_hi);
     CHECK(sites.resize_skip_insn == b + 0x12ae40cULL);
     CHECK(sites.quality_tier_insns.size() == 2);
     CHECK((sites.quality_tier_insns[0] == b + 0x12ad664ULL && sites.quality_tier_insns[1] == b + 0x12adbd4ULL) ||
