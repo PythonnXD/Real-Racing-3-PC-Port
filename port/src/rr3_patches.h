@@ -16,12 +16,19 @@ struct Rr3PatchSites {
     uint64_t menu_usleep_lo = 0;
     uint64_t menu_usleep_hi = 0;
 
-    // Race camera FOV hook: tanf() call site inside RaceCamera::CreateProjection.
+    // Race camera FOV hooks: tanf() call sites inside RaceCamera::CreateProjection
+    // (motion-blur / culling) and Render3d::GetProjection (main 3D scene projection).
     uint64_t race_fov_tanf_lo = 0;
     uint64_t race_fov_tanf_hi = 0;
+    uint64_t render_fov_tanf_lo = 0;
+    uint64_t render_fov_tanf_hi = 0;
 
-    // Race HUD entry point (CGlobal::game_DrawHUD) for live F9 HUD hide toggle.
-    uint64_t fn_game_draw_hud = 0;
+    // Race HUD entry points for live F9 HUD hide toggle.
+    uint64_t fn_game_draw_hud = 0;        // CGlobal::game_DrawHUD(bool)
+    uint64_t fn_hud_layout_render = 0;    // HudLayout::Render(RaceCamera const&)
+    uint64_t fn_hud_setup_opponents = 0;  // HudLayout::SetupOpponentRender(RaceCamera const&)
+    uint64_t fn_in_game_show_ui = 0;      // InGameScreen::ShowGameUI()
+    uint64_t fn_in_game_hide_ui = 0;      // InGameScreen::HideAllUI() / HideButtons()
 
     // Resize guard branch inside OnViewChanged
     // (ARM64: cbnz xR, ARM32: bne, Thumb-2: bne.w).

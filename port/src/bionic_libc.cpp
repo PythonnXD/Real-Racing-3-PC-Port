@@ -2644,17 +2644,22 @@ void BionicRuntime::RegisterAll() {
         const float x = c.GetS(0);
         float out = std::tanf(x);
         const int fov_deg = race_fov_deg_.load(std::memory_order_relaxed);
-        if (race_fov_tanf_lo_ != 0) {
-            const uint64_t lr = c.GetLR() & ~1ULL;
-            if (lr >= race_fov_tanf_lo_ && lr <= race_fov_tanf_hi_) {
-                race_cam_hits_.fetch_add(1, std::memory_order_relaxed);
-                if (fov_deg != 90) {
-                    // Scale frustum tangent by tan(fov/2) / tan(45 deg) so 90 = stock and 70..150 matches FPS FOV.
-                    const float clamped_deg = static_cast<float>(std::clamp(fov_deg, 70, 150));
-                    const float tan_scale = std::tanf(clamped_deg * (3.1415926535f / 360.0f));
-                    out = std::clamp(out * tan_scale, 0.10f, 5.0f);
-                }
-            }
+        const uint64_t lr = c.GetLR() & ~1ULL;
+        bool scale_fov = false;
+        if (race_fov_tanf_lo_ != 0 && lr >= race_fov_tanf_lo_ && lr <= race_fov_tanf_hi_) {
+            race_cam_hits_.fetch_add(1, std::memory_order_relaxed);
+            scale_fov = true;
+        } else if (render_fov_tanf_lo_ != 0 && lr >= render_fov_tanf_lo_ && lr <= render_fov_tanf_hi_ &&
+                   race_fov_active_.load(std::memory_order_relaxed) &&
+                   std::fabs(x - 0.78539816f) > 0.002f) {
+            // Scale active race 3D scene projection while leaving 90-degree cubemap reflection faces untouched.
+            scale_fov = true;
+        }
+        if (scale_fov && fov_deg != 90) {
+            // Scale frustum tangent by tan(fov/2) / tan(45 deg) so 90 = stock and 70..150 matches FPS FOV.
+            const float clamped_deg = static_cast<float>(std::clamp(fov_deg, 70, 150));
+            const float tan_scale = std::tanf(clamped_deg * (3.1415926535f / 360.0f));
+            out = std::clamp(out * tan_scale, 0.10f, 5.0f);
         }
         c.SetS(0, out);
     });

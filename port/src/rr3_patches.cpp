@@ -870,18 +870,35 @@ void DiscoverArm64(const LoadedModule& mod,
                         if ((wb & 0xFFE0FC00u) == 0x1E208C00u) ++fcsel_hi; // fcsel sD, sN, sM, hi
                         if ((wb & 0xFFE0FC00u) == 0x1E201800u) has_fdiv = true; // fdiv sD, sN, sM
                     }
-                    if (fcsel_hi >= 2 && has_fdiv) {
+                    if (fcsel_hi >= 2 && has_fdiv && !out.race_fov_tanf_lo) {
                         out.race_fov_tanf_lo = pc - 4ULL;
                         out.race_fov_tanf_hi = pc + 12ULL;
-                        break;
                     }
+                    // Render3d::GetProjection: 3 virtual BLR calls precede bl tanf, followed by 2 fmul (near*tan, aspect*h).
+                    if (!out.render_fov_tanf_lo && pc >= r.lo + 0x40 && pc + 0x20 <= r.hi) {
+                        int blrs = 0;
+                        for (uint64_t back = 4; back <= 0x40; back += 4) {
+                            uint32_t wb = *reinterpret_cast<const uint32_t*>(pc - back);
+                            if ((wb & 0xFFFFFC1Fu) == 0xD63F0000u) ++blrs;
+                        }
+                        int fmuls = 0;
+                        for (uint64_t fwd = 4; fwd <= 0x20; fwd += 4) {
+                            uint32_t wf = *reinterpret_cast<const uint32_t*>(pc + fwd);
+                            if ((wf & 0xFFE0FC00u) == 0x1E200800u) ++fmuls;
+                        }
+                        if (blrs >= 3 && fmuls >= 2) {
+                            out.render_fov_tanf_lo = pc - 4ULL;
+                            out.render_fov_tanf_hi = pc + 12ULL;
+                        }
+                    }
+                    if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
                 }
-                if (out.race_fov_tanf_lo) break;
+                if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
             }
         }
     }
 
-    // CGlobal::game_DrawHUD entry point for the F9 race HUD hide toggle.
+    // Race HUD entry points for the F9 race HUD hide toggle.
     {
         out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
         if (!out.fn_game_draw_hud) {
@@ -893,6 +910,135 @@ void DiscoverArm64(const LoadedModule& mod,
                     out.fn_game_draw_hud = entry;
                     break;
                 }
+            }
+        }
+
+        // HudLayout::Render(RaceCamera const&) & HudLayout::SetupOpponentRender(RaceCamera const&)
+        out.fn_hud_layout_render = FindExportAddr(mod, "_ZN9HudLayout6RenderERK10RaceCamera");
+        out.fn_hud_setup_opponents = FindExportAddr(mod, "_ZN9HudLayout19SetupOpponentRenderERK10RaceCamera");
+        if (!out.fn_hud_layout_render) {
+            static constexpr char kPlanesStr[] = ".hudplanes";
+            // Search all occurrences of ".hudplanes" because it may appear in multiple sections.
+            std::vector<uint64_t> plane_vas;
+            for (const auto& r : all_ranges) {
+                const auto* base = reinterpret_cast<const uint8_t*>(r.lo);
+                const size_t sz = static_cast<size_t>(r.hi - r.lo);
+                size_t pos = 0;
+                while (pos + sizeof(kPlanesStr) <= sz) {
+                    const void* hit = std::memchr(base + pos, '.', sz - pos);
+                    if (!hit) break;
+                    size_t off = static_cast<size_t>(static_cast<const uint8_t*>(hit) - base);
+                    if (off + sizeof(kPlanesStr) <= sz &&
+                        std::memcmp(base + off, kPlanesStr, sizeof(kPlanesStr)) == 0) {
+                        plane_vas.push_back(r.lo + off);
+                    }
+                    pos = off + 1;
+                }
+            }
+            for (uint64_t sva : plane_vas) {
+                for (uint64_t xref : FindA64StringXrefs(exec_ranges, sva, 4)) {
+                    // Scan backwards within 0x200 bytes for function start preceded by ret/brk/tail-branch.
+                    uint64_t best = 0;
+                    const uint64_t lo = (xref > 0x200) ? (xref - 0x200) : 0;
+                    for (uint64_t pc = xref; pc >= lo + 4; pc -= 4) {
+                        uint32_t w = 0, wprev = 0;
+                        if (!ReadU32(exec_ranges, pc, w) || !ReadU32(exec_ranges, pc - 4, wprev)) break;
+                        const bool is_pro = (w & 0xFFC003FFu) == 0xD10003FFu ||
+                                            (w & 0x7FC003E0u) == 0x298003E0u ||
+                                            (w & 0xFFE00FE0u) == 0xF8000FE0u;
+                        const bool prev_end = (wprev == 0xD65F03C0u) ||
+                                              ((wprev & 0xFFE0001Fu) == 0xD4200000u) ||
+                                              ((wprev & 0xFC000000u) == 0x14000000u);
+                        if (is_pro && prev_end) {
+                            best = pc;
+                            break;
+                        }
+                    }
+                    if (best) {
+                        out.fn_hud_layout_render = best;
+                        break;
+                    }
+                }
+                if (out.fn_hud_layout_render) break;
+            }
+        }
+        if (out.fn_hud_layout_render && !out.fn_hud_setup_opponents) {
+            std::unordered_map<uint64_t, int> after_counts;
+            for (const auto& r : exec_ranges) {
+                for (uint64_t pc = r.lo; pc + 4 <= r.hi; pc += 4) {
+                    uint32_t w = *reinterpret_cast<const uint32_t*>(pc);
+                    bool is_link = false;
+                    uint64_t tgt = 0;
+                    if (!DecodeA64Branch(pc, w, is_link, tgt) || !is_link || tgt != out.fn_hud_layout_render) {
+                        continue;
+                    }
+                    for (uint64_t step = 4; step <= 0x58 && pc + step + 4 <= r.hi; step += 4) {
+                        uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + step);
+                        bool l2 = false;
+                        uint64_t t2 = 0;
+                        if (DecodeA64Branch(pc + step, w2, l2, t2) && l2 && t2 != out.fn_hud_layout_render) {
+                            int64_t d = static_cast<int64_t>(t2) - static_cast<int64_t>(out.fn_hud_layout_render);
+                            if (d > -0x4000 && d < 0x4000) {
+                                after_counts[t2]++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            uint64_t best_opp = 0;
+            int best_cnt = 2;
+            for (const auto& kv : after_counts) {
+                if (kv.second > best_cnt) {
+                    best_cnt = kv.second;
+                    best_opp = kv.first;
+                }
+            }
+            out.fn_hud_setup_opponents = best_opp;
+        }
+
+        // InGameScreen::ShowGameUI & HideAllUI (top-bar pause pill & camera button during active racing).
+        out.fn_in_game_show_ui = FindExportAddr(mod, "_ZN12InGameScreen10ShowGameUIEv");
+        out.fn_in_game_hide_ui = FindExportAddr(mod, "_ZN12InGameScreen9HideAllUIEv");
+        if ((!out.fn_in_game_show_ui || !out.fn_in_game_hide_ui) && out.fn_game_draw_hud) {
+            // CGlobal::game_RenderGameplayGui sits immediately after CGlobal::game_DrawHUD.
+            // Look for: BL SetBtn; ... BL SetBtn; BL ShowGameUI; BL R1; BL R2; ... BL HideAllUI.
+            const uint64_t scan_lo = out.fn_game_draw_hud + 0x500;
+            const uint64_t scan_hi = out.fn_game_draw_hud + 0x1000;
+            std::vector<std::pair<uint64_t, uint64_t>> bls;
+            for (uint64_t pc = scan_lo; pc < scan_hi; pc += 4) {
+                uint32_t w = 0;
+                if (!ReadU32(exec_ranges, pc, w)) break;
+                bool is_link = false;
+                uint64_t tgt = 0;
+                if (DecodeA64Branch(pc, w, is_link, tgt) && is_link) {
+                    bls.emplace_back(pc, tgt);
+                }
+            }
+            for (size_t i = 2; i + 4 < bls.size(); ++i) {
+                // Two identical SetButtonEnabled calls followed by ShowGameUI, Render, RenderAfterFSE
+                if (bls[i - 2].second != bls[i - 1].second) continue;
+                if (bls[i].first - bls[i - 1].first > 0x20) continue;
+                const uint64_t show_cand = bls[i].second;
+                const uint64_t r1 = bls[i + 1].second;
+                const uint64_t r2 = bls[i + 2].second;
+                if (bls[i + 1].first - bls[i].first > 0x18 || bls[i + 2].first - bls[i + 1].first > 0x18) continue;
+                if (r2 <= r1 || (r2 - r1) > 0x100) continue;
+                // Find HideAllUI within the next few BLs (0 < hide - show < 0x400, matching prologue)
+                uint32_t s0 = 0;
+                if (!ReadU32(exec_ranges, show_cand, s0)) continue;
+                for (size_t j = i + 3; j < std::min(bls.size(), i + 7); ++j) {
+                    const uint64_t hide_cand = bls[j].second;
+                    if (hide_cand > show_cand && (hide_cand - show_cand) < 0x400) {
+                        uint32_t h0 = 0;
+                        if (ReadU32(exec_ranges, hide_cand, h0) && h0 == s0) {
+                            out.fn_in_game_show_ui = show_cand;
+                            out.fn_in_game_hide_ui = hide_cand;
+                            break;
+                        }
+                    }
+                }
+                if (out.fn_in_game_show_ui) break;
             }
         }
     }
@@ -1227,9 +1373,26 @@ void DiscoverArm32(const LoadedModule& mod,
                         break;
                     }
                 }
-            } else if (out.is_thumb) {
+            }
+            const uint64_t gp_sym = FindExportAddr(mod, "_ZN8Render3d13GetProjectionEv");
+            if (gp_sym && (gp_sym & 1ULL) == 0) {
+                for (uint64_t off = 0; off < 0x200; off += 4) {
+                    const uint64_t pc = gp_sym + off;
+                    uint32_t w = 0;
+                    if (!ReadU32(exec_ranges, pc, w)) break;
+                    bool is_link = false;
+                    uint32_t cond = 0;
+                    uint64_t tgt = 0;
+                    if (DecodeA32Branch(pc, w, is_link, cond, tgt) && is_link && tanf_plts.count(tgt)) {
+                        out.render_fov_tanf_lo = pc - 4ULL;
+                        out.render_fov_tanf_hi = pc + 12ULL;
+                        break;
+                    }
+                }
+            }
+            if (out.is_thumb && (!out.race_fov_tanf_lo || !out.render_fov_tanf_lo)) {
                 for (const auto& r : exec_ranges) {
-                    for (uint64_t pc = r.lo + 20; pc + 4 <= r.hi; pc += 2) {
+                    for (uint64_t pc = r.lo + 0x38; pc + 4 <= r.hi; pc += 2) {
                         uint16_t h1 = 0, h2 = 0;
                         std::memcpy(&h1, reinterpret_cast<const void*>(pc), 2);
                         std::memcpy(&h2, reinterpret_cast<const void*>(pc + 2), 2);
@@ -1240,33 +1403,54 @@ void DiscoverArm32(const LoadedModule& mod,
                             !is_blx || !tanf_plts.count(tgt)) {
                             continue;
                         }
-                        bool has_it_hi = false;
-                        bool has_vdiv = false;
-                        for (uint64_t back = 2; back <= 20; back += 2) {
-                            uint16_t b1 = 0, b2 = 0;
-                            std::memcpy(&b1, reinterpret_cast<const void*>(pc - back), 2);
-                            if (b1 == 0xBF88u) has_it_hi = true; // it hi
-                            if (back >= 4) {
-                                std::memcpy(&b2, reinterpret_cast<const void*>(pc - back + 2), 2);
-                                if ((b1 & 0xFFB0u) == 0xEE80u && (b2 & 0x0F50u) == 0x0A00u) {
-                                    has_vdiv = true; // vdiv.f32
+                        if (!out.race_fov_tanf_lo) {
+                            bool has_it_hi = false;
+                            bool has_vdiv = false;
+                            for (uint64_t back = 2; back <= 20; back += 2) {
+                                uint16_t b1 = 0, b2 = 0;
+                                std::memcpy(&b1, reinterpret_cast<const void*>(pc - back), 2);
+                                if (b1 == 0xBF88u) has_it_hi = true; // it hi
+                                if (back >= 4) {
+                                    std::memcpy(&b2, reinterpret_cast<const void*>(pc - back + 2), 2);
+                                    if ((b1 & 0xFFB0u) == 0xEE80u && (b2 & 0x0F50u) == 0x0A00u) {
+                                        has_vdiv = true; // vdiv.f32
+                                    }
                                 }
                             }
+                            if (has_it_hi && has_vdiv) {
+                                out.race_fov_tanf_lo = pc - 4ULL;
+                                out.race_fov_tanf_hi = pc + 12ULL;
+                            }
                         }
-                        if (has_it_hi && has_vdiv) {
-                            out.race_fov_tanf_lo = pc - 4ULL;
-                            out.race_fov_tanf_hi = pc + 12ULL;
-                            break;
+                        if (!out.render_fov_tanf_lo) {
+                            int blxr = 0;
+                            for (uint64_t back = 2; back <= 0x38; back += 2) {
+                                uint16_t b1 = 0;
+                                std::memcpy(&b1, reinterpret_cast<const void*>(pc - back), 2);
+                                if ((b1 & 0xFF87u) == 0x4780u) ++blxr; // blx reg
+                            }
+                            if (blxr >= 2) {
+                                out.render_fov_tanf_lo = pc - 4ULL;
+                                out.render_fov_tanf_hi = pc + 12ULL;
+                            }
                         }
+                        if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
                     }
-                    if (out.race_fov_tanf_lo) break;
+                    if (out.race_fov_tanf_lo && out.render_fov_tanf_lo) break;
                 }
             }
         }
     }
 
-    // CGlobal::game_DrawHUD entry point on unstripped ARM32 builds.
+    // Race HUD entry points on unstripped ARM32 builds.
     out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
+    out.fn_hud_layout_render = FindExportAddr(mod, "_ZN9HudLayout6RenderERK10RaceCamera");
+    out.fn_hud_setup_opponents = FindExportAddr(mod, "_ZN9HudLayout19SetupOpponentRenderERK10RaceCamera");
+    out.fn_in_game_show_ui = FindExportAddr(mod, "_ZN12InGameScreen10ShowGameUIEv");
+    out.fn_in_game_hide_ui = FindExportAddr(mod, "_ZN12InGameScreen9HideAllUIEv");
+    if (!out.fn_in_game_hide_ui) {
+        out.fn_in_game_hide_ui = FindExportAddr(mod, "_ZN12InGameScreen11HideButtonsEv");
+    }
 }
 
 } // namespace
@@ -1358,12 +1542,17 @@ std::string Rr3PatchSites::FormatSummary(uint64_t load_bias) const {
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "arch=%s usleep=0x%llx fov=0x%llx hud=0x%llx resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
+        "arch=%s usleep=0x%llx fov=0x%llx(ren=0x%llx) hud=0x%llx(lay=0x%llx/opp=0x%llx/ui=0x%llx->0x%llx) resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
         "devCfg=0x%llx(+0x%x/ss=0x%x/pix=0x%x/lod=0x%x) scr=0x%llx gfx=0x%llx(fbo=0x%x) layout=0x%llx(set=0x%llx)",
         is_arm32 ? (is_thumb ? "thumb2" : "arm32") : "arm64",
         menu_usleep_lo ? rel((menu_usleep_lo + menu_usleep_hi) / 2) : 0ULL,
         race_fov_tanf_lo ? rel(race_fov_tanf_lo + 4ULL) : 0ULL,
+        render_fov_tanf_lo ? rel(render_fov_tanf_lo + 4ULL) : 0ULL,
         rel(fn_game_draw_hud & ~1ULL),
+        rel(fn_hud_layout_render & ~1ULL),
+        rel(fn_hud_setup_opponents & ~1ULL),
+        rel(fn_in_game_show_ui & ~1ULL),
+        rel(fn_in_game_hide_ui & ~1ULL),
         rel(resize_skip_insn),
         quality_tier_insns.size(),
         rel(skip_2048_insn),

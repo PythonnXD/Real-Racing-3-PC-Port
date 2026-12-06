@@ -147,7 +147,12 @@ void TestElfLoadRealLibs() {
     CHECK(sites.menu_usleep_lo != 0 && sites.menu_usleep_hi != 0);
     CHECK(b + 0x12af104ULL >= sites.menu_usleep_lo && b + 0x12af104ULL <= sites.menu_usleep_hi);
     CHECK(b + 0x1340fecULL >= sites.race_fov_tanf_lo && b + 0x1340fecULL <= sites.race_fov_tanf_hi);
+    CHECK(b + 0x1199890ULL >= sites.render_fov_tanf_lo && b + 0x1199890ULL <= sites.render_fov_tanf_hi);
     CHECK(sites.fn_game_draw_hud == b + 0xb19cb8ULL);
+    CHECK(sites.fn_hud_layout_render == b + 0xf682a0ULL);
+    CHECK(sites.fn_hud_setup_opponents == b + 0xf690b8ULL);
+    CHECK(sites.fn_in_game_show_ui == b + 0xdf5d50ULL);
+    CHECK(sites.fn_in_game_hide_ui == b + 0xdf5f3cULL);
     CHECK(sites.resize_skip_insn == b + 0x12ae40cULL);
     CHECK(sites.quality_tier_insns.size() == 2);
     CHECK((sites.quality_tier_insns[0] == b + 0x12ad664ULL && sites.quality_tier_insns[1] == b + 0x12adbd4ULL) ||

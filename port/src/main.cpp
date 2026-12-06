@@ -799,8 +799,11 @@ int main(int argc, char** argv) {
     int camera_fov = std::clamp(cfg.camera_fov, 70, 150);
     if (patches.race_fov_tanf_lo && patches.race_fov_tanf_hi) {
         bionic.SetRaceFovTanfRange(patches.race_fov_tanf_lo, patches.race_fov_tanf_hi);
-        bionic.SetRaceFovDegrees(camera_fov);
     }
+    if (patches.render_fov_tanf_lo && patches.render_fov_tanf_hi) {
+        bionic.SetRenderFovTanfRange(patches.render_fov_tanf_lo, patches.render_fov_tanf_hi);
+    }
+    bionic.SetRaceFovDegrees(camera_fov);
     patches.ApplyResizeSkipPatch();
     {
         // Native RR3 quality tier selection (ApplyPlatformSettings / ndActivity::loadSettings):
@@ -964,26 +967,63 @@ int main(int argc, char** argv) {
     };
     sync_joystick_highlight(/*force=*/true);
 
-    // Live F9 toggle to hide/show the in-race HUD (CGlobal::game_DrawHUD) while leaving menus untouched.
-    GuestPatchSite race_hud_hook{};
-    bool hide_race_hud = false;
-    if (patches.fn_game_draw_hud) {
-        race_hud_hook.is_thumb = cpu.IsArm32() && ((patches.fn_game_draw_hud & 1ULL) != 0);
-        race_hud_hook.addr = patches.fn_game_draw_hud & ~1ULL;
-        race_hud_hook.orig_insn = *reinterpret_cast<const uint32_t*>(race_hud_hook.addr);
-    }
-    auto apply_race_hud_visibility = [&]() {
-        if (!race_hud_hook.addr) return;
-        uint32_t insn = race_hud_hook.orig_insn;
-        if (hide_race_hud) {
-            if (cpu.IsArm32()) {
-                insn = race_hud_hook.is_thumb ? 0xBF004770u : 0xE12FFF1Eu;
-            } else {
-                insn = 0xD65F03C0u; // ret
+    // Live F9 toggle to hide/show the in-race HUD (HudLayout + opponent tags + InGameScreen top bar + touch HUD)
+    // while leaving pause and career menus untouched.
+    struct RaceHudHookSite {
+        uint64_t addr = 0;
+        uint32_t orig_insn = 0;
+        uint32_t hidden_insn = 0;
+    };
+    std::vector<RaceHudHookSite> race_hud_hooks;
+    auto add_ret_hook = [&](uint64_t fn_va) {
+        if (!fn_va) return;
+        const bool is_thumb = cpu.IsArm32() && ((fn_va & 1ULL) != 0);
+        const uint64_t addr = fn_va & ~1ULL;
+        const uint32_t ret_insn = cpu.IsArm32() ? (is_thumb ? 0xBF004770u : 0xE12FFF1Eu) : 0xD65F03C0u;
+        race_hud_hooks.push_back({addr, *reinterpret_cast<const uint32_t*>(addr), ret_insn});
+    };
+    add_ret_hook(patches.fn_game_draw_hud);
+    add_ret_hook(patches.fn_hud_layout_render);
+    add_ret_hook(patches.fn_hud_setup_opponents);
+    if (patches.fn_in_game_show_ui && patches.fn_in_game_hide_ui) {
+        const bool show_thumb = cpu.IsArm32() && ((patches.fn_in_game_show_ui & 1ULL) != 0);
+        const bool hide_thumb = cpu.IsArm32() && ((patches.fn_in_game_hide_ui & 1ULL) != 0);
+        const uint64_t src = patches.fn_in_game_show_ui & ~1ULL;
+        const uint64_t dst = patches.fn_in_game_hide_ui & ~1ULL;
+        if (!cpu.IsArm32()) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
+            if (delta >= -(128LL << 20) && delta < (128LL << 20)) {
+                const uint32_t br = 0x14000000u | (static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFu);
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), br});
+            }
+        } else if (!show_thumb && !hide_thumb) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src + 8ULL);
+            if (delta >= -(32LL << 20) && delta < (32LL << 20)) {
+                const uint32_t br = 0xEA000000u | (static_cast<uint32_t>(delta >> 2) & 0x00FFFFFFu);
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), br});
+            }
+        } else if (show_thumb && hide_thumb) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src + 4ULL);
+            if ((delta & 1LL) == 0 && delta >= -(16LL << 20) && delta < (16LL << 20)) {
+                const uint32_t s = static_cast<uint32_t>((delta >> 24) & 1LL);
+                const uint32_t i1 = static_cast<uint32_t>((delta >> 23) & 1LL);
+                const uint32_t i2 = static_cast<uint32_t>((delta >> 22) & 1LL);
+                const uint32_t j1 = (~(i1 ^ s)) & 1u;
+                const uint32_t j2 = (~(i2 ^ s)) & 1u;
+                const uint32_t imm10 = static_cast<uint32_t>((delta >> 12) & 0x3FFLL);
+                const uint32_t imm11 = static_cast<uint32_t>((delta >> 1) & 0x7FFLL);
+                const uint32_t hw1 = 0xF000u | (s << 10) | imm10;
+                const uint32_t hw2 = 0x9000u | (j1 << 13) | (j2 << 11) | imm11;
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), (hw2 << 16) | hw1});
             }
         }
-        *reinterpret_cast<uint32_t*>(race_hud_hook.addr) = insn;
-        cpu.InvalidateCodeRange(race_hud_hook.addr, 4);
+    }
+    bool hide_race_hud = false;
+    auto apply_race_hud_visibility = [&]() {
+        for (const auto& s : race_hud_hooks) {
+            *reinterpret_cast<uint32_t*>(s.addr) = hide_race_hud ? s.hidden_insn : s.orig_insn;
+            cpu.InvalidateCodeRange(s.addr, 4);
+        }
     };
 
     auto req_export = [&](const char* name) -> uint64_t {
@@ -1043,6 +1083,7 @@ int main(int argc, char** argv) {
     std::string rpc_track;
     uint64_t prev_race_cam_hits = bionic.RaceCamHitCount();
     uint64_t prev_menu_usleep_hits = bionic.MenuUsleepHitCount();
+    bool last_frame_was_menu = true;
     if (cfg.discord_rpc) {
         discord_rpc.Start(cfg.discord_app_id, BuildRr3DiscordActivity(rpc_state, ""));
     }
@@ -1295,7 +1336,7 @@ int main(int argc, char** argv) {
                 show_input_telemetry = !show_input_telemetry;
                 if (!show_input_telemetry) gles.SetInputTelemetry(false, 0.0f, 0.0f, 0.0f);
                 show_overlay_toast(show_input_telemetry ? "Input telemetry on" : "Input telemetry off", 1.8);
-            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && race_hud_hook.addr) {
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && !race_hud_hooks.empty()) {
                 hide_race_hud = !hide_race_hud;
                 apply_race_hud_visibility();
                 show_overlay_toast(hide_race_hud ? "Race HUD hidden" : "Race HUD shown", 1.8);
@@ -1386,10 +1427,19 @@ int main(int argc, char** argv) {
         }
         for (auto& tk : timed_keys) {
             if (tk.state == 0 && elapsed_total >= tk.start_sec) {
-                input.SetKeyState(tk.key, true);
+                if (tk.key == SDLK_F3 || tk.key == SDLK_F4 || tk.key == SDLK_F9) {
+                    SDL_Event ev{};
+                    ev.type = SDL_KEYDOWN;
+                    ev.key.keysym.sym = tk.key;
+                    SDL_PushEvent(&ev);
+                } else {
+                    input.SetKeyState(tk.key, true);
+                }
                 tk.state = 1;
             } else if (tk.state == 1 && elapsed_total >= tk.end_sec) {
-                input.SetKeyState(tk.key, false);
+                if (tk.key != SDLK_F3 && tk.key != SDLK_F4 && tk.key != SDLK_F9) {
+                    input.SetKeyState(tk.key, false);
+                }
                 tk.state = 2;
             }
         }
@@ -1584,7 +1634,10 @@ int main(int argc, char** argv) {
             cpu.ResetSvcProfile();
         }
         gles.ResetFrameCounters();
+        const uint64_t pre_menu_hits = bionic.MenuUsleepHitCount();
+        bionic.SetRaceFovActive(!last_frame_was_menu && vfs.LastTrackScene() == "race");
         cpu.CallGuest(fn_view_render, {env_ptr, act, 2ULL, 0ULL});
+        last_frame_was_menu = (bionic.MenuUsleepHitCount() != pre_menu_hits);
         if (pending_post_resize_sync && !cpu.IsArm32() && patches.g_screen_got) {
             ++pending_resize_frames;
             auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
@@ -1744,9 +1797,8 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F4:Input F9:HUD F10:Mode F11:FS F12:Shot",
+                          "Real Racing 3 PC [%s]%s | F3:FPS F4:Input F9:HUD F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
-                          fps, input.ConnectedGamepadCount() + input.ConnectedWheelCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
             if (cfg.discord_rpc) {
