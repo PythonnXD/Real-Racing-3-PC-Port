@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -119,6 +120,19 @@ int main(int, char**) {
     assert(act_race.state == "Racing at Spa-Francorchamps");
     auto act_race_generic = BuildRr3DiscordActivity(Rr3PresenceState::Racing, "");
     assert(act_race_generic.state == "In a Race");
+
+    // Verify overlapped DiscordRpcClient Start + UpdateActivity + Shutdown returns promptly without hanging.
+    {
+        DiscordRpcClient rpc;
+        rpc.Start("123456789012345678", act_menu);
+        rpc.UpdateActivity(act_race, true);
+        const auto t0 = std::chrono::steady_clock::now();
+        rpc.Shutdown();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        assert(ms < 2000);
+    }
 
     std::printf("test_smoke PASS (SDL %d.%d.%d, zlib %s, Dynarmic 19+23=%llu, Discord IPC OK)\n",
                 ver.major, ver.minor, ver.patch, zlibVersion(), static_cast<unsigned long long>(res));

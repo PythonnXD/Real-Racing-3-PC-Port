@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -2713,6 +2714,8 @@ bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
                                   ec);
         }
         if (ec) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(pre_dir, rm_ec);
             out_status = "Stopped restore because safety backup failed (" + ec.message() + ").";
             return false;
         }
@@ -2776,11 +2779,18 @@ const char* ExceptionCodeName(uint32_t code) {
     }
 }
 
+// Windows MINIDUMP_EXCEPTION_INFORMATION uses 4-byte packing on x64 (size 16, ExceptionPointers @ +4).
+#pragma pack(push, 4)
 struct MiniDumpExceptionInfoCompat {
     DWORD ThreadId;
     EXCEPTION_POINTERS* ExceptionPointers;
     BOOL ClientPointers;
 };
+#pragma pack(pop)
+
+static_assert(sizeof(MiniDumpExceptionInfoCompat) == 16, "MINIDUMP_EXCEPTION_INFORMATION must be 16 bytes");
+static_assert(offsetof(MiniDumpExceptionInfoCompat, ExceptionPointers) == 4, "ExceptionPointers must sit at +4");
+static_assert(offsetof(MiniDumpExceptionInfoCompat, ClientPointers) == 12, "ClientPointers must sit at +12");
 
 using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE hProcess,
                                           DWORD ProcessId,

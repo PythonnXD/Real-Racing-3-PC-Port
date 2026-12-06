@@ -18,39 +18,105 @@ constexpr uint32_t kIpcOpClose     = 2;
 constexpr uint32_t kIpcOpPing      = 3;
 constexpr uint32_t kIpcOpPong      = 4;
 
-bool WriteAllPipe(HANDLE h, const uint8_t* data, size_t len) {
+bool WriteAllPipe(HANDLE h, const uint8_t* data, size_t len,
+                  const std::atomic<bool>& stop, int timeout_ms) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
     size_t sent = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool success = true;
     while (sent < len) {
+        if (stop.load(std::memory_order_acquire)) {
+            success = false;
+            break;
+        }
+        ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
         DWORD chunk = 0;
-        if (!WriteFile(h, data + sent, static_cast<DWORD>(len - sent), &chunk, nullptr) || chunk == 0) {
-            return false;
+        BOOL ok = WriteFile(h, data + sent, static_cast<DWORD>(len - sent), &chunk, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) {
+                success = false;
+                break;
+            }
+            for (;;) {
+                const DWORD w = WaitForSingleObject(ev, 50);
+                if (w == WAIT_OBJECT_0) {
+                    if (!GetOverlappedResult(h, &ov, &chunk, FALSE)) {
+                        success = false;
+                    }
+                    break;
+                }
+                if (w != WAIT_TIMEOUT || stop.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    CancelIoEx(h, &ov);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(h, &ov, &ignored, TRUE);
+                    success = false;
+                    break;
+                }
+            }
+            if (!success) break;
+        }
+        if (chunk == 0) {
+            success = false;
+            break;
         }
         sent += chunk;
     }
-    return true;
+    CloseHandle(ev);
+    return success && sent == len;
 }
 
 bool ReadExactPipe(HANDLE h, uint8_t* dst, size_t len, const std::atomic<bool>& stop, int timeout_ms) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
     size_t got = 0;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (got < len && !stop.load(std::memory_order_acquire)) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
-            return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool success = true;
+    while (got < len) {
+        if (stop.load(std::memory_order_acquire)) {
+            success = false;
+            break;
         }
-        if (avail == 0) {
-            if (std::chrono::steady_clock::now() >= deadline) return false;
-            Sleep(25);
-            continue;
-        }
-        DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, len - got));
+        ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
         DWORD n = 0;
-        if (!ReadFile(h, dst + got, to_read, &n, nullptr) || n == 0) {
-            return false;
+        BOOL ok = ReadFile(h, dst + got, static_cast<DWORD>(len - got), &n, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) {
+                success = false;
+                break;
+            }
+            for (;;) {
+                const DWORD w = WaitForSingleObject(ev, 50);
+                if (w == WAIT_OBJECT_0) {
+                    if (!GetOverlappedResult(h, &ov, &n, FALSE)) {
+                        success = false;
+                    }
+                    break;
+                }
+                if (w != WAIT_TIMEOUT || stop.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    CancelIoEx(h, &ov);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(h, &ov, &ignored, TRUE);
+                    success = false;
+                    break;
+                }
+            }
+            if (!success) break;
+        }
+        if (n == 0) {
+            success = false;
+            break;
         }
         got += n;
     }
-    return got == len;
+    CloseHandle(ev);
+    return success && got == len;
 }
 
 bool ReadIpcFrame(HANDLE h, uint32_t& out_op, std::string& out_body,
@@ -69,15 +135,19 @@ bool ReadIpcFrame(HANDLE h, uint32_t& out_op, std::string& out_body,
     return true;
 }
 
-HANDLE ConnectDiscordPipe() {
-    for (int idx = 0; idx < 10; ++idx) {
+HANDLE ConnectDiscordPipe(int start_idx, int& out_idx) {
+    for (int k = 0; k < 10; ++k) {
+        const int idx = (start_idx + k) % 10;
         wchar_t path[64]{};
         swprintf_s(path, L"\\\\.\\pipe\\discord-ipc-%d", idx);
-        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
+            out_idx = idx;
             return h;
         }
     }
+    out_idx = -1;
     return INVALID_HANDLE_VALUE;
 }
 
@@ -300,17 +370,22 @@ void DiscordRpcClient::Shutdown() {
 void DiscordRpcClient::WorkerLoop() {
     const DWORD pid = GetCurrentProcessId();
     uint64_t nonce_seq = 1;
+    int next_pipe_idx = 0;
+    int consecutive_hs_fail = 0;
 
     while (!stop_.load(std::memory_order_acquire)) {
-        HANDLE pipe = ConnectDiscordPipe();
+        int used_idx = -1;
+        HANDLE pipe = ConnectDiscordPipe(next_pipe_idx, used_idx);
         if (pipe == INVALID_HANDLE_VALUE) {
+            consecutive_hs_fail = 0;
+            next_pipe_idx = 0;
             // Discord not running yet; retry gently every 8s while staying instantly interruptible.
             for (int i = 0; i < 40 && !stop_.load(std::memory_order_acquire); ++i) Sleep(200);
             continue;
         }
 
         auto hs = EncodeDiscordIpcFrame(kIpcOpHandshake, BuildDiscordHandshakeJson(app_id_));
-        bool ok = WriteAllPipe(pipe, hs.data(), hs.size());
+        bool ok = WriteAllPipe(pipe, hs.data(), hs.size(), stop_, 2000);
         uint32_t op = 0;
         std::string resp;
         if (ok) {
@@ -332,7 +407,7 @@ void DiscordRpcClient::WorkerLoop() {
             std::string nonce = "rr3-" + std::to_string(pid) + "-" + std::to_string(nonce_seq++);
             auto act_frame = EncodeDiscordIpcFrame(
                 kIpcOpFrame, BuildDiscordSetActivityJson(pid, nonce, epoch, snap));
-            if (!WriteAllPipe(pipe, act_frame.data(), act_frame.size())) {
+            if (!WriteAllPipe(pipe, act_frame.data(), act_frame.size(), stop_, 2000)) {
                 return false;
             }
             sent_ver = ver;
@@ -342,11 +417,20 @@ void DiscordRpcClient::WorkerLoop() {
 
         if (ok) {
             ok = send_latest_activity();
-            if (ok && IsVerboseLogging()) {
-                std::fprintf(stdout, "[DISCORD] Rich Presence connected (app_id=%s)\n", app_id_.c_str());
+            if (ok) {
+                consecutive_hs_fail = 0;
+                if (IsVerboseLogging()) {
+                    std::fprintf(stdout, "[DISCORD] Rich Presence connected (app_id=%s, pipe=%d)\n",
+                                 app_id_.c_str(), used_idx);
+                }
             }
-        } else if (IsVerboseLogging()) {
-            std::fprintf(stderr, "[DISCORD] Handshake failed (op=%u): %s\n", op, resp.c_str());
+        } else {
+            ++consecutive_hs_fail;
+            next_pipe_idx = (used_idx + 1) % 10;
+            if (IsVerboseLogging()) {
+                std::fprintf(stderr, "[DISCORD] Handshake failed on pipe %d (op=%u): %s\n",
+                             used_idx, op, resp.c_str());
+            }
         }
 
         // Keep session alive, push live activity updates, respond to pings, and exit on Shutdown().
@@ -372,7 +456,7 @@ void DiscordRpcClient::WorkerLoop() {
                 if (in_op == kIpcOpClose) break;
                 if (in_op == kIpcOpPing) {
                     auto pong = EncodeDiscordIpcFrame(kIpcOpPong, in_body);
-                    if (!WriteAllPipe(pipe, pong.data(), pong.size())) break;
+                    if (!WriteAllPipe(pipe, pong.data(), pong.size(), stop_, 1000)) break;
                 }
             } else {
                 Sleep(200);
@@ -383,11 +467,17 @@ void DiscordRpcClient::WorkerLoop() {
             std::string clr = "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(pid) +
                               ",\"activity\":null},\"nonce\":\"rr3-clear\"}";
             auto clr_frame = EncodeDiscordIpcFrame(kIpcOpFrame, clr);
-            WriteAllPipe(pipe, clr_frame.data(), clr_frame.size());
+            std::atomic<bool> no_stop{false};
+            WriteAllPipe(pipe, clr_frame.data(), clr_frame.size(), no_stop, 300);
         }
         CloseHandle(pipe);
 
         if (!stop_.load(std::memory_order_acquire)) {
+            // Try the next pipe slot immediately after a dead-slot handshake failure before backing off.
+            if (consecutive_hs_fail > 0 && consecutive_hs_fail < 10) {
+                continue;
+            }
+            consecutive_hs_fail = 0;
             for (int i = 0; i < 40 && !stop_.load(std::memory_order_acquire); ++i) Sleep(200);
         }
     }

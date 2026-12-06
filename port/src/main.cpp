@@ -942,7 +942,8 @@ int main(int argc, char** argv) {
     bool highlight_suppressed = false;
     auto sync_joystick_highlight = [&](bool force) {
         if (highlight_hooks.empty()) return;
-        const bool want_suppress = (input.ConnectedGamepadCount() == 0);
+        const bool want_suppress =
+            (input.ConnectedGamepadCount() == 0 && input.ConnectedWheelCount() == 0);
         if (!force && want_suppress == highlight_suppressed) return;
         highlight_suppressed = want_suppress;
         for (const auto& s : highlight_hooks) {
@@ -1044,6 +1045,8 @@ int main(int argc, char** argv) {
     }
     bool running = true;
     bool mouse_down = false;
+    float last_touch_x = 0.0f;
+    float last_touch_y = 0.0f;
     int frame = 0;
     const auto run_start = std::chrono::steady_clock::now();
     auto last_frame_t = run_start;
@@ -1206,6 +1209,12 @@ int main(int argc, char** argv) {
                     do_resize(nw, nh, "Window resized");
                 }
             } else if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                if (mouse_down && fn_touch_end) {
+                    cpu.CallGuestTyped(fn_touch_end, {
+                        GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                        GuestCallArg::I32(0), GuestCallArg::F32(last_touch_x), GuestCallArg::F32(last_touch_y), GuestCallArg::I32(1)
+                    });
+                }
                 mouse_down = false;
                 input.CancelWheelScroll(synth_touches);
                 dispatch_synth_touches(synth_touches);
@@ -1224,6 +1233,8 @@ int main(int argc, char** argv) {
                     mouse_down = true;
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.button.x, e.button.y, sx, sy);
+                    last_touch_x = sx;
+                    last_touch_y = sy;
                     cpu.CallGuestTyped(fn_touch_begin, {
                         GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
                         GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
@@ -1235,6 +1246,8 @@ int main(int argc, char** argv) {
                 } else if (mouse_down && fn_touch_move) {
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
+                    last_touch_x = sx;
+                    last_touch_y = sy;
                     cpu.CallGuestTyped(fn_touch_move, {
                         GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
                         GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
@@ -1730,18 +1743,20 @@ int main(int argc, char** argv) {
             std::snprintf(title, sizeof(title),
                           "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F4:Input F9:HUD F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
-                          fps, input.ConnectedGamepadCount(),
+                          fps, input.ConnectedGamepadCount() + input.ConnectedWheelCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
             if (cfg.discord_rpc) {
                 const uint64_t cur_race_hits = bionic.RaceCamHitCount();
                 const uint64_t cur_menu_hits = bionic.MenuUsleepHitCount();
-                const bool race_active = (cur_race_hits != prev_race_cam_hits);
                 const bool menu_active = (cur_menu_hits != prev_menu_usleep_hits);
+                const std::string scene = vfs.LastTrackScene();
+                const bool race_active =
+                    (cur_race_hits != prev_race_cam_hits) ||
+                    (patches.race_fov_tanf_lo == 0 && scene == "race" && !menu_active);
                 prev_race_cam_hits = cur_race_hits;
                 prev_menu_usleep_hits = cur_menu_hits;
 
-                const std::string scene = vfs.LastTrackScene();
                 Rr3PresenceState next_state = rpc_state;
                 if (race_active) {
                     next_state = Rr3PresenceState::Racing;

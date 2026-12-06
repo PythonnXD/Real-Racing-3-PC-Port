@@ -1722,6 +1722,23 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         char magic[4]{};
         df.read(magic, 4);
         CHECK(df.gcount() == 4 && magic[0] == 'M' && magic[1] == 'D' && magic[2] == 'M' && magic[3] == 'P');
+
+        // Also test non-null EXCEPTION_POINTERS to verify 4-byte-packed MINIDUMP_EXCEPTION_INFORMATION on x64.
+        CONTEXT seh_ctx{};
+        RtlCaptureContext(&seh_ctx);
+        EXCEPTION_RECORD seh_rec{};
+        seh_rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        seh_rec.ExceptionAddress = reinterpret_cast<PVOID>(seh_ctx.Rip);
+        EXCEPTION_POINTERS seh_ep{};
+        seh_ep.ExceptionRecord = &seh_rec;
+        seh_ep.ContextRecord = &seh_ctx;
+        const fs::path dmp_seh = tmp / "crashes" / "test_dump_seh.dmp";
+        CHECK(WriteCrashMinidumpFile(dmp_seh, &seh_ep));
+        CHECK(fs::is_regular_file(dmp_seh, ec));
+        std::ifstream df2(dmp_seh, std::ios::binary);
+        char magic2[4]{};
+        df2.read(magic2, 4);
+        CHECK(df2.gcount() == 4 && magic2[0] == 'M' && magic2[1] == 'D' && magic2[2] == 'M' && magic2[3] == 'P');
     }
 
     fs::remove_all(tmp, ec);
