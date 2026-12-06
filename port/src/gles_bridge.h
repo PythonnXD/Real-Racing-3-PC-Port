@@ -39,6 +39,7 @@ public:
     void GetPresentRect(int& out_x, int& out_y, int& out_w, int& out_h) const;
     bool IsFixedHeightDynamicAspect() const { return fixed_render_h_ > 0; }
     bool HasScaleFbo() const { return scale_fbo_ != 0; }
+    int AppliedMsaaSamples() const { return applied_msaa_samples_; }
 
     // Reads back the current rendered frame as top-down RGBA8 pixels (for --dump-frame / screenshots).
     bool ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
@@ -90,9 +91,12 @@ public:
 
 private:
     uint64_t WrapDynamicProc(const char* name);
+    AntiAliasingMode EffectiveAaMode() const;
+    uint32_t ActiveDefaultFbo() const { return msaa_fbo_ ? msaa_fbo_ : scale_fbo_; }
     bool NeedsScaleFbo() const;
     void RebuildScaleFbo();
     void DestroyScaleFbo();
+    void ResolveMsaaFbo();
     void BlitScaleFboToBackbuffer();
     void DestroyOverlay();
     void DrawOverlayToBackbuffer();
@@ -112,14 +116,32 @@ private:
 
     // Optional supersampling / fixed-height dynamic-aspect presentation FBO
     int fixed_render_h_ = 0;
+    int applied_msaa_samples_ = 0;
+    uint32_t msaa_fbo_ = 0;
+    uint32_t msaa_color_rb_ = 0;
+    uint32_t msaa_depth_rb_ = 0;
     uint32_t scale_fbo_ = 0;
     uint32_t scale_color_tex_ = 0;
     uint32_t scale_depth_rb_ = 0;
     uint32_t pp_fbo_ = 0;
     uint32_t pp_color_tex_ = 0;
+    uint32_t smaa_edges_fbo_ = 0;
+    uint32_t smaa_edges_tex_ = 0;
+    uint32_t smaa_weights_fbo_ = 0;
+    uint32_t smaa_weights_tex_ = 0;
     uint32_t fxaa_prog_ = 0;
     int fxaa_u_tex_ = -1;
     int fxaa_u_texel_ = -1;
+    uint32_t smaa_edge_prog_ = 0;
+    int smaa_edge_u_tex_ = -1;
+    int smaa_edge_u_texel_ = -1;
+    uint32_t smaa_weight_prog_ = 0;
+    int smaa_weight_u_edges_ = -1;
+    int smaa_weight_u_texel_ = -1;
+    uint32_t smaa_blend_prog_ = 0;
+    int smaa_blend_u_tex_ = -1;
+    int smaa_blend_u_weights_ = -1;
+    int smaa_blend_u_texel_ = -1;
     uint32_t blit_prog_ = 0;
     uint32_t blit_vbo_ = 0;
     int blit_u_tex_ = -1;

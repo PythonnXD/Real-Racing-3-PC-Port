@@ -325,6 +325,32 @@ const char* TonemapModeToString(TonemapMode mode) {
     return "off";
 }
 
+AntiAliasingMode ParseAntiAliasingMode(const std::string& val, AntiAliasingMode fallback) {
+    std::string low = ToLower(Trim(val));
+    if (low == "off" || low == "none" || low == "0" || low == "false") return AntiAliasingMode::Off;
+    if (low == "fxaa") return AntiAliasingMode::Fxaa;
+    if (low == "smaa" || low == "smaa1x" || low == "smaa_1x") return AntiAliasingMode::Smaa;
+    return fallback;
+}
+
+const char* AntiAliasingModeToString(AntiAliasingMode mode) {
+    switch (mode) {
+        case AntiAliasingMode::Off:  return "off";
+        case AntiAliasingMode::Fxaa: return "fxaa";
+        case AntiAliasingMode::Smaa: return "smaa";
+    }
+    return "off";
+}
+
+const char* AntiAliasingModeToDisplayName(AntiAliasingMode mode) {
+    switch (mode) {
+        case AntiAliasingMode::Off:  return "Off";
+        case AntiAliasingMode::Fxaa: return "FXAA";
+        case AntiAliasingMode::Smaa: return "SMAA";
+    }
+    return "Off";
+}
+
 WindowGeometry ComputeSafeWindowGeometry(WindowMode mode,
                                          int req_w, int req_h,
                                          int display_x, int display_y, int display_w, int display_h,
@@ -404,6 +430,7 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
     }
     bool explicit_window_mode = false;
     bool explicit_quality = false;
+    bool explicit_aa_mode = false;
     bool explicit_brake_2 = false;
     std::string legacy_handbrake;
     auto parse_opt_key = [](const std::string& v) -> std::string {
@@ -460,6 +487,9 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 cfg.camera_fov = std::clamp(std::stoi(val), 70, 150);
             } else if (key == "fxaa") {
                 cfg.fxaa = ParseBool(val);
+            } else if (key == "aa_mode") {
+                cfg.aa_mode = ParseAntiAliasingMode(val, cfg.aa_mode);
+                explicit_aa_mode = true;
             } else if (key == "scaling_filter") {
                 cfg.scaling_filter = ParseScalingFilter(val, cfg.scaling_filter);
             } else if (key == "sharpen") {
@@ -550,6 +580,10 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
         cfg.quality_preset = cfg.high_quality_preset ? QualityPreset::Ultra : QualityPreset::High;
     }
     cfg.high_quality_preset = (cfg.quality_preset == QualityPreset::Ultra);
+    if (!explicit_aa_mode) {
+        cfg.aa_mode = cfg.fxaa ? AntiAliasingMode::Fxaa : AntiAliasingMode::Off;
+    }
+    cfg.fxaa = (cfg.aa_mode == AntiAliasingMode::Fxaa);
     cfg.fullscreen = (cfg.window_mode == WindowMode::Fullscreen);
     cfg.borderless = (cfg.window_mode == WindowMode::Borderless);
     ApplyPortableDefaultPaths(cfg);
@@ -565,6 +599,9 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
     if (!out.is_open()) {
         return false;
     }
+    const AntiAliasingMode eff_aa = (cfg.aa_mode != AntiAliasingMode::Off)
+                                        ? cfg.aa_mode
+                                        : (cfg.fxaa ? AntiAliasingMode::Fxaa : AntiAliasingMode::Off);
     out << "[display]\n"
         << "# window_mode: windowed | borderless | fullscreen\n"
         << "window_mode=" << WindowModeToString(cfg.window_mode) << "\n"
@@ -583,7 +620,9 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "msaa_samples=" << cfg.msaa_samples << "\n"
         << "extended_draw_distance=" << (cfg.extended_draw_distance ? "true" : "false") << "\n"
         << "camera_fov=" << cfg.camera_fov << "\n"
-        << "fxaa=" << (cfg.fxaa ? "true" : "false") << "\n"
+        << "# aa_mode: off | fxaa | smaa\n"
+        << "aa_mode=" << AntiAliasingModeToString(eff_aa) << "\n"
+        << "fxaa=" << ((eff_aa == AntiAliasingMode::Fxaa) ? "true" : "false") << "\n"
         << "# scaling_filter: bilinear | bicubic | lanczos | fsr | nearest\n"
         << "scaling_filter=" << ScalingFilterToString(cfg.scaling_filter) << "\n"
         << "sharpen=" << cfg.sharpen << "\n"

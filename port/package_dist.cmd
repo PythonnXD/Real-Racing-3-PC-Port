@@ -42,6 +42,8 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo msaa_samples=0
     echo extended_draw_distance=false
     echo camera_fov=90
+    echo # aa_mode: off ^| fxaa ^| smaa
+    echo aa_mode=off
     echo fxaa=false
     echo # scaling_filter: bilinear ^| bicubic ^| lanczos ^| fsr ^| nearest
     echo scaling_filter=bilinear

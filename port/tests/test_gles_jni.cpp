@@ -703,10 +703,91 @@ void test_post_process_fxaa_and_cas() {
     CHECK(px_r(aces_buf, 64, 64) > 190 && px_r(aces_buf, 64, 64) < 245);
     CHECK(px_r(film_buf, 64, 64) > 180 && px_r(film_buf, 64, 64) < 245);
 
-    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa=%d, cas=%d/%d vs %d/%d, gamma_mid=%d, vib_rg=%d/%d, txt=%d, con=%d/%d, tm=%d/%d)\n",
-                fxaa_mid_grays, edge_left, edge_right, flat_left, flat_right,
+    // 5. SMAA 1x (smooths 45-degree diagonal while preserving 1px axis-aligned white text cross at 255)
+    //    and Hardware MSAA 4x FBO (resolves cleanly on both ReadPixelsRgba and backbuffer blit).
+    std::vector<uint8_t> smaa_diag, smaa_txt, msaa_buf;
+    {
+        auto run_aa = [&](int msaa_samples, AntiAliasingMode aa_mode, int scene_mode, std::vector<uint8_t>& out_rgba) {
+            CpuRuntime cpu;
+            ElfLoader loader(cpu);
+            GlesBridge gles(cpu);
+            PcConfig cfg{};
+            cfg.width = 128;
+            cfg.height = 128;
+            cfg.render_scale = 1.0f;
+            cfg.vsync = false;
+            cfg.msaa_samples = msaa_samples;
+            cfg.aa_mode = aa_mode;
+            CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
+            CHECK(gles.HasScaleFbo());
+            if (msaa_samples >= 2) {
+                CHECK(gles.AppliedMsaaSamples() >= 2);
+            }
+            gles.RegisterSymbols(loader);
+            const uint64_t fn_clear_color = loader.FindHostSymbol("glClearColor");
+            const uint64_t fn_clear = loader.FindHostSymbol("glClear");
+            const uint64_t fn_enable = loader.FindHostSymbol("glEnable");
+            const uint64_t fn_disable = loader.FindHostSymbol("glDisable");
+            const uint64_t fn_scissor = loader.FindHostSymbol("glScissor");
+            auto set_color = [&](float r, float g, float b, float a) {
+                alignas(16) float rgba[4] = {r, g, b, a};
+                cpu.CallGuest(reinterpret_cast<uint64_t>(col_page),
+                              {fn_clear_color, reinterpret_cast<uint64_t>(rgba)});
+            };
+            if (scene_mode == 0) {
+                // 45-degree diagonal staircase
+                set_color(0.0f, 0.0f, 0.0f, 1.0f);
+                cpu.CallGuest(fn_clear, {0x4000ULL});
+                set_color(1.0f, 1.0f, 1.0f, 1.0f);
+                cpu.CallGuest(fn_enable, {0x0C11ULL});
+                for (int y = 16; y < 112; ++y) {
+                    cpu.CallGuest(fn_scissor, {static_cast<uint64_t>(y), static_cast<uint64_t>(y),
+                                               static_cast<uint64_t>(112 - y), 1ULL});
+                    cpu.CallGuest(fn_clear, {0x4000ULL});
+                }
+                cpu.CallGuest(fn_disable, {0x0C11ULL});
+            } else {
+                // Crisp 1px white cross on dark gray background
+                set_color(0.25f, 0.25f, 0.25f, 1.0f);
+                cpu.CallGuest(fn_clear, {0x4000ULL});
+                set_color(1.0f, 1.0f, 1.0f, 1.0f);
+                cpu.CallGuest(fn_enable, {0x0C11ULL});
+                cpu.CallGuest(fn_scissor, {32ULL, 64ULL, 64ULL, 1ULL});
+                cpu.CallGuest(fn_clear, {0x4000ULL});
+                cpu.CallGuest(fn_scissor, {64ULL, 32ULL, 1ULL, 64ULL});
+                cpu.CallGuest(fn_clear, {0x4000ULL});
+                cpu.CallGuest(fn_disable, {0x0C11ULL});
+            }
+            int ow = 0, oh = 0;
+            CHECK(gles.ReadPixelsRgba(out_rgba, ow, oh, true, false));
+            CHECK(ow == 128 && oh == 128);
+            if (msaa_samples >= 2) {
+                // Also verify non-backbuffer ReadPixelsRgba resolves MSAA cleanly.
+                std::vector<uint8_t> raw_msaa;
+                int mw = 0, mh = 0;
+                CHECK(gles.ReadPixelsRgba(raw_msaa, mw, mh, false, false));
+                CHECK(mw == 128 && mh == 128);
+                CHECK(px_r(raw_msaa, 64, 63) == 255);
+            }
+            gles.Shutdown();
+        };
+        run_aa(0, AntiAliasingMode::Smaa, 0, smaa_diag);
+        run_aa(0, AntiAliasingMode::Smaa, 1, smaa_txt);
+        run_aa(4, AntiAliasingMode::Off, 1, msaa_buf);
+    }
+    int smaa_mid_grays = 0;
+    for (size_t i = 0; i < smaa_diag.size(); i += 4) {
+        if (smaa_diag[i] > 15 && smaa_diag[i] < 240) ++smaa_mid_grays;
+    }
+    CHECK(smaa_mid_grays > 50);
+    CHECK(px_r(smaa_txt, 64, 63) == 255); // SMAA preserves 1px UI text stems with zero blur
+    CHECK(px_r(msaa_buf, 64, 63) == 255); // MSAA 4x resolves 1px UI text cleanly
+
+    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa=%d, smaa=%d, cas=%d/%d vs %d/%d, gamma_mid=%d, vib_rg=%d/%d, txt=%d/%d/%d, con=%d/%d, tm=%d/%d)\n",
+                fxaa_mid_grays, smaa_mid_grays, edge_left, edge_right, flat_left, flat_right,
                 px_r(gam_buf, 64, 64), vib_r, vib_g,
-                px_r(fxaa_cas_txt, 64, 63), px_r(con_buf, 16, 64), px_r(con_buf, 110, 64),
+                px_r(fxaa_cas_txt, 64, 63), px_r(smaa_txt, 64, 63), px_r(msaa_buf, 64, 63),
+                px_r(con_buf, 16, 64), px_r(con_buf, 110, 64),
                 px_r(aces_buf, 64, 64), px_r(film_buf, 64, 64));
 
     VirtualFree(col_page, 0, MEM_RELEASE);

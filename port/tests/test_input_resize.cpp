@@ -646,6 +646,8 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(!out_cfg.show_fps_overlay);
     CHECK(out_cfg.camera_fov == 90);
     CHECK(!out_cfg.fxaa);
+    CHECK(out_cfg.aa_mode == AntiAliasingMode::Off);
+    CHECK(out_cfg.msaa_samples == 0);
     CHECK(out_cfg.scaling_filter == ScalingFilter::Bilinear);
     CHECK(std::fabs(out_cfg.sharpen) < 0.001f);
     CHECK(std::fabs(out_cfg.gamma - 1.0f) < 0.001f);
@@ -656,7 +658,9 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(!out_cfg.show_input_telemetry);
     out_cfg.show_fps_overlay = true;
     out_cfg.camera_fov = 115;
-    out_cfg.fxaa = true;
+    out_cfg.msaa_samples = 4;
+    out_cfg.aa_mode = AntiAliasingMode::Smaa;
+    out_cfg.fxaa = false;
     out_cfg.scaling_filter = ScalingFilter::Fsr;
     out_cfg.sharpen = 0.65f;
     out_cfg.gamma = 1.25f;
@@ -691,7 +695,9 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(in_cfg.verbose_logs);
     CHECK(in_cfg.show_fps_overlay);
     CHECK(in_cfg.camera_fov == 115);
-    CHECK(in_cfg.fxaa);
+    CHECK(in_cfg.msaa_samples == 4);
+    CHECK(in_cfg.aa_mode == AntiAliasingMode::Smaa);
+    CHECK(!in_cfg.fxaa);
     CHECK(in_cfg.scaling_filter == ScalingFilter::Fsr);
     CHECK(std::fabs(in_cfg.sharpen - 0.65f) < 0.01f);
     CHECK(std::fabs(in_cfg.gamma - 1.25f) < 0.01f);

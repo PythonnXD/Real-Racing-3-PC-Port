@@ -333,7 +333,8 @@ enum class HitKind {
     ToggleWinterTheme,
     ToggleExtDraw,
     GraphicsSubTab,
-    ToggleFxaa,
+    MsaaSeg,
+    AaModeSeg,
     DropScaleFilter,
     SliderSharpen,
     SliderGamma,
@@ -1904,7 +1905,8 @@ public:
     SpringState sp_winter;
     SpringState sp_ext_draw;
     SpringState sp_gfx_subtab;
-    SpringState sp_fxaa;
+    SpringState sp_msaa;
+    SpringState sp_aa_mode;
     SpringState sp_tonemap;
     SpringState sp_verbose;
     SpringState sp_online_mode;
@@ -2206,8 +2208,15 @@ public:
         sp_fps_overlay.Snap(cfg.show_fps_overlay ? 1.0f : 0.0f);
         sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
+        auto msaa_to_seg = [](int s) -> int {
+            if (s >= 8) return 3;
+            if (s >= 4) return 2;
+            if (s >= 2) return 1;
+            return 0;
+        };
         sp_gfx_subtab.Snap(static_cast<float>(graphics_subtab));
-        sp_fxaa.Snap(cfg.fxaa ? 1.0f : 0.0f);
+        sp_msaa.Snap(static_cast<float>(msaa_to_seg(cfg.msaa_samples)));
+        sp_aa_mode.Snap(static_cast<float>(static_cast<int>(cfg.aa_mode)));
         sp_tonemap.Snap(static_cast<float>(static_cast<int>(cfg.tonemap)));
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
@@ -2243,7 +2252,8 @@ public:
         moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_ext_draw.Step(dt, 0.18f);
         moving |= sp_gfx_subtab.Step(dt, 0.22f);
-        moving |= sp_fxaa.Step(dt, 0.18f);
+        moving |= sp_msaa.Step(dt, 0.22f);
+        moving |= sp_aa_mode.Step(dt, 0.22f);
         moving |= sp_tonemap.Step(dt, 0.22f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
@@ -3182,21 +3192,29 @@ public:
                 draw_txt(kContentX + 16, 498, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
                 DrawToggleSwitch(g, kContentX + kContentW - 60, 486, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
             } else {
-                // Sub-tab 1: Post-processing & scaling (y=96..246)
-                DrawGroupedContainer(g, kContentX, 96, kContentW, 150, {146, 196});
+                // Sub-tab 1: Anti-aliasing & scaling (y=96..296)
+                DrawGroupedContainer(g, kContentX, 96, kContentW, 200, {146, 196, 246});
 
-                draw_txt(kContentX + 16, 96, 260, 50, L"FXAA", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 109, sp_fxaa.val, HitKind::ToggleFxaa);
+                const int msaa_seg = (cfg.msaa_samples >= 8) ? 3 : ((cfg.msaa_samples >= 4) ? 2 : ((cfg.msaa_samples >= 2) ? 1 : 0));
+                draw_txt(kContentX + 16, 96, 180, 50, L"MSAA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 105, kContentW - 266, 32,
+                              {L"Off", L"2x", L"4x", L"8x"},
+                              msaa_seg, sp_msaa.val, HitKind::MsaaSeg);
 
-                draw_txt(kContentX + 16, 146, 220, 50, L"Scaling filter", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 146, 180, 50, L"Post AA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 155, kContentW - 266, 32,
+                              {L"Off", L"FXAA", L"SMAA"},
+                              static_cast<int>(cfg.aa_mode), sp_aa_mode.val, HitKind::AaModeSeg);
+
+                draw_txt(kContentX + 16, 196, 220, 50, L"Scaling filter", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     const int sf_idx = std::clamp(static_cast<int>(cfg.scaling_filter), 0,
                                                   static_cast<int>(std::size(kScaleFilterChoices)) - 1);
-                    DrawDropdownButton(g, f_body, kContentX + 356, 155, 156, 32,
+                    DrawDropdownButton(g, f_body, kContentX + 356, 205, 156, 32,
                                        kScaleFilterChoices[sf_idx].label, HitKind::DropScaleFilter);
                 }
 
-                draw_txt(kContentX + 16, 196, 220, 50, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 246, 220, 50, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t shp_buf[16];
                     const int shp_pct = static_cast<int>(std::lround(cfg.sharpen * 100.0f));
@@ -3205,32 +3223,32 @@ public:
                     } else {
                         std::swprintf(shp_buf, std::size(shp_buf), L"%d%%", shp_pct);
                     }
-                    DrawSlider(g, f_mono, kContentX + 250, 197, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 247, kContentW - 266, 48,
                                cfg.sharpen, shp_buf, HitKind::SliderSharpen);
                 }
 
-                // Group 2: Color & tone (y=260..460)
-                DrawGroupedContainer(g, kContentX, 260, kContentW, 200, {310, 360, 410});
+                // Group 2: Color & tone (y=308..508)
+                DrawGroupedContainer(g, kContentX, 308, kContentW, 200, {358, 408, 458});
 
-                draw_txt(kContentX + 16, 260, 220, 50, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 308, 220, 50, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t gam_buf[16];
                     std::swprintf(gam_buf, std::size(gam_buf), L"%.2f", cfg.gamma);
                     const float gam_norm = (cfg.gamma - 0.50f) / (1.80f - 0.50f);
-                    DrawSlider(g, f_mono, kContentX + 250, 261, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 309, kContentW - 266, 48,
                                gam_norm, gam_buf, HitKind::SliderGamma);
                 }
 
-                draw_txt(kContentX + 16, 310, 220, 50, L"Contrast", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 358, 220, 50, L"Contrast", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t con_buf[16];
                     std::swprintf(con_buf, std::size(con_buf), L"%.2f", cfg.contrast);
                     const float con_norm = (cfg.contrast - 0.50f) / (1.50f - 0.50f);
-                    DrawSlider(g, f_mono, kContentX + 250, 311, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 359, kContentW - 266, 48,
                                con_norm, con_buf, HitKind::SliderContrast);
                 }
 
-                draw_txt(kContentX + 16, 360, 220, 50, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 408, 220, 50, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t vib_buf[16];
                     const int vib_pct = static_cast<int>(std::lround(cfg.vibrance * 100.0f));
@@ -3240,12 +3258,12 @@ public:
                         std::swprintf(vib_buf, std::size(vib_buf), L"%d%%", vib_pct);
                     }
                     const float vib_norm = (cfg.vibrance - (-0.50f)) / (1.00f - (-0.50f));
-                    DrawSlider(g, f_mono, kContentX + 250, 361, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 409, kContentW - 266, 48,
                                vib_norm, vib_buf, HitKind::SliderVibrance);
                 }
 
-                draw_txt(kContentX + 16, 410, 180, 50, L"Tonemap", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSegmented(g, f_sub_semi, kContentX + 250, 419, kContentW - 266, 32,
+                draw_txt(kContentX + 16, 458, 180, 50, L"Tonemap", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 467, kContentW - 266, 32,
                               {L"Off", L"ACES", L"Filmic"},
                               static_cast<int>(cfg.tonemap), sp_tonemap.val, HitKind::TonemapModeSeg);
             }
@@ -3756,13 +3774,31 @@ public:
                     StartAnimTimer();
                 }
                 break;
-            case HitKind::ToggleFxaa:
-                cfg.fxaa = !cfg.fxaa;
-                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
-                dirty = true;
-                SetToast(L"Unsaved changes");
-                StartAnimTimer();
+            case HitKind::MsaaSeg: {
+                static constexpr int kMsaaVals[4] = {0, 2, 4, 8};
+                const int clamped = std::clamp(idx, 0, 3);
+                if (cfg.msaa_samples != kMsaaVals[clamped]) {
+                    cfg.msaa_samples = kMsaaVals[clamped];
+                    sp_msaa.target = static_cast<float>(clamped);
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                    StartAnimTimer();
+                }
                 break;
+            }
+            case HitKind::AaModeSeg: {
+                const int clamped = std::clamp(idx, 0, 2);
+                const auto next_aa = static_cast<AntiAliasingMode>(clamped);
+                if (cfg.aa_mode != next_aa) {
+                    cfg.aa_mode = next_aa;
+                    cfg.fxaa = (next_aa == AntiAliasingMode::Fxaa);
+                    sp_aa_mode.target = static_cast<float>(clamped);
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                    StartAnimTimer();
+                }
+                break;
+            }
             case HitKind::DropScaleFilter: {
                 std::vector<std::wstring> items;
                 for (const auto& f : kScaleFilterChoices) items.emplace_back(f.label);
@@ -3791,6 +3827,8 @@ public:
             }
             case HitKind::BtnResetPostFx: {
                 PcConfig def;
+                cfg.msaa_samples = def.msaa_samples;
+                cfg.aa_mode = def.aa_mode;
                 cfg.fxaa = def.fxaa;
                 cfg.scaling_filter = def.scaling_filter;
                 cfg.sharpen = def.sharpen;
@@ -3798,7 +3836,8 @@ public:
                 cfg.contrast = def.contrast;
                 cfg.vibrance = def.vibrance;
                 cfg.tonemap = def.tonemap;
-                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
+                sp_msaa.target = 0.0f;
+                sp_aa_mode.target = static_cast<float>(static_cast<int>(cfg.aa_mode));
                 sp_tonemap.target = static_cast<float>(static_cast<int>(cfg.tonemap));
                 dirty = true;
                 SetToast(L"Post-processing reset", kColGreen);
@@ -4239,7 +4278,8 @@ public:
                 sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
-                sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
+                sp_msaa.target = 0.0f;
+                sp_aa_mode.target = static_cast<float>(static_cast<int>(cfg.aa_mode));
                 sp_tonemap.target = static_cast<float>(static_cast<int>(cfg.tonemap));
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;

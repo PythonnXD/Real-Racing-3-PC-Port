@@ -34,6 +34,12 @@ enum class TonemapMode {
     Filmic,
 };
 
+enum class AntiAliasingMode {
+    Off,
+    Fxaa,
+    Smaa,
+};
+
 struct WindowGeometry {
     int x = 0;
     int y = 0;
@@ -58,7 +64,8 @@ struct PcConfig {
     bool high_quality_preset = true; // legacy alias (true -> Ultra, false -> High)
     bool extended_draw_distance = false;
     int camera_fov = 90; // 70..150 horizontal FOV scale (90 = game default)
-    bool fxaa = false;
+    bool fxaa = false; // legacy alias (synced with aa_mode == AntiAliasingMode::Fxaa)
+    AntiAliasingMode aa_mode = AntiAliasingMode::Off;
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     float sharpen = 0.0f; // 0.0..1.0 CAS/RCAS sharpening strength
     float gamma = 1.0f;   // 0.50..1.80 display gamma (>1 brightens midtones)
@@ -143,6 +150,10 @@ const char* ScalingFilterToDisplayName(ScalingFilter filter);
 
 TonemapMode ParseTonemapMode(const std::string& val, TonemapMode fallback = TonemapMode::Off);
 const char* TonemapModeToString(TonemapMode mode);
+
+AntiAliasingMode ParseAntiAliasingMode(const std::string& val, AntiAliasingMode fallback = AntiAliasingMode::Off);
+const char* AntiAliasingModeToString(AntiAliasingMode mode);
+const char* AntiAliasingModeToDisplayName(AntiAliasingMode mode);
 
 // Global lock-free verbose logging flag shared across all runtime subsystems.
 void SetVerboseLogging(bool enabled);

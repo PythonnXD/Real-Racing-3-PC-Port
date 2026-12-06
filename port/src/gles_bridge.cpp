@@ -654,14 +654,9 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
     };
 
     EGLConfig egl_cfg = nullptr;
-    int req_msaa = (cfg_.msaa_samples >= 2 && fixed_render_h_ == 0 && std::fabs(scale - 1.0f) < 0.01f)
-                       ? cfg_.msaa_samples
-                       : 0;
-    if (!choose_cfg(req_msaa, egl_cfg)) {
-        if (!choose_cfg(0, egl_cfg)) {
-            std::fprintf(stderr, "[GLES] eglChooseConfig failed (err=0x%x)\n", eglGetError());
-            return false;
-        }
+    if (!choose_cfg(0, egl_cfg)) {
+        std::fprintf(stderr, "[GLES] eglChooseConfig failed (err=0x%x)\n", eglGetError());
+        return false;
     }
 
     const EGLint surf_attribs[] = { EGL_NONE };
@@ -774,20 +769,29 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
         RebuildScaleFbo();
     }
 
-    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d, filter=%s%s%s%s)\n",
+    const AntiAliasingMode aa = EffectiveAaMode();
+    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d, filter=%s%s%s%s%s)\n",
                  major, minor, gl_vendor_.c_str(), gl_renderer_.c_str(), gl_version_.c_str(),
                  applied_anisotropy_, max_anisotropy_, scale, render_w_, render_h_,
                  ScalingFilterToString(cfg_.scaling_filter),
-                 cfg_.fxaa ? ", fxaa=on" : "",
+                 applied_msaa_samples_ >= 2 ? (", msaa=" + std::to_string(applied_msaa_samples_) + "x").c_str() : "",
+                 aa != AntiAliasingMode::Off ? (aa == AntiAliasingMode::Smaa ? ", aa=smaa" : ", aa=fxaa") : "",
                  cfg_.sharpen > 0.001f ? ", cas=on" : "",
                  cfg_.tonemap != TonemapMode::Off ? (cfg_.tonemap == TonemapMode::Aces ? ", tm=aces" : ", tm=filmic") : "");
     return true;
 }
 
+AntiAliasingMode GlesBridge::EffectiveAaMode() const {
+    if (cfg_.aa_mode != AntiAliasingMode::Off) return cfg_.aa_mode;
+    return cfg_.fxaa ? AntiAliasingMode::Fxaa : AntiAliasingMode::Off;
+}
+
 bool GlesBridge::NeedsScaleFbo() const {
     const float scale = std::clamp(cfg_.render_scale, 0.25f, 4.0f);
     return fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f ||
-           cfg_.fxaa || cfg_.scaling_filter != ScalingFilter::Bilinear ||
+           cfg_.msaa_samples >= 2 ||
+           EffectiveAaMode() != AntiAliasingMode::Off ||
+           cfg_.scaling_filter != ScalingFilter::Bilinear ||
            cfg_.sharpen > 0.001f ||
            std::fabs(cfg_.gamma - 1.0f) > 0.005f ||
            std::fabs(cfg_.contrast - 1.0f) > 0.005f ||
@@ -815,16 +819,34 @@ void GlesBridge::Shutdown() {
 }
 
 void GlesBridge::DestroyScaleFbo() {
+    if (msaa_fbo_) { glDeleteFramebuffers(1, &msaa_fbo_); msaa_fbo_ = 0; }
+    if (msaa_color_rb_) { glDeleteRenderbuffers(1, &msaa_color_rb_); msaa_color_rb_ = 0; }
+    if (msaa_depth_rb_) { glDeleteRenderbuffers(1, &msaa_depth_rb_); msaa_depth_rb_ = 0; }
+    applied_msaa_samples_ = 0;
     if (scale_fbo_) { glDeleteFramebuffers(1, &scale_fbo_); scale_fbo_ = 0; }
     if (scale_color_tex_) { glDeleteTextures(1, &scale_color_tex_); scale_color_tex_ = 0; }
     if (scale_depth_rb_) { glDeleteRenderbuffers(1, &scale_depth_rb_); scale_depth_rb_ = 0; }
     if (pp_fbo_) { glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0; }
     if (pp_color_tex_) { glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0; }
+    if (smaa_edges_fbo_) { glDeleteFramebuffers(1, &smaa_edges_fbo_); smaa_edges_fbo_ = 0; }
+    if (smaa_edges_tex_) { glDeleteTextures(1, &smaa_edges_tex_); smaa_edges_tex_ = 0; }
+    if (smaa_weights_fbo_) { glDeleteFramebuffers(1, &smaa_weights_fbo_); smaa_weights_fbo_ = 0; }
+    if (smaa_weights_tex_) { glDeleteTextures(1, &smaa_weights_tex_); smaa_weights_tex_ = 0; }
     if (fxaa_prog_) { glDeleteProgram(fxaa_prog_); fxaa_prog_ = 0; }
+    if (smaa_edge_prog_) { glDeleteProgram(smaa_edge_prog_); smaa_edge_prog_ = 0; }
+    if (smaa_weight_prog_) { glDeleteProgram(smaa_weight_prog_); smaa_weight_prog_ = 0; }
+    if (smaa_blend_prog_) { glDeleteProgram(smaa_blend_prog_); smaa_blend_prog_ = 0; }
     if (blit_prog_) { glDeleteProgram(blit_prog_); blit_prog_ = 0; }
     if (blit_vbo_) { glDeleteBuffers(1, &blit_vbo_); blit_vbo_ = 0; }
     fxaa_u_tex_ = -1;
     fxaa_u_texel_ = -1;
+    smaa_edge_u_tex_ = -1;
+    smaa_edge_u_texel_ = -1;
+    smaa_weight_u_edges_ = -1;
+    smaa_weight_u_texel_ = -1;
+    smaa_blend_u_tex_ = -1;
+    smaa_blend_u_weights_ = -1;
+    smaa_blend_u_texel_ = -1;
     blit_u_tex_ = -1;
     blit_u_texel_ = -1;
     blit_u_src_size_ = -1;
@@ -836,7 +858,33 @@ void GlesBridge::DestroyScaleFbo() {
     blit_u_tonemap_ = -1;
 }
 
+void GlesBridge::ResolveMsaaFbo() {
+    if (!msaa_fbo_ || !scale_fbo_) return;
+    using FnBlitFb = void(GL_APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    static auto fn_blit = []() -> FnBlitFb {
+        auto p = reinterpret_cast<FnBlitFb>(eglGetProcAddress("glBlitFramebuffer"));
+        if (!p) p = reinterpret_cast<FnBlitFb>(eglGetProcAddress("glBlitFramebufferANGLE"));
+        return p;
+    }();
+    if (!fn_blit) return;
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, msaa_fbo_);
+    glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, scale_fbo_);
+    fn_blit(0, 0, render_w_, render_h_, 0, 0, render_w_, render_h_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+}
+
 void GlesBridge::RebuildScaleFbo() {
+    if (msaa_fbo_) {
+        glDeleteFramebuffers(1, &msaa_fbo_); msaa_fbo_ = 0;
+        glDeleteRenderbuffers(1, &msaa_color_rb_); msaa_color_rb_ = 0;
+        glDeleteRenderbuffers(1, &msaa_depth_rb_); msaa_depth_rb_ = 0;
+    }
+    applied_msaa_samples_ = 0;
     if (scale_fbo_) {
         glDeleteFramebuffers(1, &scale_fbo_); scale_fbo_ = 0;
         glDeleteTextures(1, &scale_color_tex_); scale_color_tex_ = 0;
@@ -846,10 +894,37 @@ void GlesBridge::RebuildScaleFbo() {
         glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0;
         glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0;
     }
+    if (smaa_edges_fbo_) {
+        glDeleteFramebuffers(1, &smaa_edges_fbo_); smaa_edges_fbo_ = 0;
+        glDeleteTextures(1, &smaa_edges_tex_); smaa_edges_tex_ = 0;
+    }
+    if (smaa_weights_fbo_) {
+        glDeleteFramebuffers(1, &smaa_weights_fbo_); smaa_weights_fbo_ = 0;
+        glDeleteTextures(1, &smaa_weights_tex_); smaa_weights_tex_ = 0;
+    }
     GLint prev_fbo = 0, prev_tex = 0, prev_rb = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+
+    auto make_color_fbo = [&](uint32_t& out_fbo, uint32_t& out_tex) -> bool {
+        glGenTextures(1, &out_tex);
+        glBindTexture(GL_TEXTURE_2D, out_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, render_w_, render_h_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &out_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out_tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &out_fbo); out_fbo = 0;
+            glDeleteTextures(1, &out_tex); out_tex = 0;
+            return false;
+        }
+        return true;
+    };
 
     glGenTextures(1, &scale_color_tex_);
     glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
@@ -877,24 +952,65 @@ void GlesBridge::RebuildScaleFbo() {
         render_w_ = window_w_;
         render_h_ = window_h_;
     } else {
-        // Intermediate post-process FBO isolates FXAA from CAS/scaling so sharpening reads post-AA neighbors.
-        if (cfg_.fxaa) {
-            glGenTextures(1, &pp_color_tex_);
-            glBindTexture(GL_TEXTURE_2D, pp_color_tex_);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, render_w_, render_h_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-            glGenFramebuffers(1, &pp_fbo_);
-            glBindFramebuffer(GL_FRAMEBUFFER, pp_fbo_);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pp_color_tex_, 0);
-            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-                glDeleteFramebuffers(1, &pp_fbo_); pp_fbo_ = 0;
-                glDeleteTextures(1, &pp_color_tex_); pp_color_tex_ = 0;
+        // Optional hardware MSAA render FBO (resolved into scale_fbo_ before post-FX/blit).
+        if (cfg_.msaa_samples >= 2) {
+            using FnRbMsaa = void(GL_APIENTRY*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+            using FnBlitFb = void(GL_APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+            static auto fn_rb_msaa = []() -> FnRbMsaa {
+                auto p = reinterpret_cast<FnRbMsaa>(eglGetProcAddress("glRenderbufferStorageMultisample"));
+                if (!p) p = reinterpret_cast<FnRbMsaa>(eglGetProcAddress("glRenderbufferStorageMultisampleANGLE"));
+                return p;
+            }();
+            static auto fn_blit = []() -> FnBlitFb {
+                auto p = reinterpret_cast<FnBlitFb>(eglGetProcAddress("glBlitFramebuffer"));
+                if (!p) p = reinterpret_cast<FnBlitFb>(eglGetProcAddress("glBlitFramebufferANGLE"));
+                return p;
+            }();
+            if (fn_rb_msaa && fn_blit) {
+                GLint max_s = 0;
+                glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_s);
+                if (max_s < 2) max_s = 8;
+                const int want = std::min(cfg_.msaa_samples, max_s);
+                const int candidates[] = {want, 4, 2};
+                for (int s : candidates) {
+                    if (s < 2 || s > want) continue;
+                    glGenRenderbuffers(1, &msaa_color_rb_);
+                    glBindRenderbuffer(GL_RENDERBUFFER, msaa_color_rb_);
+                    fn_rb_msaa(GL_RENDERBUFFER, s, 0x8058 /* GL_RGBA8_OES */, render_w_, render_h_);
+                    glGenRenderbuffers(1, &msaa_depth_rb_);
+                    glBindRenderbuffer(GL_RENDERBUFFER, msaa_depth_rb_);
+                    fn_rb_msaa(GL_RENDERBUFFER, s, GL_DEPTH24_STENCIL8_OES, render_w_, render_h_);
+                    glGenFramebuffers(1, &msaa_fbo_);
+                    glBindFramebuffer(GL_FRAMEBUFFER, msaa_fbo_);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msaa_color_rb_);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msaa_depth_rb_);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, msaa_depth_rb_);
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                        applied_msaa_samples_ = s;
+                        break;
+                    }
+                    glDeleteFramebuffers(1, &msaa_fbo_); msaa_fbo_ = 0;
+                    glDeleteRenderbuffers(1, &msaa_color_rb_); msaa_color_rb_ = 0;
+                    glDeleteRenderbuffers(1, &msaa_depth_rb_); msaa_depth_rb_ = 0;
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo());
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_);
+        }
+
+        const AntiAliasingMode aa = EffectiveAaMode();
+        // Intermediate post-process FBO isolates FXAA/SMAA from CAS/scaling so sharpening reads post-AA neighbors.
+        if (aa != AntiAliasingMode::Off) {
+            make_color_fbo(pp_fbo_, pp_color_tex_);
+            if (aa == AntiAliasingMode::Smaa) {
+                if (!make_color_fbo(smaa_edges_fbo_, smaa_edges_tex_) ||
+                    !make_color_fbo(smaa_weights_fbo_, smaa_weights_tex_)) {
+                    if (smaa_edges_fbo_) { glDeleteFramebuffers(1, &smaa_edges_fbo_); smaa_edges_fbo_ = 0; }
+                    if (smaa_edges_tex_) { glDeleteTextures(1, &smaa_edges_tex_); smaa_edges_tex_ = 0; }
+                    if (smaa_weights_fbo_) { glDeleteFramebuffers(1, &smaa_weights_fbo_); smaa_weights_fbo_ = 0; }
+                    if (smaa_weights_tex_) { glDeleteTextures(1, &smaa_weights_tex_); smaa_weights_tex_ = 0; }
+                }
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo());
         }
 
         auto compile_prog = [](const char* vs_src, const char* fs_src, const char* label) -> GLuint {
@@ -933,7 +1049,7 @@ void GlesBridge::RebuildScaleFbo() {
             "varying vec2 vUv;\n"
             "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
 
-        if (cfg_.fxaa && !fxaa_prog_) {
+        if (aa == AntiAliasingMode::Fxaa && !fxaa_prog_) {
             // Tuned FXAA 3.11 edge-search shader: inspects N/S/E/W first and limits subpixel smear
             // so 3D edges smooth cleanly without chewing up thin 1px UI text.
             static const char* kFxaaFs =
@@ -1033,6 +1149,158 @@ void GlesBridge::RebuildScaleFbo() {
             fxaa_prog_ = compile_prog(kVs, kFxaaFs, "FXAA");
             fxaa_u_tex_ = glGetUniformLocation(fxaa_prog_, "uTex");
             fxaa_u_texel_ = glGetUniformLocation(fxaa_prog_, "uTexelSize");
+        }
+
+        if (aa == AntiAliasingMode::Smaa && !smaa_edge_prog_) {
+            // SMAA 1x Pass 1: Color edge detection with local contrast adaptation (preserves crisp UI fonts).
+            static const char* kSmaaEdgeFs =
+                "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+                "precision highp float;\n"
+                "#else\n"
+                "precision mediump float;\n"
+                "#endif\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "uniform vec2 uTexelSize;\n"
+                "float maxCh(vec3 v) { return max(v.r, max(v.g, v.b)); }\n"
+                "void main() {\n"
+                "    vec3 c  = texture2D(uTex, vUv).rgb;\n"
+                "    vec3 cL = texture2D(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb;\n"
+                "    vec3 cT = texture2D(uTex, vUv + vec2(0.0, -uTexelSize.y)).rgb;\n"
+                "    float dL = maxCh(abs(c - cL));\n"
+                "    float dT = maxCh(abs(c - cT));\n"
+                "    vec2 edges = step(vec2(0.08), vec2(dL, dT));\n"
+                "    if (edges.x + edges.y < 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+                "    vec3 cR  = texture2D(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb;\n"
+                "    vec3 cB  = texture2D(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb;\n"
+                "    vec3 cLL = texture2D(uTex, vUv + vec2(-2.0 * uTexelSize.x, 0.0)).rgb;\n"
+                "    vec3 cTT = texture2D(uTex, vUv + vec2(0.0, -2.0 * uTexelSize.y)).rgb;\n"
+                "    float maxD = max(max(dL, dT), max(maxCh(abs(c - cR)), maxCh(abs(c - cB))));\n"
+                "    maxD = max(maxD, max(maxCh(abs(cL - cLL)), maxCh(abs(cT - cTT))));\n"
+                "    edges *= step(vec2(0.5 * maxD), vec2(dL, dT));\n"
+                "    gl_FragColor = vec4(edges.x, edges.y, 0.0, 1.0);\n"
+                "}\n";
+
+            // SMAA 1x Pass 2: Morphological edge-length search + analytic trapezoid coverage weights.
+            static const char* kSmaaWeightFs =
+                "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+                "precision highp float;\n"
+                "#else\n"
+                "precision mediump float;\n"
+                "#endif\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uEdges;\n"
+                "uniform vec2 uTexelSize;\n"
+                "vec2 smaaArea(float d1, float d2, float e1, float e2) {\n"
+                "    float len = d1 + d2 + 1.0;\n"
+                "    float wPos = 0.0;\n"
+                "    float wNeg = 0.0;\n"
+                "    if (abs(e1) > 0.5 && abs(e2) < 0.5) {\n"
+                "        float a = max(0.0, 0.5 * (1.0 - (d1 + 0.5) / len));\n"
+                "        if (e1 > 0.0) wPos = a; else wNeg = a;\n"
+                "    } else if (abs(e2) > 0.5 && abs(e1) < 0.5) {\n"
+                "        float a = max(0.0, 0.5 * (1.0 - (d2 + 0.5) / len));\n"
+                "        if (e2 > 0.0) wPos = a; else wNeg = a;\n"
+                "    } else if (e1 * e2 < -0.5) {\n"
+                "        float p = (d1 + 0.5) / len;\n"
+                "        if (len <= 1.5) {\n"
+                "            wPos = 0.25;\n"
+                "            wNeg = 0.25;\n"
+                "        } else if (p < 0.5) {\n"
+                "            float a = 0.5 - p;\n"
+                "            if (e1 > 0.0) wPos = a; else wNeg = a;\n"
+                "        } else {\n"
+                "            float a = p - 0.5;\n"
+                "            if (e2 > 0.0) wPos = a; else wNeg = a;\n"
+                "        }\n"
+                "    }\n"
+                "    return vec2(wPos, wNeg);\n"
+                "}\n"
+                "void main() {\n"
+                "    vec2 e = texture2D(uEdges, vUv).rg;\n"
+                "    vec4 w = vec4(0.0);\n"
+                "    if (e.g > 0.5) {\n"
+                "        float dL = 0.0; float dR = 0.0;\n"
+                "        for (int i = 1; i <= 12; ++i) {\n"
+                "            if (texture2D(uEdges, vUv + vec2(-float(i) * uTexelSize.x, 0.0)).g > 0.5) dL = float(i);\n"
+                "            else break;\n"
+                "        }\n"
+                "        for (int i = 1; i <= 12; ++i) {\n"
+                "            if (texture2D(uEdges, vUv + vec2( float(i) * uTexelSize.x, 0.0)).g > 0.5) dR = float(i);\n"
+                "            else break;\n"
+                "        }\n"
+                "        float leftUp   = texture2D(uEdges, vUv + vec2(-dL * uTexelSize.x, -uTexelSize.y)).r;\n"
+                "        float leftDn   = texture2D(uEdges, vUv + vec2(-dL * uTexelSize.x,  0.0)).r;\n"
+                "        float rightUp  = texture2D(uEdges, vUv + vec2((dR + 1.0) * uTexelSize.x, -uTexelSize.y)).r;\n"
+                "        float rightDn  = texture2D(uEdges, vUv + vec2((dR + 1.0) * uTexelSize.x,  0.0)).r;\n"
+                "        float c1 = (leftUp > 0.5 ? 1.0 : 0.0) - (leftDn > 0.5 ? 1.0 : 0.0);\n"
+                "        float c2 = (rightUp > 0.5 ? 1.0 : 0.0) - (rightDn > 0.5 ? 1.0 : 0.0);\n"
+                "        w.rg = smaaArea(dL, dR, c1, c2);\n"
+                "    }\n"
+                "    if (e.r > 0.5) {\n"
+                "        float dU = 0.0; float dD = 0.0;\n"
+                "        for (int i = 1; i <= 12; ++i) {\n"
+                "            if (texture2D(uEdges, vUv + vec2(0.0, -float(i) * uTexelSize.y)).r > 0.5) dU = float(i);\n"
+                "            else break;\n"
+                "        }\n"
+                "        for (int i = 1; i <= 12; ++i) {\n"
+                "            if (texture2D(uEdges, vUv + vec2(0.0,  float(i) * uTexelSize.y)).r > 0.5) dD = float(i);\n"
+                "            else break;\n"
+                "        }\n"
+                "        float upLeft   = texture2D(uEdges, vUv + vec2(-uTexelSize.x, -dU * uTexelSize.y)).g;\n"
+                "        float upRight  = texture2D(uEdges, vUv + vec2( 0.0,          -dU * uTexelSize.y)).g;\n"
+                "        float dnLeft   = texture2D(uEdges, vUv + vec2(-uTexelSize.x, (dD + 1.0) * uTexelSize.y)).g;\n"
+                "        float dnRight  = texture2D(uEdges, vUv + vec2( 0.0,          (dD + 1.0) * uTexelSize.y)).g;\n"
+                "        float c1 = (upLeft > 0.5 ? 1.0 : 0.0) - (upRight > 0.5 ? 1.0 : 0.0);\n"
+                "        float c2 = (dnLeft > 0.5 ? 1.0 : 0.0) - (dnRight > 0.5 ? 1.0 : 0.0);\n"
+                "        w.ba = smaaArea(dU, dD, c1, c2);\n"
+                "    }\n"
+                "    gl_FragColor = w;\n"
+                "}\n";
+
+            // SMAA 1x Pass 3: Neighborhood blending along dominant morphological edge axis.
+            static const char* kSmaaBlendFs =
+                "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+                "precision highp float;\n"
+                "#else\n"
+                "precision mediump float;\n"
+                "#endif\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "uniform sampler2D uWeights;\n"
+                "uniform vec2 uTexelSize;\n"
+                "void main() {\n"
+                "    vec4 wSelf  = texture2D(uWeights, vUv);\n"
+                "    float wR    = texture2D(uWeights, vUv + vec2(uTexelSize.x, 0.0)).a;\n"
+                "    float wB    = texture2D(uWeights, vUv + vec2(0.0, uTexelSize.y)).g;\n"
+                "    vec4 a = vec4(wR, wB, wSelf.b, wSelf.r);\n"
+                "    if (dot(a, vec4(1.0)) < 0.0001) {\n"
+                "        gl_FragColor = texture2D(uTex, vUv);\n"
+                "        return;\n"
+                "    }\n"
+                "    bool horz = max(a.x, a.z) > max(a.y, a.w);\n"
+                "    vec2 off1 = horz ? vec2(a.x, 0.0) : vec2(0.0, a.y);\n"
+                "    vec2 off2 = horz ? vec2(-a.z, 0.0) : vec2(0.0, -a.w);\n"
+                "    vec2 blendW = horz ? vec2(a.x, a.z) : vec2(a.y, a.w);\n"
+                "    float sumW = max(blendW.x + blendW.y, 0.0001);\n"
+                "    blendW /= sumW;\n"
+                "    vec4 c1 = texture2D(uTex, vUv + off1 * uTexelSize);\n"
+                "    vec4 c2 = texture2D(uTex, vUv + off2 * uTexelSize);\n"
+                "    gl_FragColor = c1 * blendW.x + c2 * blendW.y;\n"
+                "}\n";
+
+            smaa_edge_prog_ = compile_prog(kVs, kSmaaEdgeFs, "SMAA Edge");
+            smaa_edge_u_tex_ = glGetUniformLocation(smaa_edge_prog_, "uTex");
+            smaa_edge_u_texel_ = glGetUniformLocation(smaa_edge_prog_, "uTexelSize");
+
+            smaa_weight_prog_ = compile_prog(kVs, kSmaaWeightFs, "SMAA Weight");
+            smaa_weight_u_edges_ = glGetUniformLocation(smaa_weight_prog_, "uEdges");
+            smaa_weight_u_texel_ = glGetUniformLocation(smaa_weight_prog_, "uTexelSize");
+
+            smaa_blend_prog_ = compile_prog(kVs, kSmaaBlendFs, "SMAA Blend");
+            smaa_blend_u_tex_ = glGetUniformLocation(smaa_blend_prog_, "uTex");
+            smaa_blend_u_weights_ = glGetUniformLocation(smaa_blend_prog_, "uWeights");
+            smaa_blend_u_texel_ = glGetUniformLocation(smaa_blend_prog_, "uTexelSize");
         }
 
         if (!blit_prog_) {
@@ -1270,7 +1538,7 @@ void GlesBridge::RebuildScaleFbo() {
 
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
     glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prev_rb));
-    glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_ ? scale_fbo_ : static_cast<GLuint>(prev_fbo));
+    glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo() ? ActiveDefaultFbo() : static_cast<GLuint>(prev_fbo));
 }
 
 void GlesBridge::GetPresentRect(int& out_x, int& out_y, int& out_w, int& out_h) const {
@@ -1351,6 +1619,9 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
         glGetVertexAttribiv(0, 0x88FE /* GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE */, &prev_va0_div);
     }
 
+    GLint prev_tex1 = 0;
+    glActiveTexture(GL_TEXTURE1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex1);
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
 
@@ -1364,6 +1635,11 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
+    // Resolve multisampled hardware MSAA FBO into single-sampled scale_color_tex_ first.
+    if (msaa_fbo_) {
+        ResolveMsaaFbo();
+    }
+
     glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
     glEnableVertexAttribArray(0);
     if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
@@ -1372,9 +1648,10 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     const float texel_x = 1.0f / static_cast<float>(std::max(1, render_w_));
     const float texel_y = 1.0f / static_cast<float>(std::max(1, render_h_));
 
-    // Pass 1: Tuned FXAA at render resolution into intermediate FBO so Pass 2 reads clean post-AA neighbors.
+    // Pass 1: Post-process AA (FXAA or 3-pass SMAA 1x) into intermediate pp_fbo_.
+    const AntiAliasingMode aa = EffectiveAaMode();
     GLuint src_tex = scale_color_tex_;
-    if (cfg_.fxaa && pp_fbo_ && fxaa_prog_) {
+    if (aa == AntiAliasingMode::Fxaa && pp_fbo_ && fxaa_prog_) {
         glBindFramebuffer(GL_FRAMEBUFFER, pp_fbo_);
         glViewport(0, 0, render_w_, render_h_);
         glUseProgram(fxaa_prog_);
@@ -1384,6 +1661,46 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
         if (fxaa_u_tex_ >= 0) glUniform1i(fxaa_u_tex_, 0);
         if (fxaa_u_texel_ >= 0) glUniform2f(fxaa_u_texel_, texel_x, texel_y);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        src_tex = pp_color_tex_;
+    } else if (aa == AntiAliasingMode::Smaa && pp_fbo_ && smaa_edges_fbo_ && smaa_weights_fbo_ &&
+               smaa_edge_prog_ && smaa_weight_prog_ && smaa_blend_prog_) {
+        glViewport(0, 0, render_w_, render_h_);
+        // SMAA Pass 1: Edges
+        glBindFramebuffer(GL_FRAMEBUFFER, smaa_edges_fbo_);
+        glUseProgram(smaa_edge_prog_);
+        glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (smaa_edge_u_tex_ >= 0) glUniform1i(smaa_edge_u_tex_, 0);
+        if (smaa_edge_u_texel_ >= 0) glUniform2f(smaa_edge_u_texel_, texel_x, texel_y);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // SMAA Pass 2: Morphological weights
+        glBindFramebuffer(GL_FRAMEBUFFER, smaa_weights_fbo_);
+        glUseProgram(smaa_weight_prog_);
+        glBindTexture(GL_TEXTURE_2D, smaa_edges_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (smaa_weight_u_edges_ >= 0) glUniform1i(smaa_weight_u_edges_, 0);
+        if (smaa_weight_u_texel_ >= 0) glUniform2f(smaa_weight_u_texel_, texel_x, texel_y);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // SMAA Pass 3: Neighborhood blend into pp_fbo_
+        glBindFramebuffer(GL_FRAMEBUFFER, pp_fbo_);
+        glUseProgram(smaa_blend_prog_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, scale_color_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, smaa_weights_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (smaa_blend_u_tex_ >= 0) glUniform1i(smaa_blend_u_tex_, 0);
+        if (smaa_blend_u_weights_ >= 0) glUniform1i(smaa_blend_u_weights_, 1);
+        if (smaa_blend_u_texel_ >= 0) glUniform2f(smaa_blend_u_texel_, texel_x, texel_y);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glActiveTexture(GL_TEXTURE0);
         src_tex = pp_color_tex_;
     }
 
@@ -1422,6 +1739,9 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_abuf));
     if (fn_bind_vao && prev_vao != 0) fn_bind_vao(static_cast<GLuint>(prev_vao));
 
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex1));
+    glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
     glActiveTexture(static_cast<GLenum>(prev_act));
     glUseProgram(static_cast<GLuint>(prev_prog));
@@ -2011,8 +2331,8 @@ void GlesBridge::SwapBuffers() {
     }
     eglSwapBuffers(static_cast<EGLDisplay>(display_), static_cast<EGLSurface>(surface_));
     ++swap_count_;
-    if (scale_fbo_) {
-        glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_);
+    if (ActiveDefaultFbo()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo());
     }
 }
 
@@ -2033,6 +2353,9 @@ bool GlesBridge::ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int&
         out_w = window_w_;
         out_h = window_h_;
     } else {
+        if (msaa_fbo_) {
+            ResolveMsaaFbo();
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_ ? scale_fbo_ : 0);
         out_w = scale_fbo_ ? render_w_ : window_w_;
         out_h = scale_fbo_ ? render_h_ : window_h_;
@@ -2191,10 +2514,10 @@ uint64_t GlesBridge::WrapDynamicProc(const char* name) {
             GLenum target = c.GetW(0);
             GLsizei n = static_cast<GLsizei>(c.GetW(1));
             const GLenum* att = CPtr<GLenum>(c.GetX(2));
-            if (scale_fbo_ != 0 && att && n > 0 && n <= 8) {
+            if (ActiveDefaultFbo() != 0 && att && n > 0 && n <= 8) {
                 GLint cur_fb = 0;
                 glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fb);
-                if (static_cast<GLuint>(cur_fb) == scale_fbo_) {
+                if (static_cast<GLuint>(cur_fb) == ActiveDefaultFbo()) {
                     GLenum mapped[8]{};
                     for (GLsizei i = 0; i < n; ++i) {
                         if (att[i] == GL_COLOR_EXT) mapped[i] = GL_COLOR_ATTACHMENT0;
@@ -2405,7 +2728,7 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glBindBuffer", [](CpuContext& c) { glBindBuffer(c.GetW(0), c.GetW(1)); });
     fn("glBindFramebuffer", [this](CpuContext& c) {
         GLuint fb = c.GetW(1);
-        if (fb == 0 && scale_fbo_ != 0) fb = scale_fbo_;
+        if (fb == 0 && ActiveDefaultFbo() != 0) fb = ActiveDefaultFbo();
         glBindFramebuffer(c.GetW(0), fb);
     });
     fn("glBindRenderbuffer", [](CpuContext& c) { glBindRenderbuffer(c.GetW(0), c.GetW(1)); });
@@ -2511,17 +2834,25 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         }
         glCompressedTexSubImage2D(target, level, xoff, yoff, w, h, fmt, img_sz, data);
     });
-    fn("glCopyTexImage2D", [](CpuContext& c) {
+    fn("glCopyTexImage2D", [this](CpuContext& c) {
+        GLint cur_fb = 0;
+        const bool resolve = (msaa_fbo_ != 0) && (glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fb), static_cast<GLuint>(cur_fb) == msaa_fbo_);
+        if (resolve) { ResolveMsaaFbo(); glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_); }
         glCopyTexImage2D(c.GetW(0), static_cast<GLint>(c.GetW(1)), c.GetW(2),
                          static_cast<GLint>(c.GetW(3)), static_cast<GLint>(c.GetW(4)),
                          static_cast<GLsizei>(c.GetW(5)), static_cast<GLsizei>(c.GetW(6)),
                          static_cast<GLint>(c.GetW(7)));
+        if (resolve) glBindFramebuffer(GL_FRAMEBUFFER, msaa_fbo_);
     });
-    fn("glCopyTexSubImage2D", [](CpuContext& c) {
+    fn("glCopyTexSubImage2D", [this](CpuContext& c) {
+        GLint cur_fb = 0;
+        const bool resolve = (msaa_fbo_ != 0) && (glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fb), static_cast<GLuint>(cur_fb) == msaa_fbo_);
+        if (resolve) { ResolveMsaaFbo(); glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_); }
         glCopyTexSubImage2D(c.GetW(0), static_cast<GLint>(c.GetW(1)),
                             static_cast<GLint>(c.GetW(2)), static_cast<GLint>(c.GetW(3)),
                             static_cast<GLint>(c.GetW(4)), static_cast<GLint>(c.GetW(5)),
                             static_cast<GLsizei>(c.GetW(6)), static_cast<GLsizei>(c.GetW(7)));
+        if (resolve) glBindFramebuffer(GL_FRAMEBUFFER, msaa_fbo_);
     });
     fn("glCreateProgram", [](CpuContext& c) { c.SetW(0, glCreateProgram()); });
     fn("glCreateShader", [](CpuContext& c) { c.SetW(0, glCreateShader(c.GetW(0))); });
@@ -2529,11 +2860,11 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glDeleteBuffers", [](CpuContext& c) { glDeleteBuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1))); });
     fn("glDeleteFramebuffers", [this](CpuContext& c) {
         glDeleteFramebuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1)));
-        if (scale_fbo_ != 0) {
-            // Deleting the currently bound FBO implicitly binds real backbuffer 0; keep scale_fbo_ active.
+        if (ActiveDefaultFbo() != 0) {
+            // Deleting the currently bound FBO implicitly binds real backbuffer 0; keep internal FBO active.
             GLint cur_fbo = 0;
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fbo);
-            if (cur_fbo == 0) glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_);
+            if (cur_fbo == 0) glBindFramebuffer(GL_FRAMEBUFFER, ActiveDefaultFbo());
         }
     });
     fn("glDeleteProgram", [](CpuContext& c) { glDeleteProgram(c.GetW(0)); });
@@ -2605,8 +2936,8 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         GLenum pname = c.GetW(0);
         GLint* params = Ptr<GLint>(c.GetX(1));
         glGetIntegerv(pname, params);
-        if (pname == GL_FRAMEBUFFER_BINDING && scale_fbo_ != 0 && params && static_cast<GLuint>(*params) == scale_fbo_) {
-            *params = 0; // hide internal supersample FBO from guest
+        if (pname == GL_FRAMEBUFFER_BINDING && ActiveDefaultFbo() != 0 && params && static_cast<GLuint>(*params) == ActiveDefaultFbo()) {
+            *params = 0; // hide internal supersample/MSAA FBO from guest
         }
     });
     fn("glGetProgramInfoLog", [](CpuContext& c) {
@@ -2684,10 +3015,14 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     });
     fn("glPixelStorei", [](CpuContext& c) { glPixelStorei(c.GetW(0), static_cast<GLint>(c.GetW(1))); });
     fn("glPolygonOffset", [](CpuContext& c) { glPolygonOffset(c.GetS(0), c.GetS(1)); });
-    fn("glReadPixels", [](CpuContext& c) {
+    fn("glReadPixels", [this](CpuContext& c) {
+        GLint cur_fb = 0;
+        const bool resolve = (msaa_fbo_ != 0) && (glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fb), static_cast<GLuint>(cur_fb) == msaa_fbo_);
+        if (resolve) { ResolveMsaaFbo(); glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_); }
         glReadPixels(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1)),
                      static_cast<GLsizei>(c.GetW(2)), static_cast<GLsizei>(c.GetW(3)),
                      c.GetW(4), c.GetW(5), Ptr<void>(c.GetX(6)));
+        if (resolve) glBindFramebuffer(GL_FRAMEBUFFER, msaa_fbo_);
     });
     fn("glReleaseShaderCompiler", [](CpuContext&) { glReleaseShaderCompiler(); });
     fn("glRenderbufferStorage", [](CpuContext& c) {
