@@ -1493,6 +1493,42 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         CHECK(saw_pre_restore);
     }
 
+    // Crash report text file + Windows MDMP minidump generation
+    {
+        CrashReportContext cctx{};
+        cctx.port_version = kPortVersion;
+        cctx.guest_arch = "ARM64";
+        cctx.rr3_sha256 = "57edb6314fb1f739";
+        cctx.gpu_renderer = "ANGLE D3D11 Test";
+        cctx.active_version = "v14.0.1";
+        cctx.patch_summary = "arch=arm64 hud=0xb19cb8";
+        cctx.last_svc = "bionic::tanf";
+        cctx.rr3_bias = 0x10000000ULL;
+        cctx.last_svc_lr = 0x10b19cb8ULL;
+        cctx.fault_code = 0xC0000005u;
+        cctx.fault_addr = 0x7ff612345678ULL;
+        cctx.message = "synthetic test fault";
+
+        const fs::path txt = WriteCrashReportFile(tmp, cctx);
+        CHECK(!txt.empty() && fs::is_regular_file(txt, ec));
+        CHECK(txt.parent_path().filename() == "crashes");
+        std::ifstream rf(txt, std::ios::binary);
+        const std::string body((std::istreambuf_iterator<char>(rf)), {});
+        CHECK(body.find(kPortVersion) != std::string::npos);
+        CHECK(body.find("ACCESS_VIOLATION") != std::string::npos);
+        CHECK(body.find("rr3+0xb19cb8") != std::string::npos);
+        CHECK(body.find("ANGLE D3D11 Test") != std::string::npos);
+        CHECK(body.find("bionic::tanf") != std::string::npos);
+
+        const fs::path dmp = tmp / "crashes" / "test_dump.dmp";
+        CHECK(WriteCrashMinidumpFile(dmp, nullptr));
+        CHECK(fs::is_regular_file(dmp, ec));
+        std::ifstream df(dmp, std::ios::binary);
+        char magic[4]{};
+        df.read(magic, 4);
+        CHECK(df.gcount() == 4 && magic[0] == 'M' && magic[1] == 'D' && magic[2] == 'M' && magic[3] == 'P');
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("  [PASS] test_universal_patch_discovery_cross_version (verified=%d binaries)\n", verified_binaries);
 }

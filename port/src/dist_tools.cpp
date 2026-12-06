@@ -2759,3 +2759,132 @@ bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
                  (src_count == 1 ? " save file." : " save files.") + safety_note;
     return true;
 }
+
+namespace {
+
+const char* ExceptionCodeName(uint32_t code) {
+    switch (code) {
+        case 0: return "TERMINATE";
+        case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "ILLEGAL_INSTRUCTION";
+        case EXCEPTION_STACK_OVERFLOW: return "STACK_OVERFLOW";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_PRIV_INSTRUCTION: return "PRIV_INSTRUCTION";
+        case EXCEPTION_IN_PAGE_ERROR: return "IN_PAGE_ERROR";
+        case STATUS_STACK_BUFFER_OVERRUN: return "STACK_BUFFER_OVERRUN";
+        default: return "WIN32_EXCEPTION";
+    }
+}
+
+struct MiniDumpExceptionInfoCompat {
+    DWORD ThreadId;
+    EXCEPTION_POINTERS* ExceptionPointers;
+    BOOL ClientPointers;
+};
+
+using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE hProcess,
+                                          DWORD ProcessId,
+                                          HANDLE hFile,
+                                          DWORD DumpType,
+                                          MiniDumpExceptionInfoCompat* ExceptionParam,
+                                          void* UserStreamParam,
+                                          void* CallbackParam);
+
+} // namespace
+
+std::filesystem::path WriteCrashReportFile(const std::filesystem::path& base_dir,
+                                           const CrashReportContext& ctx) {
+    std::error_code ec;
+    const auto dir = base_dir / "crashes";
+    std::filesystem::create_directories(dir, ec);
+    const std::string stamp = MakeTimestampSuffix();
+    std::filesystem::path path = dir / ("crash_" + stamp + ".txt");
+    for (int n = 1; std::filesystem::exists(path, ec) && n < 100; ++n) {
+        path = dir / ("crash_" + stamp + "_" + std::to_string(n) + ".txt");
+    }
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return {};
+
+    char hex_buf[128]{};
+    out << "Real Racing 3 PC Port Crash Report\n"
+        << "==================================\n"
+        << "Timestamp      : " << FormatBackupTimestamp(stamp) << "\n"
+        << "Port Version   : " << (ctx.port_version.empty() ? "unknown" : ctx.port_version) << "\n"
+        << "Profile        : " << (ctx.active_version.empty() ? "Default (legacy)" : ctx.active_version) << "\n"
+        << "Guest Arch     : " << (ctx.guest_arch.empty() ? "unknown" : ctx.guest_arch) << "\n"
+        << "RR3 SHA-256    : " << (ctx.rr3_sha256.empty() ? "unknown" : ctx.rr3_sha256) << "\n"
+        << "GPU Renderer   : " << (ctx.gpu_renderer.empty() ? "unknown" : ctx.gpu_renderer) << "\n";
+    if (!ctx.patch_summary.empty()) {
+        out << "Patches        : " << ctx.patch_summary << "\n";
+    }
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X (%s)", ctx.fault_code, ExceptionCodeName(ctx.fault_code));
+    out << "\nFault\n"
+        << "-----\n"
+        << "Exception      : " << hex_buf << "\n";
+    if (ctx.fault_addr) {
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx", static_cast<unsigned long long>(ctx.fault_addr));
+        out << "Fault Address  : " << hex_buf << "\n";
+    }
+    if (!ctx.message.empty()) {
+        out << "Details        : " << ctx.message << "\n";
+    }
+    out << "Last Guest SVC : " << (ctx.last_svc.empty() ? "(none)" : ctx.last_svc) << "\n";
+    if (ctx.last_svc_lr) {
+        if (ctx.rr3_bias && ctx.last_svc_lr >= ctx.rr3_bias) {
+            std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx (rr3+0x%llx)",
+                          static_cast<unsigned long long>(ctx.last_svc_lr),
+                          static_cast<unsigned long long>(ctx.last_svc_lr - ctx.rr3_bias));
+        } else {
+            std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx", static_cast<unsigned long long>(ctx.last_svc_lr));
+        }
+        out << "Last Guest LR  : " << hex_buf << "\n";
+    }
+    if (!ctx.minidump_name.empty()) {
+        out << "Minidump       : " << ctx.minidump_name << "\n";
+    }
+    out.flush();
+    return out.good() ? path : std::filesystem::path();
+}
+
+bool WriteCrashMinidumpFile(const std::filesystem::path& dmp_path, void* exception_pointers) {
+    if (dmp_path.empty()) return false;
+    std::error_code ec;
+    if (dmp_path.has_parent_path()) {
+        std::filesystem::create_directories(dmp_path.parent_path(), ec);
+    }
+
+    HMODULE h_dbg = LoadLibraryW(L"dbghelp.dll");
+    if (!h_dbg) return false;
+    auto fn_dump = reinterpret_cast<FnMiniDumpWriteDump>(GetProcAddress(h_dbg, "MiniDumpWriteDump"));
+    if (!fn_dump) {
+        FreeLibrary(h_dbg);
+        return false;
+    }
+
+    HANDLE h_file = CreateFileW(dmp_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_file == INVALID_HANDLE_VALUE) {
+        FreeLibrary(h_dbg);
+        return false;
+    }
+
+    MiniDumpExceptionInfoCompat mei{};
+    MiniDumpExceptionInfoCompat* mei_ptr = nullptr;
+    if (exception_pointers) {
+        mei.ThreadId = GetCurrentThreadId();
+        mei.ExceptionPointers = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
+        mei.ClientPointers = FALSE;
+        mei_ptr = &mei;
+    }
+
+    const BOOL ok = fn_dump(GetCurrentProcess(), GetCurrentProcessId(), h_file,
+                            0 /* MiniDumpNormal */, mei_ptr, nullptr, nullptr);
+    CloseHandle(h_file);
+    FreeLibrary(h_dbg);
+    if (!ok) {
+        std::filesystem::remove(dmp_path, ec);
+        return false;
+    }
+    return true;
+}

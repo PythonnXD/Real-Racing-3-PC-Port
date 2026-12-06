@@ -246,3 +246,28 @@ std::vector<SaveBackupInfo> ListSaveBackups(const std::filesystem::path& userdat
 bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
                        const std::filesystem::path& userdata_dir,
                        std::string& out_status);
+
+struct CrashReportContext {
+    std::string port_version;
+    std::string guest_arch;
+    std::string rr3_sha256;
+    std::string gpu_renderer;
+    std::string active_version;
+    std::string patch_summary;
+    std::string last_svc;
+    uint64_t last_svc_lr = 0;
+    uint64_t rr3_bias = 0;
+    uint32_t fault_code = 0;
+    uint64_t fault_addr = 0;
+    std::string message;
+    std::string minidump_name;
+};
+
+// Writes a crash summary report to <base_dir>/crashes/crash_YYYYMMDD_HHMMSS.txt.
+// Returns the written file path, or an empty path on failure.
+std::filesystem::path WriteCrashReportFile(const std::filesystem::path& base_dir,
+                                           const CrashReportContext& ctx);
+
+// Writes a Windows minidump via dynamically loaded dbghelp.dll (MiniDumpNormal).
+// exception_pointers may be nullptr for non-SEH crashes (e.g. std::terminate).
+bool WriteCrashMinidumpFile(const std::filesystem::path& dmp_path, void* exception_pointers);

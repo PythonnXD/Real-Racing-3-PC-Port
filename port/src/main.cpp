@@ -19,6 +19,7 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <windows.h>
+#include <shellapi.h>
 
 // Request the discrete GPU on NVIDIA Optimus and AMD PowerXpress laptops.
 extern "C" {
@@ -28,6 +29,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -45,6 +47,50 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 namespace {
 
 static uint64_t g_rr3_bias = 0;
+static CrashReportContext g_crash_ctx{};
+static std::filesystem::path g_crash_base_dir;
+static std::atomic<bool> g_crash_dialog_allowed{true};
+static std::atomic<bool> g_crash_handled{false};
+
+void HandleFatalCrash(uint32_t ex_code, uint64_t ex_addr, const std::string& msg, void* ep_ptr) {
+    if (g_crash_handled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    CrashReportContext ctx = g_crash_ctx;
+    ctx.rr3_bias = g_rr3_bias;
+    ctx.last_svc = CpuRuntime::LastSvcName() ? CpuRuntime::LastSvcName() : "";
+    ctx.last_svc_lr = CpuRuntime::LastSvcLR();
+    ctx.fault_code = ex_code;
+    ctx.fault_addr = ex_addr;
+    ctx.message = msg;
+
+    const std::filesystem::path base = g_crash_base_dir.empty() ? GetPortBaseDir() : g_crash_base_dir;
+    std::filesystem::path txt_path = WriteCrashReportFile(base, ctx);
+    if (!txt_path.empty()) {
+        std::filesystem::path dmp_path = txt_path;
+        dmp_path.replace_extension(".dmp");
+        if (WriteCrashMinidumpFile(dmp_path, ep_ptr)) {
+            ctx.minidump_name = dmp_path.filename().string();
+            std::ofstream append(txt_path, std::ios::binary | std::ios::app);
+            if (append.is_open()) {
+                append << "Minidump       : " << ctx.minidump_name << "\n";
+            }
+        }
+        std::fprintf(stderr, "[RR3] Crash report saved to %s\n", txt_path.string().c_str());
+        std::fflush(stderr);
+
+        if (g_crash_dialog_allowed.load(std::memory_order_acquire)) {
+            std::wstring text = L"Real Racing 3 PC ran into an error and had to close.\n\n"
+                                L"A crash report was saved to:\n" + txt_path.wstring() +
+                                L"\n\nOpen the crashes folder?";
+            int ans = MessageBoxW(nullptr, text.c_str(), L"Real Racing 3 PC Crashed",
+                                  MB_YESNO | MB_ICONERROR | MB_DEFBUTTON2);
+            if (ans == IDYES) {
+                ShellExecuteW(nullptr, L"open", txt_path.parent_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
+    }
+}
 
 void OnInvalidCrtParam(const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned int line, uintptr_t) {
     std::fprintf(stderr, "[CRT INVALID PARAM] last_svc='%s' LR=0x%llx (rr3+0x%llx) func=%ls expr=%ls (%ls:%u)\n",
@@ -57,6 +103,7 @@ void OnInvalidCrtParam(const wchar_t* expr, const wchar_t* func, const wchar_t* 
 }
 
 void OnTerminate() {
+    std::string detail;
     std::fprintf(stderr, "[TERMINATE] last_svc='%s' LR=0x%llx (rr3+0x%llx)",
                  CpuRuntime::LastSvcName(),
                  static_cast<unsigned long long>(CpuRuntime::LastSvcLR()),
@@ -64,12 +111,15 @@ void OnTerminate() {
     try {
         if (auto ep = std::current_exception()) std::rethrow_exception(ep);
     } catch (const std::exception& e) {
+        detail = e.what();
         std::fprintf(stderr, " exception='%s'", e.what());
     } catch (...) {
+        detail = "unknown C++ exception";
         std::fprintf(stderr, " exception=(unknown)");
     }
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
+    HandleFatalCrash(0, 0, detail, nullptr);
     std::_Exit(99);
 }
 
@@ -85,6 +135,15 @@ LONG WINAPI OnVehException(EXCEPTION_POINTERS* ep) {
         std::fflush(stderr);
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    const uint64_t addr = ep && ep->ExceptionRecord
+                              ? reinterpret_cast<uint64_t>(ep->ExceptionRecord->ExceptionAddress)
+                              : 0ULL;
+    HandleFatalCrash(static_cast<uint32_t>(code), addr, "", ep);
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // Background PNG encoder so pressing F12 mid-race does not hitch the render loop.
@@ -197,8 +256,11 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     _set_invalid_parameter_handler(OnInvalidCrtParam);
+    g_crash_ctx.port_version = kPortVersion;
+    g_crash_base_dir = GetPortBaseDir();
     std::set_terminate(OnTerminate);
     AddVectoredExceptionHandler(1, OnVehException);
+    SetUnhandledExceptionFilter(OnUnhandledException);
     EnableDpiAwareness();
 
     std::vector<std::pair<int, std::string>> dump_frames;
@@ -342,7 +404,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (max_frames > 0 || max_seconds > 0.0 || !cli_screenshot.empty() ||
+        !cli_update_popup_screenshot.empty() || !dump_frames.empty() || !timed_dumps.empty()) {
+        g_crash_dialog_allowed.store(false, std::memory_order_release);
+    }
+
     PcConfig cfg = LoadConfig(config_path);
+    g_crash_ctx.active_version = cfg.active_version;
     SaveDefaultConfigIfMissing(config_path, cfg);
 
     if (cli_check_update) {
@@ -397,6 +465,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    g_crash_ctx.active_version = cfg.active_version;
 
     {
         GameDataStatus launch_st = CheckGameDataStatus(cfg);
@@ -668,6 +738,7 @@ int main(int argc, char** argv) {
         gles.SetRendererOverride(renderer_override);
     }
     gles.RegisterSymbols(loader);
+    g_crash_ctx.gpu_renderer = gles.GlRenderer();
 
     FakeJvm jvm(cpu);
     FiremintRuntime firemint(cpu, loader, gles, jvm, vfs, cfg);
@@ -747,6 +818,10 @@ int main(int argc, char** argv) {
         patches.ApplySkip2048Patch();
     }
 
+    g_rr3_bias = mod_rr3->load_bias;
+    g_crash_ctx.guest_arch = cpu.IsArm32() ? "ARMv7" : "ARM64";
+    g_crash_ctx.rr3_sha256 = mod_rr3->sha256_hex;
+    g_crash_ctx.patch_summary = patches.FormatSummary(mod_rr3->load_bias);
     std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (arch=%s, bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
                  cpu.IsArm32() ? "ARMv7" : "ARM64",
                  static_cast<unsigned long long>(mod_rr3->load_bias),
