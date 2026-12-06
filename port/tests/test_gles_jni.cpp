@@ -1138,7 +1138,8 @@ void test_gpu_texture_upscale_modes() {
     auto tmp_ini = std::filesystem::temp_directory_path() / "rr3_test_tex_upscale.ini";
     std::error_code ec;
     for (TextureUpscaleMode m : {TextureUpscaleMode::Off, TextureUpscaleMode::Sharpen,
-                                 TextureUpscaleMode::Crisp2x, TextureUpscaleMode::Smooth2x}) {
+                                 TextureUpscaleMode::Crisp2x, TextureUpscaleMode::Smooth2x,
+                                 TextureUpscaleMode::Xbr2x}) {
         PcConfig out_cfg{};
         out_cfg.texture_upscale = m;
         CHECK(SaveConfig(tmp_ini, out_cfg));
@@ -1146,7 +1147,33 @@ void test_gpu_texture_upscale_modes() {
         CHECK(in_cfg.texture_upscale == m);
         CHECK(ParseTextureUpscaleMode(TextureUpscaleModeToString(m)) == m);
     }
+    CHECK(ParseTextureUpscaleMode("xbr") == TextureUpscaleMode::Xbr2x);
+    CHECK(ParseTextureUpscaleMode("contour") == TextureUpscaleMode::Xbr2x);
     std::filesystem::remove(tmp_ini, ec);
+
+    // 1b. Graphics resource usage level estimation across Low / Medium / High / Very High.
+    {
+        PcConfig low_cfg{};
+        low_cfg.quality_preset = QualityPreset::Medium;
+        low_cfg.render_scale = 0.75f;
+        low_cfg.anisotropy = 4;
+        CHECK(EstimateGraphicsResourceUsage(low_cfg) == ResourceUsageLevel::Low);
+
+        PcConfig med_cfg{}; // factory defaults: Ultra + 100% + Aniso 16x
+        CHECK(EstimateGraphicsResourceUsage(med_cfg) == ResourceUsageLevel::Medium);
+
+        PcConfig high_cfg = med_cfg;
+        high_cfg.extended_draw_distance = true;
+        high_cfg.texture_upscale = TextureUpscaleMode::Xbr2x;
+        CHECK(EstimateGraphicsResourceUsage(high_cfg) == ResourceUsageLevel::High);
+        CHECK(EstimateGraphicsResourceScore(high_cfg) > EstimateGraphicsResourceScore(med_cfg));
+
+        PcConfig vhigh_cfg = high_cfg;
+        vhigh_cfg.render_scale = 1.5f;
+        vhigh_cfg.msaa_samples = 4;
+        CHECK(EstimateGraphicsResourceUsage(vhigh_cfg) == ResourceUsageLevel::VeryHigh);
+        CHECK(EstimateGraphicsResourceScore(vhigh_cfg) > EstimateGraphicsResourceScore(high_cfg));
+    }
 
     // 2. Normal-map heuristic classification (true for tangent normals, false for color/sky/asphalt).
     auto make_solid = [](uint8_t r, uint8_t g, uint8_t b) {
@@ -1203,7 +1230,8 @@ void test_gpu_texture_upscale_modes() {
     SDL_VERSION(&wm.version);
     CHECK(SDL_GetWindowWMInfo(win, &wm));
 
-    for (TextureUpscaleMode mode : {TextureUpscaleMode::Sharpen, TextureUpscaleMode::Crisp2x, TextureUpscaleMode::Smooth2x}) {
+    for (TextureUpscaleMode mode : {TextureUpscaleMode::Sharpen, TextureUpscaleMode::Crisp2x,
+                                    TextureUpscaleMode::Smooth2x, TextureUpscaleMode::Xbr2x}) {
         CpuRuntime cpu;
         ElfLoader loader(cpu);
         GlesBridge gles(cpu);
@@ -1260,7 +1288,7 @@ void test_gpu_texture_upscale_modes() {
 
     SDL_DestroyWindow(win);
     SDL_Quit();
-    std::printf("  [PASS] test_gpu_texture_upscale_modes (Sharpen/2xCrisp/2xSmooth + normal-map skip + state preserve)\n");
+    std::printf("  [PASS] test_gpu_texture_upscale_modes (Sharpen/2xCrisp/2xSmooth/2xXbr + resource usage + normal-map skip)\n");
 }
 
 } // namespace

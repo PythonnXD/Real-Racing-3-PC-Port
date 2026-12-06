@@ -259,6 +259,7 @@ constexpr TextureUpscaleChoice kTexUpscaleChoices[] = {
     {L"Sharpen 1x", TextureUpscaleMode::Sharpen},
     {L"2x Crisp",   TextureUpscaleMode::Crisp2x},
     {L"2x Smooth",  TextureUpscaleMode::Smooth2x},
+    {L"2x xBR",     TextureUpscaleMode::Xbr2x},
 };
 
 struct KeyActionRow {
@@ -3088,10 +3089,49 @@ public:
 
         // Page header
         draw_txt(kContentX, 22, 260, 28, nav_labels[active_tab], f_page_title, br_text);
+        if (active_tab == 1) {
+            const ResourceUsageLevel usage = EstimateGraphicsResourceUsage(cfg);
+            const std::wstring lvl_txt = Utf8ToWide(ResourceUsageLevelToDisplayName(usage));
+            COLORREF lvl_col = kColAmber;
+            switch (usage) {
+                case ResourceUsageLevel::Low:
+                    lvl_col = pal.alt ? RGB(20, 135, 80) : kColGreen;
+                    break;
+                case ResourceUsageLevel::Medium:
+                    lvl_col = pal.alt ? RGB(178, 112, 8) : kColAmber;
+                    break;
+                case ResourceUsageLevel::High:
+                    lvl_col = pal.alt ? RGB(204, 82, 16) : RGB(242, 122, 54);
+                    break;
+                case ResourceUsageLevel::VeryHigh:
+                    lvl_col = pal.alt ? RGB(202, 32, 46) : kColRed;
+                    break;
+            }
+            const wchar_t* prefix = L"Resource usage: ";
+            Gdiplus::StringFormat sf_meas(Gdiplus::StringFormat::GenericTypographic());
+            sf_meas.SetFormatFlags(sf_meas.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            Gdiplus::RectF r_pref{}, r_lvl{};
+            g.MeasureString(prefix, -1, &f_sub, Gdiplus::PointF(0.0f, 0.0f), &sf_meas, &r_pref);
+            g.MeasureString(lvl_txt.c_str(), -1, &f_sub_semi, Gdiplus::PointF(0.0f, 0.0f), &sf_meas, &r_lvl);
+
+            const float tx = Sf(static_cast<float>(kContentX + 100));
+            const float ty = Sf(25.0f);
+            const float th = Sf(24.0f);
+            Gdiplus::StringFormat sf_inline(Gdiplus::StringFormat::GenericTypographic());
+            sf_inline.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_inline.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::SolidBrush br_pref(ToGdip(pal.alt ? pal.card_text : pal.secondary));
+            Gdiplus::SolidBrush br_lvl(ToGdip(lvl_col));
+            g.DrawString(prefix, -1, &f_sub,
+                         Gdiplus::RectF(tx, ty, r_pref.Width + Sf(4.0f), th), &sf_inline, &br_pref);
+            g.DrawString(lvl_txt.c_str(), -1, &f_sub_semi,
+                         Gdiplus::RectF(tx + r_pref.Width, ty, r_lvl.Width + Sf(6.0f), th), &sf_inline, &br_lvl);
+        }
         if (!status_toast.empty()) {
             COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson : status_toast_col;
             Gdiplus::SolidBrush br_toast(ToGdip(tcol));
-            draw_txt(kContentX + 240, 24, kContentW - 240, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
+            const int toast_off = (active_tab == 1) ? 286 : 240;
+            draw_txt(kContentX + toast_off, 24, kContentW - toast_off, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
         }
 
         // Active tab body

@@ -357,6 +357,7 @@ TextureUpscaleMode ParseTextureUpscaleMode(const std::string& val, TextureUpscal
     if (low == "sharpen" || low == "sharpen1x" || low == "sharpen_1x" || low == "1x") return TextureUpscaleMode::Sharpen;
     if (low == "2x_crisp" || low == "2x-crisp" || low == "crisp" || low == "bicubic" || low == "2x") return TextureUpscaleMode::Crisp2x;
     if (low == "2x_smooth" || low == "2x-smooth" || low == "smooth" || low == "edge" || low == "easu") return TextureUpscaleMode::Smooth2x;
+    if (low == "2x_xbr" || low == "2x-xbr" || low == "xbr" || low == "xbr2x" || low == "contour") return TextureUpscaleMode::Xbr2x;
     return fallback;
 }
 
@@ -366,6 +367,7 @@ const char* TextureUpscaleModeToString(TextureUpscaleMode mode) {
         case TextureUpscaleMode::Sharpen:  return "sharpen";
         case TextureUpscaleMode::Crisp2x:  return "2x_crisp";
         case TextureUpscaleMode::Smooth2x: return "2x_smooth";
+        case TextureUpscaleMode::Xbr2x:    return "2x_xbr";
     }
     return "off";
 }
@@ -376,8 +378,92 @@ const char* TextureUpscaleModeToDisplayName(TextureUpscaleMode mode) {
         case TextureUpscaleMode::Sharpen:  return "Sharpen 1x";
         case TextureUpscaleMode::Crisp2x:  return "2x Crisp";
         case TextureUpscaleMode::Smooth2x: return "2x Smooth";
+        case TextureUpscaleMode::Xbr2x:    return "2x xBR";
     }
     return "Off";
+}
+
+int EstimateGraphicsResourceScore(const PcConfig& cfg) {
+    int score = 0;
+
+    switch (cfg.quality_preset) {
+        case QualityPreset::Low:    score += 0; break;
+        case QualityPreset::Medium: score += 10; break;
+        case QualityPreset::High:   score += 20; break;
+        case QualityPreset::Ultra:  score += 30; break;
+    }
+
+    const float rs = std::clamp(cfg.render_scale, 0.5f, 2.0f);
+    if (rs < 0.99f) {
+        score -= static_cast<int>(std::lround((1.0f - rs) * 40.0f));
+    } else if (rs > 1.01f) {
+        score += static_cast<int>(std::lround((rs * rs - 1.0f) * 22.0f));
+    }
+
+    if (cfg.width > 0 && cfg.height > 0) {
+        const int64_t pixels = static_cast<int64_t>(cfg.width) * cfg.height;
+        if (pixels >= 3840LL * 2160LL) score += 24;
+        else if (pixels >= 2560LL * 1440LL) score += 12;
+    }
+
+    if (cfg.msaa_samples >= 8) score += 42;
+    else if (cfg.msaa_samples >= 4) score += 24;
+    else if (cfg.msaa_samples >= 2) score += 12;
+
+    if (cfg.extended_draw_distance) score += 24;
+
+    switch (cfg.texture_upscale) {
+        case TextureUpscaleMode::Off:      break;
+        case TextureUpscaleMode::Sharpen:  score += 4; break;
+        case TextureUpscaleMode::Crisp2x:
+        case TextureUpscaleMode::Smooth2x: score += 16; break;
+        case TextureUpscaleMode::Xbr2x:    score += 20; break;
+    }
+
+    const AntiAliasingMode eff_aa =
+        (cfg.aa_mode != AntiAliasingMode::Off)
+            ? cfg.aa_mode
+            : (cfg.fxaa ? AntiAliasingMode::Fxaa : AntiAliasingMode::Off);
+    switch (eff_aa) {
+        case AntiAliasingMode::Off:  break;
+        case AntiAliasingMode::Fxaa: score += 5; break;
+        case AntiAliasingMode::Smaa: score += 10; break;
+    }
+
+    switch (cfg.scaling_filter) {
+        case ScalingFilter::Bilinear:
+        case ScalingFilter::Nearest: break;
+        case ScalingFilter::Bicubic:
+        case ScalingFilter::Lanczos: score += 4; break;
+        case ScalingFilter::Fsr:     score += 6; break;
+    }
+
+    if (cfg.anisotropy >= 16) score += 6;
+    else if (cfg.anisotropy >= 8) score += 4;
+    else if (cfg.anisotropy >= 4) score += 2;
+
+    if (cfg.sharpen > 0.01f) score += 2;
+    if (cfg.tonemap != TonemapMode::Off) score += 2;
+
+    return std::max(0, score);
+}
+
+ResourceUsageLevel EstimateGraphicsResourceUsage(const PcConfig& cfg) {
+    const int s = EstimateGraphicsResourceScore(cfg);
+    if (s < 30) return ResourceUsageLevel::Low;
+    if (s < 65) return ResourceUsageLevel::Medium;
+    if (s < 105) return ResourceUsageLevel::High;
+    return ResourceUsageLevel::VeryHigh;
+}
+
+const char* ResourceUsageLevelToDisplayName(ResourceUsageLevel level) {
+    switch (level) {
+        case ResourceUsageLevel::Low:      return "Low";
+        case ResourceUsageLevel::Medium:   return "Medium";
+        case ResourceUsageLevel::High:     return "High";
+        case ResourceUsageLevel::VeryHigh: return "Very High";
+    }
+    return "Medium";
 }
 
 WindowGeometry ComputeSafeWindowGeometry(WindowMode mode,
@@ -653,10 +739,9 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "camera_fov=" << cfg.camera_fov << "\n"
         << "# aa_mode: off | fxaa | smaa\n"
         << "aa_mode=" << AntiAliasingModeToString(eff_aa) << "\n"
-        << "fxaa=" << ((eff_aa == AntiAliasingMode::Fxaa) ? "true" : "false") << "\n"
         << "# scaling_filter: bilinear | bicubic | lanczos | fsr | nearest\n"
         << "scaling_filter=" << ScalingFilterToString(cfg.scaling_filter) << "\n"
-        << "# texture_upscale: off | sharpen | 2x_crisp | 2x_smooth\n"
+        << "# texture_upscale: off | sharpen | 2x_crisp | 2x_smooth | 2x_xbr\n"
         << "texture_upscale=" << TextureUpscaleModeToString(cfg.texture_upscale) << "\n"
         << "sharpen=" << cfg.sharpen << "\n"
         << "gamma=" << cfg.gamma << "\n"

@@ -2910,6 +2910,7 @@ bool GlesBridge::EnsureTexUpscaleResources() {
     //   mode 0 = Sharpen 1x (alpha-safe anti-ringing adaptive detail sharpen)
     //   mode 1 = 2x Crisp (alpha-weighted 4x4 Catmull-Rom bicubic + anti-ringing detail sharpen)
     //   mode 2 = 2x Smooth (anisotropic edge-directed EASU-style Lanczos2 + micro-sharpen)
+    //   mode 3 = 2x xBR (contour-directed xBR-LV2 with 90-deg corner preservation + anti-ringing detail)
     static const char* kFs =
         "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
         "precision highp float;\n"
@@ -2922,6 +2923,13 @@ bool GlesBridge::EnsureTexUpscaleResources() {
         "uniform vec2 uInvSrcSize;\n"
         "uniform float uMode;\n"
         "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+        "float xbrDf(vec4 a, vec4 b) {\n"
+        "    vec3 d = a.rgb - b.rgb;\n"
+        "    float dy = abs(dot(d, vec3(0.299, 0.587, 0.114)));\n"
+        "    float du = abs(dot(d, vec3(-0.147, -0.289, 0.436)));\n"
+        "    float dv = abs(dot(d, vec3(0.615, -0.515, -0.100)));\n"
+        "    return dy * 48.0 + du * 7.0 + dv * 6.0 + abs(a.a - b.a) * 64.0;\n"
+        "}\n"
         "vec4 fetchTexel(vec2 tc) {\n"
         "    return texture2D(uTex, (tc + 0.5) * uInvSrcSize);\n"
         "}\n"
@@ -2994,6 +3002,85 @@ bool GlesBridge::EnsureTexUpscaleResources() {
         "        vec3 sharp = c.rgb + (c.rgb - blur) * (0.85 * adaptive * aGuard);\n"
         "        sharp = clamp(sharp, mn - vec3(0.015), mx + vec3(0.015));\n"
         "        gl_FragColor = vec4(clamp(sharp, 0.0, 1.0), c.a);\n"
+        "        return;\n"
+        "    }\n"
+        "    if (uMode > 2.5) {\n"
+        "        // Mode 3: 2x xBR (quadrant-symmetric xBR-LV2 contour reconstruction + crisp detail base)\n"
+        "        vec2 uvTex = vUv * uSrcSize;\n"
+        "        vec2 tc = floor(uvTex);\n"
+        "        vec2 fp = uvTex - tc;\n"
+        "        float sx = (fp.x < 0.5) ? -1.0 : 1.0;\n"
+        "        float sy = (fp.y < 0.5) ? -1.0 : 1.0;\n"
+        "        vec2 ox = vec2(sx, 0.0);\n"
+        "        vec2 oy = vec2(0.0, sy);\n"
+        "        vec4 E  = fetchTexel(tc);\n"
+        "        vec4 B  = fetchTexel(tc - oy);\n"
+        "        vec4 D  = fetchTexel(tc - ox);\n"
+        "        vec4 F  = fetchTexel(tc + ox);\n"
+        "        vec4 H  = fetchTexel(tc + oy);\n"
+        "        vec4 A  = fetchTexel(tc - ox - oy);\n"
+        "        vec4 C  = fetchTexel(tc + ox - oy);\n"
+        "        vec4 G  = fetchTexel(tc - ox + oy);\n"
+        "        vec4 I  = fetchTexel(tc + ox + oy);\n"
+        "        vec4 F4 = fetchTexel(tc + 2.0 * ox);\n"
+        "        vec4 H5 = fetchTexel(tc + 2.0 * oy);\n"
+        "        vec4 I4 = fetchTexel(tc + 2.0 * ox + oy);\n"
+        "        vec4 I5 = fetchTexel(tc + ox + 2.0 * oy);\n"
+        "        vec3 min4 = min(min(E.rgb, F.rgb), min(H.rgb, I.rgb));\n"
+        "        vec3 max4 = max(max(E.rgb, F.rgb), max(H.rgb, I.rgb));\n"
+        "        float minA = min(min(E.a, F.a), min(H.a, I.a));\n"
+        "        float maxA = max(max(E.a, F.a), max(H.a, I.a));\n"
+        "        float aGuard = 1.0 - smoothstep(0.05, 0.25, maxA - minA);\n"
+        "        float outA = (9.0 * E.a + 3.0 * F.a + 3.0 * H.a + I.a) * 0.0625;\n"
+        "        // Alpha-weighted crisp base for smooth gradients, asphalt & carbon weave\n"
+        "        float wE = 9.0 * max(E.a, 0.004);\n"
+        "        float wF = 3.0 * max(F.a, 0.004);\n"
+        "        float wH = 3.0 * max(H.a, 0.004);\n"
+        "        float wI = 1.0 * max(I.a, 0.004);\n"
+        "        vec3 bilin = (E.rgb * wE + F.rgb * wF + H.rgb * wH + I.rgb * wI) / (wE + wF + wH + wI);\n"
+        "        vec3 blur3 = (E.rgb * 4.0 + (B.rgb + D.rgb + F.rgb + H.rgb) * 2.0 + (A.rgb + C.rgb + G.rgb + I.rgb)) * 0.0625;\n"
+        "        float contrast = luma(max4) - luma(min4);\n"
+        "        float adaptive = mix(0.95, 0.42, smoothstep(0.14, 0.72, contrast));\n"
+        "        vec3 baseCol = mix(bilin, E.rgb, 0.22);\n"
+        "        baseCol = baseCol + (baseCol - blur3) * (0.78 * adaptive * aGuard);\n"
+        "        baseCol = clamp(baseCol, min4 - vec3(0.02), max4 + vec3(0.02));\n"
+        "        // Hyllian xBR-LV2 diagonal & 2:1 slope contour weights\n"
+        "        float dEF = xbrDf(E, F);\n"
+        "        float dEH = xbrDf(E, H);\n"
+        "        float dEI = xbrDf(E, I);\n"
+        "        float dHF = xbrDf(H, F);\n"
+        "        float e = xbrDf(E, C) + xbrDf(E, G) + xbrDf(I, H5) + xbrDf(I, F4) + 4.0 * dHF;\n"
+        "        float i = xbrDf(H, D) + xbrDf(H, I5) + xbrDf(F, I4) + xbrDf(F, B) + 4.0 * dEI;\n"
+        "        float edgeMargin = (i - e) / max(i + e, 0.001);\n"
+        "        float minEdgeD = min(dEF, dEH);\n"
+        "        float maxEdgeD = max(dEF, dEH);\n"
+        "        // Corner-C guard: preserve sharp 90-deg box corners while smoothing diagonal/curved contours\n"
+        "        float dEC = xbrDf(E, C);\n"
+        "        float dEG = xbrDf(E, G);\n"
+        "        float cornerAllow = 1.0 - smoothstep(0.65, 1.05, min(dEC, dEG) / max(maxEdgeD, 0.001));\n"
+        "        float edgeStr = smoothstep(0.08, 0.34, edgeMargin) * smoothstep(1.5, 5.2, minEdgeD) * cornerAllow;\n"
+        "        // 1:2 shallow & 2:1 steep slope refinement\n"
+        "        float ke = xbrDf(F, G);\n"
+        "        float ki = xbrDf(H, C);\n"
+        "        float shallow = smoothstep(0.10, 0.45, (ki - 1.65 * ke) / max(ki + ke, 0.001)) * smoothstep(1.5, 4.5, dEG);\n"
+        "        float steep   = smoothstep(0.10, 0.45, (ke - 1.65 * ki) / max(ki + ke, 0.001)) * smoothstep(1.5, 4.5, dEC);\n"
+        "        float fx = mix(0.56, 0.84, max(shallow, steep));\n"
+        "        vec3 px = mix(F.rgb, H.rgb, smoothstep(-1.5, 1.5, dEF - dEH));\n"
+        "        vec3 xbrCol = mix(E.rgb, px, fx);\n"
+        "        // Side continuation for 1:2 / 2:1 slopes entering adjacent quadrant\n"
+        "        float dED = xbrDf(E, D);\n"
+        "        float dEB = xbrDf(E, B);\n"
+        "        float sideH = smoothstep(1.5, 5.0, min(dEH, dED)) * (1.0 - smoothstep(0.20, 0.55, max(xbrDf(H, D), xbrDf(H, I)) / max(dEH, 0.001))) * (1.0 - smoothstep(0.25, 0.65, dEF / max(dEH, 0.001)));\n"
+        "        float sideF = smoothstep(1.5, 5.0, min(dEF, dEB)) * (1.0 - smoothstep(0.20, 0.55, max(xbrDf(F, B), xbrDf(F, I)) / max(dEF, 0.001))) * (1.0 - smoothstep(0.25, 0.65, dEH / max(dEF, 0.001)));\n"
+        "        vec3 sideCol = baseCol;\n"
+        "        if (sideH > sideF && sideH > 0.01) {\n"
+        "            sideCol = mix(baseCol, H.rgb, 0.36 * sideH * aGuard);\n"
+        "        } else if (sideF > 0.01) {\n"
+        "            sideCol = mix(baseCol, F.rgb, 0.36 * sideF * aGuard);\n"
+        "        }\n"
+        "        vec3 col = mix(sideCol, xbrCol, edgeStr * aGuard);\n"
+        "        col = clamp(col, min4 - vec3(0.02), max4 + vec3(0.02));\n"
+        "        gl_FragColor = vec4(clamp(col, 0.0, 1.0), clamp(outA, 0.0, 1.0));\n"
         "        return;\n"
         "    }\n"
         "    vec2 pos = vUv * uSrcSize - 0.5;\n"
@@ -3685,13 +3772,16 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
                     const bool is_pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
                     const bool want_2x =
                         (cfg_.texture_upscale == TextureUpscaleMode::Crisp2x ||
-                         cfg_.texture_upscale == TextureUpscaleMode::Smooth2x) &&
+                         cfg_.texture_upscale == TextureUpscaleMode::Smooth2x ||
+                         cfg_.texture_upscale == TextureUpscaleMode::Xbr2x) &&
                         is_pot && w <= 1024 && h <= 1024;
                     const int out_w = want_2x ? (w * 2) : w;
                     const int out_h = want_2x ? (h * 2) : h;
                     const int gpu_mode = !want_2x
                                              ? 0
-                                             : (cfg_.texture_upscale == TextureUpscaleMode::Smooth2x ? 2 : 1);
+                                             : (cfg_.texture_upscale == TextureUpscaleMode::Xbr2x
+                                                    ? 3
+                                                    : (cfg_.texture_upscale == TextureUpscaleMode::Smooth2x ? 2 : 1));
                     if (EnhanceTexture2DOnGpu(bound_tex, w, h, out_w, out_h, gpu_mode, decode_scratch_.data(), is_pot)) {
                         if (is_pot) enhanced_mip_tex_.insert(bound_tex);
                         if (want_2x) upscaled_2x_tex_.insert(bound_tex);

@@ -45,6 +45,14 @@ enum class TextureUpscaleMode {
     Sharpen,
     Crisp2x,
     Smooth2x,
+    Xbr2x,
+};
+
+enum class ResourceUsageLevel {
+    Low,
+    Medium,
+    High,
+    VeryHigh,
 };
 
 struct WindowGeometry {
@@ -166,6 +174,10 @@ const char* AntiAliasingModeToDisplayName(AntiAliasingMode mode);
 TextureUpscaleMode ParseTextureUpscaleMode(const std::string& val, TextureUpscaleMode fallback = TextureUpscaleMode::Off);
 const char* TextureUpscaleModeToString(TextureUpscaleMode mode);
 const char* TextureUpscaleModeToDisplayName(TextureUpscaleMode mode);
+
+int EstimateGraphicsResourceScore(const PcConfig& cfg);
+ResourceUsageLevel EstimateGraphicsResourceUsage(const PcConfig& cfg);
+const char* ResourceUsageLevelToDisplayName(ResourceUsageLevel level);
 
 // Global lock-free verbose logging flag shared across all runtime subsystems.
 void SetVerboseLogging(bool enabled);
