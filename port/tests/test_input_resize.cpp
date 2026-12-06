@@ -1412,6 +1412,27 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         CHECK(shot2 != shot1);
     }
 
+    // Launcher drag-and-drop classification (.apk, save files, data folder, unknown)
+    {
+        const fs::path drop_dir = tmp / "drop_data";
+        fs::create_directories(drop_dir, ec);
+
+        auto c_apk = ClassifyDroppedPaths({tmp / "RealRacing3.APK"});
+        CHECK(c_apk.kind == DroppedItemKind::Apk);
+        CHECK(c_apk.single_path.filename() == "RealRacing3.APK");
+
+        auto c_saves = ClassifyDroppedPaths({tmp / "character.2.dat", tmp / "backup.ZIP", tmp / "notes.txt"});
+        CHECK(c_saves.kind == DroppedItemKind::SaveFiles);
+        CHECK(c_saves.save_files.size() == 2);
+
+        auto c_dir = ClassifyDroppedPaths({drop_dir});
+        CHECK(c_dir.kind == DroppedItemKind::DataFolder);
+        CHECK(c_dir.single_path == drop_dir);
+
+        auto c_none = ClassifyDroppedPaths({tmp / "readme.txt"});
+        CHECK(c_none.kind == DroppedItemKind::None);
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("  [PASS] test_universal_patch_discovery_cross_version (verified=%d binaries)\n", verified_binaries);
 }

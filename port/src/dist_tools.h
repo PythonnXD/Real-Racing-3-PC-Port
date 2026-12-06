@@ -208,3 +208,19 @@ bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, 
 
 // Builds a unique timestamped path under <base_dir>/screenshots/RR3_YYYYMMDD_HHMMSS_mmm.png.
 std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir);
+
+enum class DroppedItemKind {
+    None,
+    Apk,
+    DataFolder,
+    SaveFiles,
+};
+
+struct DropClassification {
+    DroppedItemKind kind = DroppedItemKind::None;
+    std::filesystem::path single_path;
+    std::vector<std::filesystem::path> save_files;
+};
+
+// Classifies files or folders dropped onto the launcher window (.apk, save files, or data directory).
+DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>& paths);

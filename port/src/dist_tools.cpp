@@ -2460,3 +2460,39 @@ std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir) 
     }
     return candidate;
 }
+
+DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>& paths) {
+    DropClassification out;
+    std::filesystem::path first_dir;
+    std::error_code ec;
+
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        if (std::filesystem::is_directory(p, ec)) {
+            if (first_dir.empty()) first_dir = p;
+            continue;
+        }
+        std::string ext = p.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".apk") {
+            out.kind = DroppedItemKind::Apk;
+            out.single_path = p;
+            out.save_files.clear();
+            return out;
+        }
+        if (ext == ".dat" || ext == ".zip" || ext == ".bin" || ext == ".pld") {
+            out.save_files.push_back(p);
+        }
+    }
+
+    if (!out.save_files.empty()) {
+        out.kind = DroppedItemKind::SaveFiles;
+        return out;
+    }
+    if (!first_dir.empty()) {
+        out.kind = DroppedItemKind::DataFolder;
+        out.single_path = first_dir;
+    }
+    return out;
+}

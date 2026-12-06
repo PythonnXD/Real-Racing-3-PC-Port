@@ -291,6 +291,7 @@ enum class HitKind {
     BtnImportSave,
     BtnExportSave,
     BtnOpenSaveDir,
+    BtnOpenScreenshotsDir,
     ToggleAutoUpdate,
     BtnCheckUpdate,
     BtnOpenUpdate,
@@ -2176,6 +2177,7 @@ public:
         PopulateEditsFromConfig();
         SnapSprings();
         UpdateTabVisibility();
+        DragAcceptFiles(hwnd, TRUE);
     }
 
     void RefreshVersionProfiles() {
@@ -3030,7 +3032,7 @@ public:
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            g.DrawString(L"Each version gets its own folder in versions/ so saves and binaries don't mix. Your original files stay untouched.",
+            g.DrawString(L"Drop an APK, data folder, or save file here. Each version stays in its own versions/ folder.",
                          -1, &f_sub,
                          Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(56.0f),
                                         Sf(static_cast<float>(kContentW)), Sf(34.0f)),
@@ -3081,9 +3083,10 @@ public:
             draw_txt(kContentX + 16, 360, kContentW - 32, 20,
                      L"Import character.2.dat or a .zip backup. Your current save gets backed up first.", f_sub, br_card_sub);
 
-            DrawButton(g, f_sub_semi, kContentX + 16,  406, 160, 34, L"Import save", HitKind::BtnImportSave);
-            DrawButton(g, f_sub_semi, kContentX + 184, 406, 160, 34, L"Export save", HitKind::BtnExportSave);
-            DrawButton(g, f_sub,      kContentX + 352, 406, 160, 34, L"Open folder", HitKind::BtnOpenSaveDir);
+            DrawButton(g, f_sub_semi, kContentX + 16,  406, 118, 34, L"Import save", HitKind::BtnImportSave);
+            DrawButton(g, f_sub_semi, kContentX + 142, 406, 118, 34, L"Export save", HitKind::BtnExportSave);
+            DrawButton(g, f_sub,      kContentX + 268, 406, 118, 34, L"Save folder", HitKind::BtnOpenSaveDir);
+            DrawButton(g, f_sub,      kContentX + 394, 406, 118, 34, L"Screenshots", HitKind::BtnOpenScreenshotsDir);
 
             // Section: Port updates (y=468..530)
             DrawGroupedContainer(g, kContentX, 468, kContentW, 62);
@@ -3470,38 +3473,7 @@ public:
                 break;
             }
             case HitKind::BtnExtractApk: {
-                const std::string chosen_apk = ReadEditText(ed_apk);
-                const std::string chosen_data = ReadEditText(ed_data);
-                if (chosen_apk.empty()) {
-                    SetToast(L"Pick an APK file first", kColRed);
-                    break;
-                }
-                const std::string saved_apk = cfg.apk_path;
-                const std::string saved_ro = cfg.readonly_files_dir;
-                cfg.readonly_files_dir = chosen_data;
-
-                SetToast(L"Unpacking APK...");
-                UpdateWindow(hwnd);
-                std::string profile_id;
-                std::string st;
-                bool ok = ExtractApkToVersionProfile(chosen_apk, GetPortBaseDir(), cfg, profile_id, st);
-                if (!ok) {
-                    cfg.apk_path = saved_apk;
-                    cfg.readonly_files_dir = saved_ro;
-                }
-                RefreshVersionProfiles();
-                sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
-                PopulateEditsFromConfig();
-                if (ok) {
-                    SaveConfig(config_path, cfg);
-                    SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
-                } else {
-                    SetToast(L"Couldn't unpack APK", kColRed);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
-                }
-                StartAnimTimer();
-                InvalidateRect(hwnd, nullptr, FALSE);
+                ExtractApkFromPath(ReadEditText(ed_apk));
                 break;
             }
             case HitKind::BtnBrowseData: {
@@ -3621,6 +3593,13 @@ public:
                 ShellExecuteW(hwnd, L"open", doc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             }
+            case HitKind::BtnOpenScreenshotsDir: {
+                auto shots = GetPortBaseDir() / "screenshots";
+                std::error_code ec;
+                std::filesystem::create_directories(shots, ec);
+                ShellExecuteW(hwnd, L"open", shots.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
             case HitKind::ToggleAutoUpdate:
                 cfg.auto_install_updates = !cfg.auto_install_updates;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
@@ -3725,6 +3704,99 @@ public:
             app = reinterpret_cast<ConfiguratorApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         return app ? app->WndProc(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void ExtractApkFromPath(const std::string& chosen_apk) {
+        const std::string chosen_data = ReadEditText(ed_data);
+        if (chosen_apk.empty()) {
+            SetToast(L"Pick an APK file first", kColRed);
+            return;
+        }
+        const std::string saved_apk = cfg.apk_path;
+        const std::string saved_ro = cfg.readonly_files_dir;
+        cfg.readonly_files_dir = chosen_data;
+
+        SetToast(L"Unpacking APK...");
+        UpdateWindow(hwnd);
+        std::string profile_id;
+        std::string st;
+        bool ok = ExtractApkToVersionProfile(chosen_apk, GetPortBaseDir(), cfg, profile_id, st);
+        if (!ok) {
+            cfg.apk_path = saved_apk;
+            cfg.readonly_files_dir = saved_ro;
+        }
+        RefreshVersionProfiles();
+        sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+        PopulateEditsFromConfig();
+        if (ok) {
+            SaveConfig(config_path, cfg);
+            SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
+        } else {
+            SetToast(L"Couldn't unpack APK", kColRed);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
+        }
+        StartAnimTimer();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void HandleDroppedFiles(HDROP hdrop) {
+        const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::filesystem::path> dropped;
+        dropped.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring buf(len + 1, L'\0');
+            if (DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+                buf.resize(len);
+                dropped.emplace_back(buf);
+            }
+        }
+        DragFinish(hdrop);
+
+        const DropClassification cls = ClassifyDroppedPaths(dropped);
+        if (cls.kind == DroppedItemKind::None) {
+            SetToast(L"Drop an APK, save file, or data folder", kColAmber);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+
+        if (active_tab != 3) {
+            active_tab = 3;
+            sp_nav_y.target = 3.0f;
+            UpdateTabVisibility();
+            StartAnimTimer();
+        }
+
+        if (cls.kind == DroppedItemKind::Apk) {
+            SetWindowTextW(ed_apk, cls.single_path.c_str());
+            ExtractApkFromPath(cls.single_path.string());
+        } else if (cls.kind == DroppedItemKind::SaveFiles) {
+            ReadEditsToConfig();
+            std::string st;
+            bool ok = ImportSaveFiles(cls.save_files, cfg.userdata_dir, st);
+            data_status = CheckGameDataStatus(cfg);
+            SetToast(ok ? L"Save imported" : L"Import failed", ok ? kColGreen : kColRed);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Import complete" : L"Import failed",
+                        MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (cls.kind == DroppedItemKind::DataFolder) {
+            std::filesystem::path norm;
+            std::string st;
+            if (NormalizeGameDataDir(cls.single_path, norm, st)) {
+                cfg.readonly_files_dir = norm.string();
+                SetWindowTextW(ed_data, norm.c_str());
+                SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                data_status = CheckGameDataStatus(cfg);
+                SaveConfig(config_path, cfg);
+                SetToast(L"Data folder set", kColGreen);
+            } else {
+                SetToast(L"No .depot folder found", kColRed);
+                MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Data folder", MB_OK | MB_ICONWARNING);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
     }
 
     LRESULT WndProc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -3899,6 +3971,9 @@ public:
                 }
                 break;
             }
+            case WM_DROPFILES:
+                HandleDroppedFiles(reinterpret_cast<HDROP>(wp));
+                return 0;
             case WM_DESTROY:
                 alive_flag->store(false, std::memory_order_release);
                 StopWinterMusic(true);
