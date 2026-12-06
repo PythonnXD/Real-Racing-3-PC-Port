@@ -32,6 +32,7 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo vsync=true
     echo fps_cap=0
     echo unlock_menu_fps=true
+    echo show_fps_overlay=false
     echo.
     echo [graphics]
     echo # quality_preset: low ^| medium ^| high ^| ultra

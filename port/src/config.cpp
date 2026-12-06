@@ -373,6 +373,7 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             else if (key == "vsync") cfg.vsync = ParseBool(val);
             else if (key == "fps_cap") cfg.fps_cap = std::max(0, std::stoi(val));
             else if (key == "unlock_menu_fps") cfg.unlock_menu_fps = ParseBool(val);
+            else if (key == "show_fps_overlay") cfg.show_fps_overlay = ParseBool(val);
             else if (key == "quality_preset" || key == "quality") {
                 cfg.quality_preset = ParseQualityPreset(val, cfg.quality_preset);
                 explicit_quality = true;
@@ -463,6 +464,7 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "vsync=" << (cfg.vsync ? "true" : "false") << "\n"
         << "fps_cap=" << cfg.fps_cap << "\n"
         << "unlock_menu_fps=" << (cfg.unlock_menu_fps ? "true" : "false") << "\n"
+        << "show_fps_overlay=" << (cfg.show_fps_overlay ? "true" : "false") << "\n"
         << "\n[graphics]\n"
         << "# quality_preset: low | medium | high | ultra\n"
         << "quality_preset=" << QualityPresetToString(cfg.quality_preset) << "\n"

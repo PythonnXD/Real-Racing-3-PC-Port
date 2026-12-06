@@ -482,6 +482,8 @@ void TestConfigQualityVerboseAndDistTools() {
     out_cfg.vsync = false;
     out_cfg.quality_preset = QualityPreset::Medium;
     out_cfg.verbose_logs = true;
+    CHECK(!out_cfg.show_fps_overlay);
+    out_cfg.show_fps_overlay = true;
     out_cfg.fps_cap = 144;
     out_cfg.render_scale = 1.25f;
     out_cfg.anisotropy = 8;
@@ -492,6 +494,7 @@ void TestConfigQualityVerboseAndDistTools() {
     CHECK(!in_cfg.vsync);
     CHECK(in_cfg.quality_preset == QualityPreset::Medium);
     CHECK(in_cfg.verbose_logs);
+    CHECK(in_cfg.show_fps_overlay);
     CHECK(in_cfg.fps_cap == 144);
     CHECK(std::fabs(in_cfg.render_scale - 1.25f) < 0.01f);
     CHECK(in_cfg.anisotropy == 8);

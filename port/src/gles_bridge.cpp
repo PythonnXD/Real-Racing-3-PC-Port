@@ -779,6 +779,7 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
 
 void GlesBridge::Shutdown() {
     if (display_) {
+        DestroyOverlay();
         DestroyScaleFbo();
         EGLDisplay dpy = static_cast<EGLDisplay>(display_);
         eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -1041,10 +1042,402 @@ void GlesBridge::SetVsync(bool enabled) {
     }
 }
 
+void GlesBridge::SetOverlayText(const std::string& text) {
+    if (text == overlay_text_) return;
+    overlay_text_ = text;
+    overlay_dirty_ = true;
+}
+
+void GlesBridge::DestroyOverlay() {
+    if (overlay_tex_) { glDeleteTextures(1, &overlay_tex_); overlay_tex_ = 0; }
+    if (overlay_prog_) { glDeleteProgram(overlay_prog_); overlay_prog_ = 0; }
+    if (overlay_vbo_) { glDeleteBuffers(1, &overlay_vbo_); overlay_vbo_ = 0; }
+    overlay_tex_w_ = 0;
+    overlay_tex_h_ = 0;
+    overlay_last_scale_ = 0;
+}
+
+namespace {
+
+// Compact 5x7 bitmap font (7 rows, bit 4 = left .. bit 0 = right) for the in-game overlay.
+const uint8_t* LookupOverlayGlyph5x7(char c) {
+    static constexpr uint8_t kBlank[7]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kDigits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}, // 2
+        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, // 3
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, // 4
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, // 5
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, // 6
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, // 8
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
+    };
+    static constexpr uint8_t kUpper[26][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // A
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, // B
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, // C
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}, // D
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, // F
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, // G
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // H
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, // I
+        {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}, // J
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, // K
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, // L
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}, // M
+        {0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11}, // N
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // O
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, // P
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, // Q
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, // R
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, // S
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, // T
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // U
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, // V
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, // W
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // X
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, // Y
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // Z
+    };
+    static constexpr uint8_t kLower[26][7] = {
+        {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F}, // a
+        {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E}, // b
+        {0x00, 0x00, 0x0E, 0x10, 0x10, 0x10, 0x0E}, // c
+        {0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F}, // d
+        {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E}, // e
+        {0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08}, // f
+        {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E}, // g
+        {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11}, // h
+        {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E}, // i
+        {0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C}, // j
+        {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12}, // k
+        {0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, // l
+        {0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11}, // m
+        {0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11}, // n
+        {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E}, // o
+        {0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10}, // p
+        {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01}, // q
+        {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}, // r
+        {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}, // s
+        {0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06}, // t
+        {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D}, // u
+        {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04}, // v
+        {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A}, // w
+        {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11}, // x
+        {0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E}, // y
+        {0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F}, // z
+    };
+    static constexpr uint8_t kDot[7]     = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
+    static constexpr uint8_t kComma[7]   = {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08};
+    static constexpr uint8_t kColon[7]   = {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00};
+    static constexpr uint8_t kPipe[7]    = {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
+    static constexpr uint8_t kPercent[7] = {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13};
+    static constexpr uint8_t kSlash[7]   = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
+    static constexpr uint8_t kMinus[7]   = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kPlus[7]    = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static constexpr uint8_t kUnder[7]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+    static constexpr uint8_t kLParen[7]  = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
+    static constexpr uint8_t kRParen[7]  = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
+
+    if (c >= '0' && c <= '9') return kDigits[c - '0'];
+    if (c >= 'A' && c <= 'Z') return kUpper[c - 'A'];
+    if (c >= 'a' && c <= 'z') return kLower[c - 'a'];
+    switch (c) {
+        case '.': return kDot;
+        case ',': return kComma;
+        case ':': return kColon;
+        case '|': return kPipe;
+        case '%': return kPercent;
+        case '/': return kSlash;
+        case '-': return kMinus;
+        case '+': return kPlus;
+        case '_': return kUnder;
+        case '(': return kLParen;
+        case ')': return kRParen;
+        default:  return kBlank;
+    }
+}
+
+void RasterizeOverlayPill(const std::string& text, int scale,
+                          std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) {
+    // Split into lines on '\n' so the same pill can hold one or two lines.
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    if (lines.empty()) {
+        out_rgba.clear();
+        out_w = out_h = 0;
+        return;
+    }
+
+    size_t max_chars = 0;
+    for (const auto& ln : lines) max_chars = std::max(max_chars, ln.size());
+    if (max_chars == 0) {
+        out_rgba.clear();
+        out_w = out_h = 0;
+        return;
+    }
+
+    const int char_adv = 6 * scale;
+    const int glyph_h = 7 * scale;
+    const int line_gap = 4 * scale;
+    const int pad_x = 8 * scale;
+    const int pad_y = 5 * scale;
+
+    out_w = pad_x * 2 + static_cast<int>(max_chars) * char_adv - scale;
+    out_h = pad_y * 2 + static_cast<int>(lines.size()) * glyph_h +
+            static_cast<int>(lines.size() - 1) * line_gap;
+    out_rgba.assign(static_cast<size_t>(out_w) * out_h * 4, 0);
+
+    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x < 0 || y < 0 || x >= out_w || y >= out_h) return;
+        uint8_t* p = out_rgba.data() + (static_cast<size_t>(y) * out_w + x) * 4;
+        p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+    };
+
+    // Rounded pill background with subtle 1px border.
+    const int radius = std::min(6, std::min(out_w, out_h) / 3);
+    for (int y = 0; y < out_h; ++y) {
+        for (int x = 0; x < out_w; ++x) {
+            int dx = 0, dy = 0;
+            if (x < radius) dx = radius - x;
+            else if (x >= out_w - radius) dx = x - (out_w - 1 - radius);
+            if (y < radius) dy = radius - y;
+            else if (y >= out_h - radius) dy = y - (out_h - 1 - radius);
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > radius * radius) continue;
+            const bool border = (x == 0 || y == 0 || x == out_w - 1 || y == out_h - 1 ||
+                                 (dx > 0 && dy > 0 && d2 >= (radius - 1) * (radius - 1)));
+            if (border) {
+                set_px(x, y, 255, 255, 255, 48);
+            } else {
+                set_px(x, y, 10, 14, 22, 198);
+            }
+        }
+    }
+
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const std::string& ln = lines[li];
+        const int base_y = pad_y + static_cast<int>(li) * (glyph_h + line_gap);
+        for (size_t ci = 0; ci < ln.size(); ++ci) {
+            const char ch = ln[ci];
+            const uint8_t* rows = LookupOverlayGlyph5x7(ch);
+            const int base_x = pad_x + static_cast<int>(ci) * char_adv;
+            const bool is_sep = (ch == '|');
+            const uint8_t cr = is_sep ? 140 : 244;
+            const uint8_t cg = is_sep ? 152 : 248;
+            const uint8_t cb = is_sep ? 170 : 255;
+
+            for (int pass = 0; pass < 2; ++pass) {
+                const int off = (pass == 0) ? 1 : 0;
+                const uint8_t pr = (pass == 0) ? 0 : cr;
+                const uint8_t pg = (pass == 0) ? 0 : cg;
+                const uint8_t pb = (pass == 0) ? 0 : cb;
+                const uint8_t pa = (pass == 0) ? 210 : 255;
+                for (int ry = 0; ry < 7; ++ry) {
+                    const uint8_t bits = rows[ry];
+                    for (int rx = 0; rx < 5; ++rx) {
+                        if ((bits & (1u << (4 - rx))) == 0) continue;
+                        for (int sy = 0; sy < scale; ++sy) {
+                            for (int sx = 0; sx < scale; ++sx) {
+                                set_px(base_x + rx * scale + sx + off,
+                                       base_y + ry * scale + sy + off, pr, pg, pb, pa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void GlesBridge::DrawOverlayToBackbuffer() {
+    if (!context_ || overlay_text_.empty()) return;
+
+    RECT client_rc{};
+    if (hwnd_ && GetClientRect(hwnd_, &client_rc)) {
+        const int cw = client_rc.right - client_rc.left;
+        const int ch = client_rc.bottom - client_rc.top;
+        if (cw > 0 && ch > 0) {
+            window_w_ = cw;
+            window_h_ = ch;
+        }
+    }
+    if (window_w_ <= 0 || window_h_ <= 0) return;
+
+    const int scale = (window_h_ >= 1440) ? 3 : 2;
+    if (scale != overlay_last_scale_) {
+        overlay_dirty_ = true;
+    }
+
+    static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
+    GLint prev_vao = 0;
+    if (fn_bind_vao) {
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prev_vao);
+        if (prev_vao != 0) fn_bind_vao(0);
+    }
+
+    GLint prev_fbo = 0, prev_prog = 0, prev_tex = 0, prev_act = 0, prev_abuf = 0, prev_unpack = 4;
+    GLint prev_vp[4] = {};
+    GLint prev_va0_enabled = 0, prev_va0_size = 4, prev_va0_type = GL_FLOAT;
+    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0;
+    void* prev_va0_ptr = nullptr;
+    GLint prev_src_rgb = GL_ONE, prev_dst_rgb = GL_ZERO, prev_src_a = GL_ONE, prev_dst_a = GL_ZERO;
+    GLint prev_eq_rgb = GL_FUNC_ADD, prev_eq_a = GL_FUNC_ADD;
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prev_blend = glIsEnabled(GL_BLEND);
+    GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+    GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean prev_cmask[4] = {1, 1, 1, 1};
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_act);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_abuf);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &prev_src_rgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev_src_a);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &prev_dst_a);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &prev_eq_rgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_a);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_va0_enabled);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &prev_va0_size);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &prev_va0_type);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &prev_va0_norm);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va0_stride);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va0_buf);
+    glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va0_ptr);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    if (!overlay_prog_) {
+        static const char* kVs =
+            "attribute vec2 aPos;\n"
+            "varying vec2 vUv;\n"
+            "void main() { vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+        static const char* kFs =
+            "precision mediump float;\n"
+            "varying vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = texture2D(uTex, vUv); }\n";
+        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vs, 1, &kVs, nullptr);
+        glCompileShader(vs);
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(fs, 1, &kFs, nullptr);
+        glCompileShader(fs);
+        overlay_prog_ = glCreateProgram();
+        glAttachShader(overlay_prog_, vs);
+        glAttachShader(overlay_prog_, fs);
+        glBindAttribLocation(overlay_prog_, 0, "aPos");
+        glLinkProgram(overlay_prog_);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+
+        static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
+        glGenBuffers(1, &overlay_vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER, overlay_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+    }
+
+    if (!overlay_tex_) {
+        glGenTextures(1, &overlay_tex_);
+        glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        overlay_dirty_ = true;
+    }
+
+    if (overlay_dirty_) {
+        std::vector<uint8_t> rgba;
+        int tw = 0, th = 0;
+        RasterizeOverlayPill(overlay_text_, scale, rgba, tw, th);
+        overlay_tex_w_ = tw;
+        overlay_tex_h_ = th;
+        overlay_last_scale_ = scale;
+        overlay_dirty_ = false;
+        if (tw > 0 && th > 0) {
+            glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+        }
+    }
+
+    if (overlay_tex_w_ > 0 && overlay_tex_h_ > 0) {
+        const int margin = (scale >= 3) ? 18 : 12;
+        const int vp_x = margin;
+        const int vp_y = std::max(0, window_h_ - margin - overlay_tex_h_);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+        glViewport(vp_x, vp_y, overlay_tex_w_, overlay_tex_h_);
+        glUseProgram(overlay_prog_);
+        glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+        glUniform1i(glGetUniformLocation(overlay_prog_, "uTex"), 0);
+        glBindBuffer(GL_ARRAY_BUFFER, overlay_vbo_);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_va0_buf));
+    glVertexAttribPointer(0, prev_va0_size, static_cast<GLenum>(prev_va0_type),
+                          static_cast<GLboolean>(prev_va0_norm), prev_va0_stride, prev_va0_ptr);
+    if (!prev_va0_enabled) glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_abuf));
+    if (fn_bind_vao && prev_vao != 0) fn_bind_vao(static_cast<GLuint>(prev_vao));
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+    glActiveTexture(static_cast<GLenum>(prev_act));
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
+    glBlendEquationSeparate(static_cast<GLenum>(prev_eq_rgb), static_cast<GLenum>(prev_eq_a));
+    glBlendFuncSeparate(static_cast<GLenum>(prev_src_rgb), static_cast<GLenum>(prev_dst_rgb),
+                        static_cast<GLenum>(prev_src_a), static_cast<GLenum>(prev_dst_a));
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+    if (prev_depth) glEnable(GL_DEPTH_TEST);
+    if (prev_blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (prev_cull) glEnable(GL_CULL_FACE);
+    if (prev_stencil) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+}
+
 void GlesBridge::SwapBuffers() {
     if (!display_ || !surface_) return;
     if (scale_fbo_) {
         BlitScaleFboToBackbuffer();
+    }
+    if (!overlay_text_.empty()) {
+        DrawOverlayToBackbuffer();
     }
     eglSwapBuffers(static_cast<EGLDisplay>(display_), static_cast<EGLSurface>(surface_));
     ++swap_count_;
@@ -1053,13 +1446,19 @@ void GlesBridge::SwapBuffers() {
     }
 }
 
-bool GlesBridge::ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h, bool from_backbuffer) {
+bool GlesBridge::ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
+                                bool from_backbuffer, bool include_overlay) {
     if (!context_) return false;
     GLint prev_fbo = 0, prev_pack = 4;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
     glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack);
-    if (from_backbuffer && scale_fbo_) {
-        BlitScaleFboToBackbuffer();
+    if (from_backbuffer) {
+        if (scale_fbo_) {
+            BlitScaleFboToBackbuffer();
+        }
+        if (include_overlay && !overlay_text_.empty()) {
+            DrawOverlayToBackbuffer();
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         out_w = window_w_;
         out_h = window_h_;

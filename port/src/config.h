@@ -39,6 +39,7 @@ struct PcConfig {
     bool vsync = true;
     int fps_cap = 0; // 0 = uncapped / monitor vsync
     bool unlock_menu_fps = true;
+    bool show_fps_overlay = false;
     QualityPreset quality_preset = QualityPreset::Ultra;
     bool high_quality_preset = true; // legacy alias (true -> Ultra, false -> High)
     bool extended_draw_distance = false;

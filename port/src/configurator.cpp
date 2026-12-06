@@ -265,6 +265,7 @@ enum class HitKind {
     DropVersion,
     ToggleVsync,
     ToggleMenuFps,
+    ToggleFpsOverlay,
     ToggleWinterTheme,
     ToggleExtDraw,
     ToggleVerbose,
@@ -1719,6 +1720,7 @@ public:
     SpringState sp_quality;
     SpringState sp_vsync;
     SpringState sp_menu_fps;
+    SpringState sp_fps_overlay;
     SpringState sp_winter;
     SpringState sp_ext_draw;
     SpringState sp_verbose;
@@ -2007,6 +2009,7 @@ public:
         sp_quality.Snap(static_cast<float>(static_cast<int>(cfg.quality_preset)));
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
+        sp_fps_overlay.Snap(cfg.show_fps_overlay ? 1.0f : 0.0f);
         sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
@@ -2034,6 +2037,7 @@ public:
         moving |= sp_quality.Step(dt, 0.22f);
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
+        moving |= sp_fps_overlay.Step(dt, 0.18f);
         moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_ext_draw.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
@@ -2835,8 +2839,8 @@ public:
                 DrawDropdownButton(g, f_body, kContentX + 296, 130, 216, 32, kResChoices[res_idx].label, HitKind::DropRes);
             }
 
-            // Group 2: Frame pacing (3 rows x 52px = 156px, y=188..344)
-            DrawGroupedContainer(g, kContentX, 188, kContentW, 156, {240, 292});
+            // Group 2: Frame pacing (4 rows x 52px = 208px, y=188..396)
+            DrawGroupedContainer(g, kContentX, 188, kContentW, 208, {240, 292, 344});
             draw_txt(kContentX + 16, 188, 200, 52, L"V-Sync", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 202, sp_vsync.val, HitKind::ToggleVsync);
 
@@ -2847,16 +2851,22 @@ public:
             draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
-            // Group 3: Appearance (y=360..412)
-            DrawGroupedContainer(g, kContentX, 360, kContentW, 52);
-            draw_txt(kContentX + 16, 360, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 374, sp_winter.val, HitKind::ToggleWinterTheme);
+            draw_txt(kContentX + 16, 350, 240, 20, L"Show FPS overlay", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 370, 340, 18, L"Show live FPS and frame time in the corner (F3)", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 358, sp_fps_overlay.val, HitKind::ToggleFpsOverlay);
+
+            // Group 3: Appearance (y=412..464)
+            DrawGroupedContainer(g, kContentX, 412, kContentW, 52);
+            draw_txt(kContentX + 16, 412, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 426, sp_winter.val, HitKind::ToggleWinterTheme);
 
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 432, 34, L"F10");
-            draw_txt(kContentX + 42, 432, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 206, 432, 34, L"F11");
-            draw_txt(kContentX + 248, 432, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 484, 28, L"F3");
+            draw_txt(kContentX + 36, 484, 118, 22, L"FPS overlay", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 162, 484, 34, L"F10");
+            draw_txt(kContentX + 204, 484, 134, 22, L"Window mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 346, 484, 34, L"F11");
+            draw_txt(kContentX + 388, 484, 138, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (y=68..284)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 216, {120, 172, 224});
@@ -3294,6 +3304,13 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::ToggleFpsOverlay:
+                cfg.show_fps_overlay = !cfg.show_fps_overlay;
+                sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ToggleWinterTheme:
                 cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
@@ -3624,6 +3641,7 @@ public:
                 sp_quality.target = static_cast<float>(static_cast<int>(cfg.quality_preset));
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
+                sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;

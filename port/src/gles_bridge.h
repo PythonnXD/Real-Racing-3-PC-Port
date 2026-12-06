@@ -39,8 +39,13 @@ public:
     void GetPresentRect(int& out_x, int& out_y, int& out_w, int& out_h) const;
     bool IsFixedHeightDynamicAspect() const { return fixed_render_h_ > 0; }
 
-    // Reads back the current rendered frame as top-down RGBA8 pixels (for --dump-frame / testing).
-    bool ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h, bool from_backbuffer = false);
+    // Reads back the current rendered frame as top-down RGBA8 pixels (for --dump-frame / screenshots).
+    bool ReadPixelsRgba(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h,
+                        bool from_backbuffer = false, bool include_overlay = false);
+
+    // Sets text shown in the top-left HUD overlay pill (empty string hides it).
+    void SetOverlayText(const std::string& text);
+    const std::string& OverlayText() const { return overlay_text_; }
 
     // Registers all 142 static GLES2 + 3 EGL symbols into ElfLoader.
     void RegisterSymbols(ElfLoader& loader);
@@ -84,6 +89,8 @@ private:
     void RebuildScaleFbo();
     void DestroyScaleFbo();
     void BlitScaleFboToBackbuffer();
+    void DestroyOverlay();
+    void DrawOverlayToBackbuffer();
 
     CpuRuntime& cpu_;
     HWND hwnd_ = nullptr;
@@ -105,6 +112,16 @@ private:
     uint32_t scale_depth_rb_ = 0;
     uint32_t blit_prog_ = 0;
     uint32_t blit_vbo_ = 0;
+
+    // Top-left FPS / status overlay resources
+    uint32_t overlay_prog_ = 0;
+    uint32_t overlay_vbo_ = 0;
+    uint32_t overlay_tex_ = 0;
+    int overlay_tex_w_ = 0;
+    int overlay_tex_h_ = 0;
+    int overlay_last_scale_ = 0;
+    std::string overlay_text_;
+    bool overlay_dirty_ = false;
 
     std::string gl_vendor_;
     std::string gl_renderer_;

@@ -109,8 +109,31 @@ void test_angle_and_guest_gl() {
     size_t mid = (static_cast<size_t>(120) * 320 + 160) * 4;
     CHECK(rgba[mid + 0] == 0 && rgba[mid + 1] == 255 && rgba[mid + 2] == 0);
 
-    std::printf("  [PASS] test_angle_and_guest_gl (renderer='%s', aniso=%.0fx, clear_px=(%u,%u,%u))\n",
-                renderer.c_str(), gles.AppliedAnisotropy(), rgba[mid], rgba[mid + 1], rgba[mid + 2]);
+    // Draw the top-left FPS overlay onto the green backbuffer and check both pill background and glyphs.
+    gles.SetOverlayText("60.0 FPS | 16.7 ms");
+    CHECK(gles.ReadPixelsRgba(rgba, rw, rh, true, true));
+    CHECK(rgba[mid + 0] == 0 && rgba[mid + 1] == 255 && rgba[mid + 2] == 0);
+    int dark_bg_px = 0, bright_glyph_px = 0;
+    for (int y = 12; y < 44; ++y) {
+        for (int x = 12; x < 240; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * rw + x) * 4;
+            if (rgba[idx + 1] < 100 && rgba[idx + 0] < 80) ++dark_bg_px;
+            if (rgba[idx + 0] > 200 && rgba[idx + 1] > 200 && rgba[idx + 2] > 200) ++bright_glyph_px;
+        }
+    }
+    CHECK(dark_bg_px > 400);
+    CHECK(bright_glyph_px > 120);
+
+    // Clearing the overlay text disables drawing and leaves a fresh clear untouched.
+    gles.SetOverlayText("");
+    cpu.CallGuest(gl_clear, {0x00004000ULL});
+    CHECK(gles.ReadPixelsRgba(rgba, rw, rh, true, true));
+    const size_t corner = (static_cast<size_t>(22) * rw + 28) * 4;
+    CHECK(rgba[corner + 0] == 0 && rgba[corner + 1] == 255 && rgba[corner + 2] == 0);
+
+    std::printf("  [PASS] test_angle_and_guest_gl (renderer='%s', aniso=%.0fx, clear_px=(%u,%u,%u), overlay_bg=%d, overlay_glyph=%d)\n",
+                renderer.c_str(), gles.AppliedAnisotropy(), rgba[mid], rgba[mid + 1], rgba[mid + 2],
+                dark_bg_px, bright_glyph_px);
 
     VirtualFree(page, 0, MEM_RELEASE);
     VirtualFree(clear_page, 0, MEM_RELEASE);

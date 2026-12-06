@@ -939,6 +939,40 @@ int main(int argc, char** argv) {
     auto fps_t0 = run_start;
     int fps_frames = 0;
     std::vector<double> steady_frame_ms; // frame durations after initial load (frame > 60)
+    bool show_fps_overlay = cfg.show_fps_overlay;
+    double overlay_ring[120] = {};
+    size_t overlay_ring_n = 0;
+    size_t overlay_ring_idx = 0;
+    auto overlay_t0 = run_start;
+    auto refresh_fps_overlay = [&](bool force) {
+        if (!show_fps_overlay) {
+            gles.SetOverlayText("");
+            return;
+        }
+        if (!force && overlay_ring_n == 0) return;
+        if (overlay_ring_n == 0) {
+            gles.SetOverlayText("FPS -- | --.- ms | 1% --");
+            return;
+        }
+        double samples[120];
+        double sum = 0.0;
+        for (size_t i = 0; i < overlay_ring_n; ++i) {
+            samples[i] = overlay_ring[i];
+            sum += samples[i];
+        }
+        std::sort(samples, samples + overlay_ring_n);
+        const double avg_ms = std::max(0.05, sum / static_cast<double>(overlay_ring_n));
+        const size_t p99_i = std::min(overlay_ring_n - 1,
+                                      static_cast<size_t>(static_cast<double>(overlay_ring_n) * 0.99));
+        const double p99_ms = std::max(0.05, samples[p99_i]);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%.1f FPS | %.1f ms | 1%% %.1f",
+                      1000.0 / avg_ms, avg_ms, 1000.0 / p99_ms);
+        gles.SetOverlayText(buf);
+    };
+    if (show_fps_overlay) {
+        refresh_fps_overlay(true);
+    }
 
     bool pending_post_resize_sync = false;
     uint64_t pre_resize_scr = 0;
@@ -1092,10 +1126,14 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
+                       e.key.keysym.sym != SDLK_F3 &&
                        e.key.keysym.sym != SDLK_F10 && e.key.keysym.sym != SDLK_F11) {
                 firemint.OnTextKeyDown(e.key.keysym.sym, e.key.keysym.mod);
             } else if (e.type == SDL_KEYUP && firemint.IsTextInputActive()) {
                 // Swallow key releases while typing in an in-game text box
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F3) {
+                show_fps_overlay = !show_fps_overlay;
+                refresh_fps_overlay(true);
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
                        (e.key.keysym.sym == SDLK_F11 ||
                         (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT)))) {
@@ -1485,13 +1523,21 @@ int main(int argc, char** argv) {
         if (frame > 60 && frame_ms < 250.0) {
             steady_frame_ms.push_back(frame_ms);
         }
+        overlay_ring[overlay_ring_idx] = std::max(0.05, frame_ms);
+        overlay_ring_idx = (overlay_ring_idx + 1) % 120;
+        if (overlay_ring_n < 120) ++overlay_ring_n;
+        if (show_fps_overlay &&
+            std::chrono::duration<double>(frame_end - overlay_t0).count() >= 0.25) {
+            refresh_fps_overlay(false);
+            overlay_t0 = frame_end;
+        }
 
         double elapsed = std::chrono::duration<double>(frame_end - fps_t0).count();
         if (elapsed >= 1.0) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F10:Mode F11:FS",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F10:Mode F11:FS",
                           WindowModeToString(active_mode),
                           fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
