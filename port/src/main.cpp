@@ -879,6 +879,28 @@ int main(int argc, char** argv) {
     };
     sync_joystick_highlight(/*force=*/true);
 
+    // Live F9 toggle to hide/show the in-race HUD (CGlobal::game_DrawHUD) while leaving menus untouched.
+    GuestPatchSite race_hud_hook{};
+    bool hide_race_hud = false;
+    if (patches.fn_game_draw_hud) {
+        race_hud_hook.is_thumb = cpu.IsArm32() && ((patches.fn_game_draw_hud & 1ULL) != 0);
+        race_hud_hook.addr = patches.fn_game_draw_hud & ~1ULL;
+        race_hud_hook.orig_insn = *reinterpret_cast<const uint32_t*>(race_hud_hook.addr);
+    }
+    auto apply_race_hud_visibility = [&]() {
+        if (!race_hud_hook.addr) return;
+        uint32_t insn = race_hud_hook.orig_insn;
+        if (hide_race_hud) {
+            if (cpu.IsArm32()) {
+                insn = race_hud_hook.is_thumb ? 0xBF004770u : 0xE12FFF1Eu;
+            } else {
+                insn = 0xD65F03C0u; // ret
+            }
+        }
+        *reinterpret_cast<uint32_t*>(race_hud_hook.addr) = insn;
+        cpu.InvalidateCodeRange(race_hud_hook.addr, 4);
+    };
+
     auto req_export = [&](const char* name) -> uint64_t {
         uint64_t addr = loader.FindExport(name);
         if (!addr) std::fprintf(stderr, "[RR3] Missing required export: %s\n", name);
@@ -1164,14 +1186,19 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
-                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F10 &&
-                       e.key.keysym.sym != SDLK_F11 && e.key.keysym.sym != SDLK_F12) {
+                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F9 &&
+                       e.key.keysym.sym != SDLK_F10 && e.key.keysym.sym != SDLK_F11 &&
+                       e.key.keysym.sym != SDLK_F12) {
                 firemint.OnTextKeyDown(e.key.keysym.sym, e.key.keysym.mod);
             } else if (e.type == SDL_KEYUP && firemint.IsTextInputActive()) {
                 // Swallow key releases while typing in an in-game text box
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F3) {
                 show_fps_overlay = !show_fps_overlay;
                 refresh_fps_overlay(true);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && race_hud_hook.addr) {
+                hide_race_hud = !hide_race_hud;
+                apply_race_hud_visibility();
+                show_overlay_toast(hide_race_hud ? "Race HUD hidden" : "Race HUD shown", 1.8);
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F12) {
                 pending_screenshot = true;
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
@@ -1611,7 +1638,7 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F10:Mode F11:FS F12:Shot",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F3:FPS F9:HUD F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
                           fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");

@@ -20,6 +20,9 @@ struct Rr3PatchSites {
     uint64_t race_fov_tanf_lo = 0;
     uint64_t race_fov_tanf_hi = 0;
 
+    // Race HUD entry point (CGlobal::game_DrawHUD) for live F9 HUD hide toggle.
+    uint64_t fn_game_draw_hud = 0;
+
     // Resize guard branch inside OnViewChanged
     // (ARM64: cbnz xR, ARM32: bne, Thumb-2: bne.w).
     uint64_t resize_skip_insn = 0;

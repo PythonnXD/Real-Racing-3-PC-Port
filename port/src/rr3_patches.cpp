@@ -279,9 +279,11 @@ uint64_t TraceA64GotLoad(const std::vector<AddrRange>& exec_ranges,
     return 0;
 }
 
-uint64_t FindA64FuncPrologue(const std::vector<AddrRange>& exec_ranges, uint64_t inside_va) {
+uint64_t FindA64FuncPrologue(const std::vector<AddrRange>& exec_ranges,
+                             uint64_t inside_va,
+                             uint64_t max_back = 0x400) {
     uint64_t best = 0;
-    const uint64_t scan_lo = (inside_va > 0x400) ? (inside_va - 0x400) : 0;
+    const uint64_t scan_lo = (inside_va > max_back) ? (inside_va - max_back) : 0;
     for (uint64_t pc = inside_va; pc >= scan_lo; pc -= 4) {
         uint32_t w = 0;
         if (!ReadU32(exec_ranges, pc, w)) break;
@@ -878,6 +880,22 @@ void DiscoverArm64(const LoadedModule& mod,
             }
         }
     }
+
+    // CGlobal::game_DrawHUD entry point for the F9 race HUD hide toggle.
+    {
+        out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
+        if (!out.fn_game_draw_hud) {
+            static constexpr char kHudStr[] = "GAMETEXT_TUTORIAL_REVERSE";
+            const uint64_t str_va = FindStringVa(all_ranges, kHudStr, sizeof(kHudStr));
+            for (uint64_t xref : FindA64StringXrefs(exec_ranges, str_va, 2)) {
+                uint64_t entry = FindA64FuncPrologue(exec_ranges, xref, 0x1400);
+                if (entry) {
+                    out.fn_game_draw_hud = entry;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // ARM32 and Thumb-2 decoders
@@ -1236,6 +1254,9 @@ void DiscoverArm32(const LoadedModule& mod,
             }
         }
     }
+
+    // CGlobal::game_DrawHUD entry point on unstripped ARM32 builds.
+    out.fn_game_draw_hud = FindExportAddr(mod, "_ZN7CGlobal12game_DrawHUDEb");
 }
 
 } // namespace
@@ -1327,11 +1348,12 @@ std::string Rr3PatchSites::FormatSummary(uint64_t load_bias) const {
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "arch=%s usleep=0x%llx fov=0x%llx resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
+        "arch=%s usleep=0x%llx fov=0x%llx hud=0x%llx resize=0x%llx tier=%zu skip2048=0x%llx optFlag=0x%llx "
         "devCfg=0x%llx(+0x%x/ss=0x%x/pix=0x%x/lod=0x%x) scr=0x%llx gfx=0x%llx(fbo=0x%x) layout=0x%llx(set=0x%llx)",
         is_arm32 ? (is_thumb ? "thumb2" : "arm32") : "arm64",
         menu_usleep_lo ? rel((menu_usleep_lo + menu_usleep_hi) / 2) : 0ULL,
         race_fov_tanf_lo ? rel(race_fov_tanf_lo + 4ULL) : 0ULL,
+        rel(fn_game_draw_hud & ~1ULL),
         rel(resize_skip_insn),
         quality_tier_insns.size(),
         rel(skip_2048_insn),

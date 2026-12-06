@@ -2869,13 +2869,15 @@ public:
 
             // In-game shortcut hints
             DrawMiniKeycap(g, f_mono, kContentX, 484, 26, L"F3");
-            draw_txt(kContentX + 32, 484, 48, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 82, 484, 34, L"F10");
-            draw_txt(kContentX + 122, 484, 102, 22, L"Window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 230, 484, 34, L"F11");
-            draw_txt(kContentX + 270, 484, 78, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 356, 484, 34, L"F12");
-            draw_txt(kContentX + 396, 484, 96, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
+            draw_txt(kContentX + 32, 484, 34, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 74, 484, 26, L"F9");
+            draw_txt(kContentX + 106, 484, 40, 22, L"HUD", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 154, 484, 34, L"F10");
+            draw_txt(kContentX + 194, 484, 48, 22, L"Mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 250, 484, 34, L"F11");
+            draw_txt(kContentX + 290, 484, 72, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 370, 484, 34, L"F12");
+            draw_txt(kContentX + 410, 484, 86, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (y=64..324)
             DrawGroupedContainer(g, kContentX, 64, kContentW, 260, {114, 164, 214, 266});

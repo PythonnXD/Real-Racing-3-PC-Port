@@ -1288,6 +1288,7 @@ void TestUniversalPatchDiscoveryCrossVersion() {
             CHECK(!s.is_arm32);
             CHECK(s.menu_usleep_lo != 0 && s.menu_usleep_hi > s.menu_usleep_lo);
             CHECK(b + 0x11e371cULL >= s.race_fov_tanf_lo && b + 0x11e371cULL <= s.race_fov_tanf_hi);
+            CHECK(s.fn_game_draw_hud == b + 0xa5fe80ULL);
             CHECK(s.resize_skip_insn == b + 0x117f7ccULL);
             CHECK(s.quality_tier_insns.size() == 2);
             CHECK(s.skip_2048_insn == b + 0xfde1a4ULL);
@@ -1319,6 +1320,7 @@ void TestUniversalPatchDiscoveryCrossVersion() {
             CHECK(s.is_arm32 && !s.is_thumb);
             CHECK(b + 0xfad738ULL >= s.menu_usleep_lo && b + 0xfad738ULL <= s.menu_usleep_hi);
             CHECK(b + 0x101c674ULL >= s.race_fov_tanf_lo && b + 0x101c674ULL <= s.race_fov_tanf_hi);
+            CHECK(s.fn_game_draw_hud == b + 0x7dd188ULL);
             CHECK(s.resize_skip_insn == b + 0xfaca04ULL);
             CHECK(s.quality_tier_insns.size() == 2);
             CHECK(s.ApplyResizeSkipPatch());
@@ -1333,7 +1335,7 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         "lib/arm64-v8a/libRealRacing3.so", "rr3-b62-arm64", GuestArch::Arm64,
         [](const LoadedModule&, const Rr3PatchSites& s) {
             CHECK(!s.is_arm32);
-            CHECK(s.menu_usleep_lo != 0 && s.race_fov_tanf_lo != 0 && s.resize_skip_insn != 0);
+            CHECK(s.menu_usleep_lo != 0 && s.race_fov_tanf_lo != 0 && s.fn_game_draw_hud != 0 && s.resize_skip_insn != 0);
             CHECK(s.quality_tier_insns.size() == 2);
             CHECK(s.skip_2048_insn != 0 && s.optimized_logic_flag != 0);
             CHECK(s.dev_cfg_got != 0 && s.dev_scene_scale_off != 0);
@@ -1363,7 +1365,7 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         "lib/arm64-v8a/libRealRacing3.so", "PE-7.6-arm64", GuestArch::Arm64,
         [](const LoadedModule&, const Rr3PatchSites& s) {
             CHECK(!s.is_arm32);
-            CHECK(s.menu_usleep_lo != 0 && s.race_fov_tanf_lo != 0 && s.resize_skip_insn != 0);
+            CHECK(s.menu_usleep_lo != 0 && s.race_fov_tanf_lo != 0 && s.fn_game_draw_hud != 0 && s.resize_skip_insn != 0);
             CHECK(s.quality_tier_insns.size() == 2 && s.skip_2048_insn != 0);
             CHECK(s.dev_cfg_got != 0 && s.g_screen_got != 0 && s.g_gfx_got != 0 && s.fn_gui_set_dims != 0);
         });
@@ -1376,6 +1378,7 @@ void TestUniversalPatchDiscoveryCrossVersion() {
             const uint64_t b = mod.load_bias;
             CHECK(s.is_arm32 && !s.is_thumb);
             CHECK(b + 0xb3a8ccULL >= s.menu_usleep_lo && b + 0xb3a8ccULL <= s.menu_usleep_hi);
+            CHECK(s.fn_game_draw_hud == b + 0x508e58ULL);
         });
 
     // Screenshot path naming and opaque 24-bit RGB PNG encoding
