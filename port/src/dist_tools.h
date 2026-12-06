@@ -224,3 +224,25 @@ struct DropClassification {
 
 // Classifies files or folders dropped onto the launcher window (.apk, save files, or data directory).
 DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>& paths);
+
+struct SaveBackupInfo {
+    std::string id;
+    std::string display_label;
+    std::filesystem::path path;
+    size_t file_count = 0;
+    uintmax_t total_bytes = 0;
+};
+
+// Creates a rolling auto-backup under <userdata_dir>/backups/auto_* when doc/ changed since the latest snapshot.
+// Keeps at most max_keep auto_* snapshots (pruning oldest after a successful copy).
+bool CreateRollingSaveBackup(const std::filesystem::path& userdata_dir,
+                             size_t max_keep,
+                             std::string& out_status);
+
+// Lists save backups newest-first from <userdata_dir>/backups/ and legacy <userdata_dir>/doc_backup_*.
+std::vector<SaveBackupInfo> ListSaveBackups(const std::filesystem::path& userdata_dir);
+
+// Restores backup_dir into <userdata_dir>/doc/ (saving current doc/ to pre_restore_* first).
+bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
+                       const std::filesystem::path& userdata_dir,
+                       std::string& out_status);

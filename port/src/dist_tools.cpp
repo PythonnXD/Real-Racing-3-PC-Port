@@ -2496,3 +2496,266 @@ DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>
     }
     return out;
 }
+
+namespace {
+
+bool DirectoriesHaveIdenticalFiles(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::error_code ec;
+    auto collect = [&](const std::filesystem::path& root,
+                       std::vector<std::pair<std::string, uintmax_t>>& out) -> bool {
+        if (!std::filesystem::is_directory(root, ec)) return false;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            auto rel = std::filesystem::relative(it->path(), root, ec).generic_string();
+            uintmax_t sz = it->file_size(ec);
+            if (ec) return false;
+            out.emplace_back(std::move(rel), sz);
+        }
+        std::sort(out.begin(), out.end());
+        return !ec;
+    };
+
+    std::vector<std::pair<std::string, uintmax_t>> fa, fb;
+    if (!collect(a, fa) || !collect(b, fb) || fa != fb) return false;
+
+    std::vector<char> ba(65536), bb(65536);
+    for (const auto& [rel, sz] : fa) {
+        std::ifstream sa(a / rel, std::ios::binary);
+        std::ifstream sb(b / rel, std::ios::binary);
+        if (!sa.is_open() || !sb.is_open()) return false;
+        uintmax_t rem = sz;
+        while (rem > 0) {
+            const std::streamsize chunk = static_cast<std::streamsize>(std::min<uintmax_t>(rem, ba.size()));
+            sa.read(ba.data(), chunk);
+            sb.read(bb.data(), chunk);
+            if (sa.gcount() != chunk || sb.gcount() != chunk) return false;
+            if (std::memcmp(ba.data(), bb.data(), static_cast<size_t>(chunk)) != 0) return false;
+            rem -= static_cast<uintmax_t>(chunk);
+        }
+    }
+    return true;
+}
+
+std::filesystem::path MakeUniqueBackupDir(const std::filesystem::path& parent, const std::string& prefix) {
+    std::error_code ec;
+    const std::string base = prefix + MakeTimestampSuffix();
+    std::filesystem::path p = parent / base;
+    for (int n = 1; std::filesystem::exists(p, ec) && n < 100; ++n) {
+        char suf[8]{};
+        std::snprintf(suf, sizeof(suf), "_%02d", n);
+        p = parent / (base + suf);
+    }
+    return p;
+}
+
+std::string FormatBackupTimestamp(const std::string& stamp) {
+    // Expects YYYYMMDD_HHMMSS[...]; falls back to raw string if shorter.
+    if (stamp.size() >= 15 && stamp[8] == '_') {
+        return stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2) + " " +
+               stamp.substr(9, 2) + ":" + stamp.substr(11, 2) + ":" + stamp.substr(13, 2);
+    }
+    return stamp;
+}
+
+std::string ExtractBackupSortKey(const std::string& name) {
+    if (name.rfind("auto_", 0) == 0) return name.substr(5);
+    if (name.rfind("pre_restore_", 0) == 0) return name.substr(12);
+    if (name.rfind("doc_backup_", 0) == 0) return name.substr(11);
+    return name;
+}
+
+} // namespace
+
+bool CreateRollingSaveBackup(const std::filesystem::path& userdata_dir,
+                             size_t max_keep,
+                             std::string& out_status) {
+    out_status.clear();
+    if (userdata_dir.empty() || max_keep == 0) return false;
+
+    std::error_code ec;
+    const auto doc_dir = userdata_dir / "doc";
+    size_t file_count = 0;
+    uintmax_t total_bytes = 0;
+    if (!CountFilesInDir(doc_dir, file_count, total_bytes) || file_count == 0) {
+        return false;
+    }
+
+    const auto backups_root = userdata_dir / "backups";
+    std::vector<std::filesystem::path> existing_auto;
+    if (std::filesystem::is_directory(backups_root, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(backups_root, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("auto_", 0) == 0) {
+                existing_auto.push_back(entry.path());
+            }
+        }
+        std::sort(existing_auto.begin(), existing_auto.end(),
+                  [](const std::filesystem::path& x, const std::filesystem::path& y) {
+                      return x.filename().string() > y.filename().string();
+                  });
+    }
+
+    if (!existing_auto.empty() && DirectoriesHaveIdenticalFiles(doc_dir, existing_auto.front())) {
+        out_status = "Save unchanged since latest backup (" + existing_auto.front().filename().string() + ").";
+        return false;
+    }
+
+    std::filesystem::create_directories(backups_root, ec);
+    if (ec) {
+        out_status = "Failed creating backups folder: " + ec.message();
+        return false;
+    }
+
+    const auto dst_dir = MakeUniqueBackupDir(backups_root, "auto_");
+    std::filesystem::create_directories(dst_dir, ec);
+    if (!ec) {
+        std::filesystem::copy(doc_dir, dst_dir,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+    }
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(dst_dir, rm_ec);
+        out_status = "Auto-backup failed: " + ec.message();
+        return false;
+    }
+
+    existing_auto.insert(existing_auto.begin(), dst_dir);
+    for (size_t i = max_keep; i < existing_auto.size(); ++i) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(existing_auto[i], rm_ec);
+    }
+
+    out_status = "Auto-backup saved to backups/" + dst_dir.filename().string() +
+                 " (" + std::to_string(file_count) + (file_count == 1 ? " file)" : " files)");
+    return true;
+}
+
+std::vector<SaveBackupInfo> ListSaveBackups(const std::filesystem::path& userdata_dir) {
+    std::vector<SaveBackupInfo> out;
+    if (userdata_dir.empty()) return out;
+
+    std::error_code ec;
+    auto scan_dir = [&](const std::filesystem::path& dir, bool legacy_only) {
+        if (!std::filesystem::is_directory(dir, ec)) return;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            std::string tag;
+            std::string stamp;
+            if (!legacy_only && name.rfind("auto_", 0) == 0) {
+                stamp = name.substr(5);
+            } else if (!legacy_only && name.rfind("pre_restore_", 0) == 0) {
+                tag = "Pre-restore ";
+                stamp = name.substr(12);
+            } else if (legacy_only && name.rfind("doc_backup_", 0) == 0) {
+                tag = "Pre-import ";
+                stamp = name.substr(11);
+            } else {
+                continue;
+            }
+            size_t count = 0;
+            uintmax_t bytes = 0;
+            if (!CountFilesInDir(entry.path(), count, bytes) || count == 0) continue;
+
+            SaveBackupInfo info;
+            info.id = name;
+            info.path = entry.path();
+            info.file_count = count;
+            info.total_bytes = bytes;
+            info.display_label = tag + FormatBackupTimestamp(stamp) + "  (" +
+                                 std::to_string(count) + (count == 1 ? " file)" : " files)");
+            out.push_back(std::move(info));
+        }
+    };
+
+    scan_dir(userdata_dir / "backups", false);
+    scan_dir(userdata_dir, true);
+
+    std::sort(out.begin(), out.end(), [](const SaveBackupInfo& a, const SaveBackupInfo& b) {
+        const std::string ka = ExtractBackupSortKey(a.id);
+        const std::string kb = ExtractBackupSortKey(b.id);
+        if (ka != kb) return ka > kb;
+        return a.id > b.id;
+    });
+    return out;
+}
+
+bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
+                       const std::filesystem::path& userdata_dir,
+                       std::string& out_status) {
+    std::error_code ec;
+    size_t src_count = 0;
+    uintmax_t src_bytes = 0;
+    if (!CountFilesInDir(backup_dir, src_count, src_bytes) || src_count == 0) {
+        out_status = "Selected backup is empty or missing.";
+        return false;
+    }
+
+    const auto dst_doc = userdata_dir / "doc";
+    const auto backups_root = userdata_dir / "backups";
+    std::string safety_note;
+    size_t cur_count = 0;
+    uintmax_t cur_bytes = 0;
+    if (CountFilesInDir(dst_doc, cur_count, cur_bytes) && cur_count > 0) {
+        std::filesystem::create_directories(backups_root, ec);
+        const auto pre_dir = MakeUniqueBackupDir(backups_root, "pre_restore_");
+        std::filesystem::create_directories(pre_dir, ec);
+        if (!ec) {
+            std::filesystem::copy(dst_doc, pre_dir,
+                                  std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing,
+                                  ec);
+        }
+        if (ec) {
+            out_status = "Stopped restore because safety backup failed (" + ec.message() + ").";
+            return false;
+        }
+        safety_note = " Previous save backed up to backups/" + pre_dir.filename().string() + ".";
+    }
+
+    const auto stage_dir = userdata_dir / "doc_restore_tmp";
+    std::filesystem::remove_all(stage_dir, ec);
+    ec.clear();
+    std::filesystem::create_directories(stage_dir, ec);
+    if (!ec) {
+        std::filesystem::copy(backup_dir, stage_dir,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+    }
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(stage_dir, rm_ec);
+        out_status = "Failed staging backup files (" + ec.message() + ").";
+        return false;
+    }
+
+    std::filesystem::remove_all(dst_doc, ec);
+    ec.clear();
+    std::filesystem::rename(stage_dir, dst_doc, ec);
+    if (ec) {
+        // Fallback if rename across handles fails: copy into recreated doc/
+        ec.clear();
+        std::filesystem::create_directories(dst_doc, ec);
+        std::filesystem::copy(stage_dir, dst_doc,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(stage_dir, rm_ec);
+        if (ec) {
+            out_status = "Restore copy failed (" + ec.message() + ")." + safety_note;
+            return false;
+        }
+    }
+
+    out_status = "Restored " + std::to_string(src_count) +
+                 (src_count == 1 ? " save file." : " save files.") + safety_note;
+    return true;
+}

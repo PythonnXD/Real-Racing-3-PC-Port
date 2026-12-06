@@ -629,6 +629,12 @@ int main(int argc, char** argv) {
 
     LayeredVfs vfs;
     vfs.Initialize(cfg.readonly_files_dir, cfg.userdata_dir, guest_arch == GuestArch::Arm32);
+    {
+        std::string bak_st;
+        if (CreateRollingSaveBackup(cfg.userdata_dir, 5, bak_st) && !bak_st.empty()) {
+            std::fprintf(stdout, "[RR3] %s\n", bak_st.c_str());
+        }
+    }
     vfs.SetQualityPreset(cfg.quality_preset);
     if (depot_profile.gui_tier != DepotGuiTier::Auto) {
         vfs.SetPreferredGuiTier(DepotGuiTierToDirName(depot_profile.gui_tier));

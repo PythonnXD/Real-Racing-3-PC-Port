@@ -296,6 +296,7 @@ enum class HitKind {
     BtnBrowseData,
     BtnImportSave,
     BtnExportSave,
+    BtnRestoreBackup,
     BtnOpenSaveDir,
     BtnOpenScreenshotsDir,
     ToggleAutoUpdate,
@@ -3163,9 +3164,10 @@ public:
             sf_path.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sf_path.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             sf_path.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
-            draw_txt(kContentX + 16, 338, kContentW - 32, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
-            draw_txt(kContentX + 16, 360, kContentW - 32, 20,
-                     L"Import character.2.dat or a .zip backup. Your current save gets backed up first.", f_sub, br_card_sub);
+            draw_txt(kContentX + 16, 338, kContentW - 154, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
+            draw_txt(kContentX + 16, 360, kContentW - 154, 20,
+                     L"Import .dat or .zip. Auto-backups run on launch.", f_sub, br_card_sub);
+            DrawButton(g, f_sub, kContentX + 394, 346, 118, 30, L"Restore...", HitKind::BtnRestoreBackup);
 
             DrawButton(g, f_sub_semi, kContentX + 16,  406, 118, 34, L"Import save", HitKind::BtnImportSave);
             DrawButton(g, f_sub_semi, kContentX + 142, 406, 118, 34, L"Export save", HitKind::BtnExportSave);
@@ -3692,6 +3694,38 @@ public:
                     SetToast(ok ? L"Save exported" : L"Export failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Export complete" : L"Export failed",
                                 MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+                }
+                break;
+            }
+            case HitKind::BtnRestoreBackup: {
+                ReadEditsToConfig();
+                const auto backups = ListSaveBackups(cfg.userdata_dir);
+                if (backups.empty()) {
+                    SetToast(L"No backups yet", kColAmber);
+                    break;
+                }
+                std::vector<std::wstring> items;
+                items.reserve(backups.size());
+                for (const auto& b : backups) {
+                    items.push_back(Utf8ToWide(b.display_label));
+                }
+                RECT anchor = FindZoneRect(kind);
+                anchor.left = anchor.right - S(280);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, anchor, items, 0, pal);
+                if (pick >= 0 && pick < static_cast<int>(backups.size())) {
+                    const auto& sel = backups[pick];
+                    std::wstring msg = L"Restore save backup?\n\n" + Utf8ToWide(sel.display_label) +
+                                       L"\n\nYour current save will be backed up first.";
+                    if (MessageBoxW(hwnd, msg.c_str(), L"Restore save backup",
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                        std::string st;
+                        bool ok = RestoreSaveBackup(sel.path, cfg.userdata_dir, st);
+                        data_status = CheckGameDataStatus(cfg);
+                        SetToast(ok ? L"Save restored" : L"Restore failed", ok ? kColGreen : kColRed);
+                        MessageBoxW(hwnd, Utf8ToWide(st).c_str(),
+                                    ok ? L"Restore complete" : L"Restore failed",
+                                    MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+                    }
                 }
                 break;
             }

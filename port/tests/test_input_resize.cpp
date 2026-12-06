@@ -1445,6 +1445,54 @@ void TestUniversalPatchDiscoveryCrossVersion() {
         CHECK(c_none.kind == DroppedItemKind::None);
     }
 
+    // Rolling auto-save backups (dedup, max_keep pruning, safety-backed restore)
+    {
+        const fs::path ud = tmp / "rolling_ud";
+        const fs::path doc = ud / "doc";
+        fs::create_directories(doc, ec);
+        auto write_save = [&](const std::string& body) {
+            std::ofstream f(doc / "character.2.dat", std::ios::binary | std::ios::trunc);
+            f << body;
+        };
+        auto read_save = [&]() {
+            std::ifstream f(doc / "character.2.dat", std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(f)), {});
+        };
+
+        std::string st;
+        // Empty doc produces no backup.
+        CHECK(!CreateRollingSaveBackup(ud, 3, st));
+        CHECK(ListSaveBackups(ud).empty());
+
+        // First non-empty save creates snapshot 1; repeating unchanged save dedups.
+        write_save("career_v1");
+        CHECK(CreateRollingSaveBackup(ud, 3, st));
+        CHECK(!CreateRollingSaveBackup(ud, 3, st));
+        CHECK(ListSaveBackups(ud).size() == 1);
+
+        // Creating v2, v3, v4 with max_keep=3 keeps only the newest 3 snapshots.
+        write_save("career_v2");
+        CHECK(CreateRollingSaveBackup(ud, 3, st));
+        write_save("career_v3");
+        CHECK(CreateRollingSaveBackup(ud, 3, st));
+        write_save("career_v4");
+        CHECK(CreateRollingSaveBackup(ud, 3, st));
+        auto list = ListSaveBackups(ud);
+        CHECK(list.size() == 3);
+
+        // Overwrite live save, restore oldest retained snapshot (career_v2), verify safety pre_restore backup.
+        write_save("corrupted_save");
+        CHECK(RestoreSaveBackup(list.back().path, ud, st));
+        CHECK(read_save() == "career_v2");
+        auto after_restore = ListSaveBackups(ud);
+        CHECK(after_restore.size() == 4);
+        bool saw_pre_restore = false;
+        for (const auto& b : after_restore) {
+            if (b.id.rfind("pre_restore_", 0) == 0) saw_pre_restore = true;
+        }
+        CHECK(saw_pre_restore);
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("  [PASS] test_universal_patch_discovery_cross_version (verified=%d binaries)\n", verified_binaries);
 }
