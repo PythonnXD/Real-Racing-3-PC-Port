@@ -1,4 +1,4 @@
-Real Racing 3 PC Port (Windows x64), v1.4.0
+Real Racing 3 PC Port (Windows x64), v1.5.0
 ===========================================
 
 ANDROID FILES REQUIRED
@@ -36,8 +36,12 @@ Keyboard:
   C                  Camera
   V                  Look back
   Escape             Pause / Back
+  F3                 Toggle FPS overlay
+  F4                 Toggle input telemetry bar
+  F9                 Toggle race HUD
   F10                Cycle Windowed / Borderless / Fullscreen
   F11 / Alt+Enter    Toggle Fullscreen
+  F12                Save screenshot
 
 Gamepad (Xbox, PlayStation DualShock 4 / DualSense, Switch Pro):
   A / Cross or RT / R2     Throttle

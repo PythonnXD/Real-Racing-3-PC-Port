@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -46,16 +47,18 @@ bool InflateRaw(const uint8_t* comp, size_t comp_size, std::vector<uint8_t>& out
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
         return false;
     }
-    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(comp));
+    uint8_t dummy_in = 0;
+    uint8_t dummy_out = 0;
+    zs.next_in = comp_size ? const_cast<Bytef*>(reinterpret_cast<const Bytef*>(comp)) : &dummy_in;
     zs.avail_in = static_cast<uInt>(comp_size);
-    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.next_out = out.empty() ? &dummy_out : reinterpret_cast<Bytef*>(out.data());
     zs.avail_out = static_cast<uInt>(out.size());
 
     int rc = inflate(&zs, Z_FINISH);
     size_t produced = zs.total_out;
     inflateEnd(&zs);
 
-    if (rc != Z_STREAM_END && rc != Z_OK) {
+    if (rc != Z_STREAM_END) {
         return false;
     }
     out.resize(produced);
@@ -184,9 +187,15 @@ bool ExtractZipBufferToDir(const uint8_t* zip_data,
             continue;
         }
 
-        const auto dst = (dest_root / std::filesystem::path(name)).lexically_normal();
+        const auto dst = (dest_root / Utf8ToPath(name)).lexically_normal();
         const auto canon_dst = std::filesystem::weakly_canonical(dst, ec);
-        if (canon_dst.wstring().rfind(canon_root.wstring(), 0) != 0) continue;
+        const std::wstring root_w = canon_root.wstring();
+        const std::wstring dst_w = canon_dst.wstring();
+        if (root_w.empty() || dst_w.size() <= root_w.size() ||
+            dst_w.rfind(root_w, 0) != 0 ||
+            (root_w.back() != L'\\' && dst_w[root_w.size()] != L'\\')) {
+            continue;
+        }
 
         if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
         std::ofstream out(dst, std::ios::binary | std::ios::trunc);
@@ -934,7 +943,7 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     GameDataStatus st;
     std::error_code ec;
 
-    const std::filesystem::path bins(cfg.work_bins_dir);
+    const std::filesystem::path bins = Utf8ToPath(cfg.work_bins_dir);
     const auto p_rr3 = bins / "libRealRacing3.so";
     const auto p_cpp = bins / "libc++_shared.so";
     const auto p_fmod = bins / "libfmodex.so";
@@ -954,11 +963,19 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
         st.is_project_resurrection = !st.hash_matches && IsProjectResurrectionSo(p_rr3);
     }
 
-    const std::filesystem::path ro(cfg.readonly_files_dir);
-    st.has_depot = !cfg.readonly_files_dir.empty() && std::filesystem::is_directory(ro / ".depot", ec);
-    if (st.has_depot || st.is_project_resurrection) {
-        st.depot_profile = DetectDepotProfile(ro, std::filesystem::path(cfg.userdata_dir));
+    const std::filesystem::path ro = Utf8ToPath(cfg.readonly_files_dir);
+    const std::filesystem::path ud = Utf8ToPath(cfg.userdata_dir);
+    const bool has_ro_depot = !cfg.readonly_files_dir.empty() && std::filesystem::is_directory(ro / ".depot", ec);
+    const bool has_ud_depot_dir = !cfg.userdata_dir.empty() && std::filesystem::is_directory(ud / ".depot", ec);
+    if (has_ro_depot || has_ud_depot_dir || st.is_project_resurrection) {
+        st.depot_profile = DetectDepotProfile(ro, ud);
     }
+    const bool has_ud_depot_assets =
+        has_ud_depot_dir &&
+        (st.depot_profile.gui_tier != DepotGuiTier::Auto ||
+         st.depot_profile.atc_count > 0 || st.depot_profile.etc_count > 0 ||
+         st.depot_profile.dxt_count > 0 || st.depot_profile.pvrtc_count > 0);
+    st.has_depot = has_ro_depot || has_ud_depot_assets;
 
     const std::filesystem::path doc = std::filesystem::path(cfg.userdata_dir) / "doc";
     uintmax_t bytes = 0;
@@ -1331,11 +1348,17 @@ bool ImportUserData(const std::filesystem::path& src_path,
 
     size_t imported_files = 0;
     if (single_file) {
-        std::filesystem::copy_file(resolved_src, dst_doc / resolved_src.filename(),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) {
-            out_status = "Failed importing file: " + ec.message();
-            return false;
+        const auto dst_file = dst_doc / resolved_src.filename();
+        std::error_code eq_ec;
+        const auto c_src = std::filesystem::weakly_canonical(resolved_src, eq_ec);
+        const auto c_dst = std::filesystem::weakly_canonical(dst_file, eq_ec);
+        if (c_src.empty() || c_dst.empty() || _wcsicmp(c_src.c_str(), c_dst.c_str()) != 0) {
+            std::filesystem::copy_file(resolved_src, dst_file,
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                out_status = "Failed importing file: " + ec.message();
+                return false;
+            }
         }
         imported_files = 1;
     } else {
@@ -1458,13 +1481,20 @@ bool ExtractSaveZipToDoc(const std::filesystem::path& zip_path,
         uint8_t lfh[30]{};
         in.seekg(lfh_off, std::ios::beg);
         in.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
-        if (!in.good() || ReadLe32(lfh) != 0x04034b50u) continue;
+        if (!in.good() || ReadLe32(lfh) != 0x04034b50u) {
+            in.clear();
+            continue;
+        }
         const int64_t data_off = static_cast<int64_t>(lfh_off) + 30 + ReadLe16(lfh + 26) + ReadLe16(lfh + 28);
         if (data_off + comp_sz > fsz) continue;
 
         std::vector<uint8_t> raw(comp_sz);
         in.seekg(data_off, std::ios::beg);
         in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(comp_sz));
+        if (!in.good()) {
+            in.clear();
+            continue;
+        }
 
         std::vector<uint8_t> decoded;
         const uint8_t* wptr = nullptr;
@@ -1480,9 +1510,15 @@ bool ExtractSaveZipToDoc(const std::filesystem::path& zip_path,
             continue;
         }
 
-        const auto dst = (dst_doc / std::filesystem::path(name)).lexically_normal();
+        const auto dst = (dst_doc / Utf8ToPath(name)).lexically_normal();
         const auto canon_dst = std::filesystem::weakly_canonical(dst, ec);
-        if (canon_dst.wstring().rfind(canon_root.wstring(), 0) != 0) continue;
+        const std::wstring root_w = canon_root.wstring();
+        const std::wstring dst_w = canon_dst.wstring();
+        if (root_w.empty() || dst_w.size() <= root_w.size() ||
+            dst_w.rfind(root_w, 0) != 0 ||
+            (root_w.back() != L'\\' && dst_w[root_w.size()] != L'\\')) {
+            continue;
+        }
 
         if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
         std::ofstream out(dst, std::ios::binary | std::ios::trunc);
@@ -1505,7 +1541,7 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     std::error_code ec;
     const auto src_doc = userdata_dir / "doc";
     if (!std::filesystem::is_directory(src_doc, ec)) {
-        out_status = "Couldn't find a save folder at " + src_doc.string();
+        out_status = "Couldn't find a save folder at " + PathToUtf8(src_doc);
         return false;
     }
     if (dest_file.has_parent_path()) {
@@ -1528,10 +1564,10 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
             return false;
         }
         auto sz = std::filesystem::file_size(dest_file, ec);
-        char buf[256]{};
+        char buf[512]{};
         std::snprintf(buf, sizeof(buf), "Exported %s (%.1f KB) to %s",
-                      primary_save.filename().string().c_str(),
-                      static_cast<double>(sz) / 1024.0, dest_file.string().c_str());
+                      PathToUtf8(primary_save.filename()).c_str(),
+                      static_cast<double>(sz) / 1024.0, PathToUtf8(dest_file).c_str());
         out_status = buf;
         return true;
     }
@@ -1549,9 +1585,20 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     std::vector<CdEntry> entries;
 
     for (const auto& entry : std::filesystem::recursive_directory_iterator(src_doc, ec)) {
-        if (ec || !entry.is_regular_file(ec)) continue;
-        auto rel = std::filesystem::relative(entry.path(), src_doc, ec).generic_string();
-        if (ec || rel.empty()) continue;
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            ec.clear();
+            continue;
+        }
+        std::string rel = PathToUtf8(std::filesystem::relative(entry.path(), src_doc, ec));
+        if (ec || rel.empty()) {
+            ec.clear();
+            continue;
+        }
+        std::replace(rel.begin(), rel.end(), '\\', '/');
 
         std::ifstream f(entry.path(), std::ios::binary);
         if (!f.is_open()) continue;
@@ -2035,7 +2082,7 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
         for (const auto& entry : std::filesystem::directory_iterator(versions_root, ec)) {
             if (ec) break;
             if (!entry.is_directory(ec)) continue;
-            std::string id = entry.path().filename().string();
+            std::string id = PathToUtf8(entry.path().filename());
             if (id.empty() || id[0] == '.') continue;
             VersionProfileInfo info;
             info.id = id;
@@ -2075,6 +2122,19 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
     return list;
 }
 
+namespace {
+bool IsSafeProfileFolderName(const std::string& id) {
+    if (id.empty() || id == "." || id == "..") return false;
+    for (unsigned char c : id) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
 bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             const PcConfig& cfg) {
@@ -2085,8 +2145,10 @@ bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
         std::filesystem::create_directories(ud, ec);
         meta_path = ud / "profile.ini";
     } else {
-        const std::string safe_id = SanitizeVersionProfileId(profile_id);
-        const auto root = base_dir / "versions" / safe_id;
+        const std::string folder_id = IsSafeProfileFolderName(profile_id)
+                                          ? profile_id
+                                          : SanitizeVersionProfileId(profile_id);
+        const auto root = base_dir / "versions" / Utf8ToPath(folder_id);
         std::filesystem::create_directories(root, ec);
         meta_path = root / "profile.ini";
     }
@@ -2105,19 +2167,21 @@ bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
     std::filesystem::path meta_ini;
     if (profile_id.empty()) {
         cfg.active_version.clear();
-        cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
-        cfg.work_bins_dir = ResolveProfileWorkBinsDir(base_dir).string();
+        cfg.userdata_dir = PathToUtf8((base_dir / "userdata").lexically_normal());
+        cfg.work_bins_dir = PathToUtf8(ResolveProfileWorkBinsDir(base_dir));
         meta_ini = base_dir / "userdata" / "profile.ini";
     } else {
-        const std::string safe_id = SanitizeVersionProfileId(profile_id);
-        const auto root = (base_dir / "versions" / safe_id).lexically_normal();
-        cfg.active_version = safe_id;
-        cfg.userdata_dir = (root / "userdata").lexically_normal().string();
-        cfg.work_bins_dir = ResolveProfileWorkBinsDir(root).string();
+        const std::string folder_id = IsSafeProfileFolderName(profile_id)
+                                          ? profile_id
+                                          : SanitizeVersionProfileId(profile_id);
+        const auto root = (base_dir / "versions" / Utf8ToPath(folder_id)).lexically_normal();
+        cfg.active_version = folder_id;
+        cfg.userdata_dir = PathToUtf8((root / "userdata").lexically_normal());
+        cfg.work_bins_dir = PathToUtf8(ResolveProfileWorkBinsDir(root));
         meta_ini = root / "profile.ini";
     }
 
-    // Always replace path fields from this profile so paths from another version never carry over.
+    // Always replace path and online_mode fields from this profile so another version never leaks in.
     if (std::filesystem::is_regular_file(meta_ini, ec)) {
         std::string apk, ro;
         bool on = false;
@@ -2125,7 +2189,7 @@ bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
         ReadProfileIniFile(meta_ini, apk, ro, on, has_on);
         cfg.apk_path = apk;
         cfg.readonly_files_dir = ro;
-        if (has_on) cfg.online_mode = on;
+        cfg.online_mode = has_on ? on : false;
     } else {
         cfg.apk_path.clear();
         cfg.readonly_files_dir.clear();
@@ -2180,8 +2244,8 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
     }
 
     cfg.active_version = safe_id;
-    cfg.userdata_dir = ud.string();
-    cfg.work_bins_dir = wb.string();
+    cfg.userdata_dir = PathToUtf8(ud);
+    cfg.work_bins_dir = PathToUtf8(wb);
     cfg.apk_path.clear();
     cfg.readonly_files_dir.clear();
     cfg.online_mode = false;
@@ -2203,19 +2267,25 @@ bool DeleteVersionProfile(const std::filesystem::path& base_dir,
                                        out_status);
     }
 
-    const std::string safe_id = SanitizeVersionProfileId(profile_id);
+    if (!IsSafeProfileFolderName(profile_id)) {
+        out_status = "Blocked invalid folder path.";
+        return false;
+    }
     const auto versions_root = (base_dir / "versions").lexically_normal();
-    const auto target = (versions_root / safe_id).lexically_normal();
+    const auto target = (versions_root / Utf8ToPath(profile_id)).lexically_normal();
     std::error_code ec;
     if (!std::filesystem::exists(target, ec)) {
-        out_status = "Version folder '" + safe_id + "' is already gone.";
+        out_status = "Version folder '" + profile_id + "' is already gone.";
         return true;
     }
 
     const auto c_root = std::filesystem::weakly_canonical(versions_root, ec);
     const auto c_tgt = std::filesystem::weakly_canonical(target, ec);
-    if (c_root.empty() || c_tgt.empty() ||
-        c_tgt.wstring().rfind(c_root.wstring(), 0) != 0 ||
+    const std::wstring root_w = c_root.wstring();
+    const std::wstring tgt_w = c_tgt.wstring();
+    if (root_w.empty() || tgt_w.size() <= root_w.size() ||
+        tgt_w.rfind(root_w, 0) != 0 ||
+        (root_w.back() != L'\\' && tgt_w[root_w.size()] != L'\\') ||
         _wcsicmp(c_tgt.c_str(), c_root.c_str()) == 0) {
         out_status = "Blocked invalid folder path.";
         return false;
@@ -2230,10 +2300,10 @@ bool DeleteVersionProfile(const std::filesystem::path& base_dir,
 
     std::filesystem::remove_all(target, ec);
     if (ec) {
-        out_status = "Couldn't delete version '" + safe_id + "': " + ec.message();
+        out_status = "Couldn't delete version '" + profile_id + "': " + ec.message();
         return false;
     }
-    out_status = "Deleted versions/" + safe_id + ".";
+    out_status = "Deleted versions/" + profile_id + ".";
     return true;
 }
 
@@ -2272,18 +2342,21 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     bool prev_saved_online = false;
     bool prev_has_online = false;
     if (!prev_active.empty()) {
-        ReadProfileIniFile(base_dir / "versions" / prev_active / "profile.ini",
+        ReadProfileIniFile(base_dir / "versions" / Utf8ToPath(prev_active) / "profile.ini",
+                           prev_saved_apk, prev_saved_ro, prev_saved_online, prev_has_online);
+    } else {
+        ReadProfileIniFile(base_dir / "userdata" / "profile.ini",
                            prev_saved_apk, prev_saved_ro, prev_saved_online, prev_has_online);
     }
 
     std::string profile_id = suggested_id;
     if (!prev_active.empty()) {
-        const auto cur_bins = ResolveProfileWorkBinsDir(base_dir / "versions" / prev_active);
+        const auto cur_bins = ResolveProfileWorkBinsDir(base_dir / "versions" / Utf8ToPath(prev_active));
         const auto cur_so = cur_bins / "libRealRacing3.so";
         if (!std::filesystem::is_regular_file(cur_so, ec)) {
             profile_id = prev_active;
         } else {
-            const std::string prev_auto = SuggestVersionProfileId(prev_saved_apk, cur_so);
+            const std::string prev_auto = SuggestVersionProfileId(Utf8ToPath(prev_saved_apk), cur_so);
             if (prev_active == prev_auto && suggested_id != prev_auto) {
                 profile_id = suggested_id;
             } else {
@@ -2293,7 +2366,7 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     }
 
     const bool staged_is_arm32 = IsArm32ElfFile(staged_so);
-    const auto ver_root = (base_dir / "versions" / profile_id).lexically_normal();
+    const auto ver_root = (base_dir / "versions" / Utf8ToPath(profile_id)).lexically_normal();
     const auto dst_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "armeabi-v7a" : "arm64-v8a")).lexically_normal();
     const auto other_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "arm64-v8a" : "armeabi-v7a")).lexically_normal();
     const auto dst_ud = (ver_root / "userdata").lexically_normal();
@@ -2323,36 +2396,44 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
             LoadVersionProfileMeta(base_dir, profile_id, cfg);
         } else {
             cfg.active_version = profile_id;
-            cfg.userdata_dir = dst_ud.string();
-            cfg.work_bins_dir = dst_abi.string();
+            cfg.userdata_dir = PathToUtf8(dst_ud);
+            cfg.work_bins_dir = PathToUtf8(dst_abi);
             if (is_prr) {
                 cfg.readonly_files_dir.clear();
                 cfg.online_mode = true;
-            } else if (!prev_saved_ro.empty() && _stricmp(pending_ro.c_str(), prev_saved_ro.c_str()) == 0) {
-                // Do not carry another version's data folder over to a brand new profile.
-                cfg.readonly_files_dir.clear();
             } else {
-                cfg.readonly_files_dir = pending_ro;
+                cfg.online_mode = false;
+                if (!prev_saved_ro.empty() && _stricmp(pending_ro.c_str(), prev_saved_ro.c_str()) == 0) {
+                    // Do not carry another version's data folder over to a brand new profile.
+                    cfg.readonly_files_dir.clear();
+                } else {
+                    cfg.readonly_files_dir = pending_ro;
+                }
             }
         }
     } else {
+        const bool had_prev_apk = !cfg.apk_path.empty();
         cfg.active_version = profile_id;
-        cfg.userdata_dir = dst_ud.string();
-        cfg.work_bins_dir = dst_abi.string();
-        if (is_prr && cfg.readonly_files_dir.empty()) {
-            cfg.online_mode = true;
+        cfg.userdata_dir = PathToUtf8(dst_ud);
+        cfg.work_bins_dir = PathToUtf8(dst_abi);
+        if (is_prr && !had_prev_apk && cfg.readonly_files_dir.empty()) {
+            const DepotProfile ud_prof = DetectDepotProfile({}, dst_ud);
+            const bool has_ud_assets =
+                ud_prof.gui_tier != DepotGuiTier::Auto ||
+                ud_prof.atc_count > 0 || ud_prof.etc_count > 0 ||
+                ud_prof.dxt_count > 0 || ud_prof.pvrtc_count > 0;
+            if (!has_ud_assets) {
+                cfg.online_mode = true;
+            }
         }
     }
 
-    cfg.apk_path = apk_path.string();
-    if (is_prr) {
-        cfg.online_mode = true;
-    }
+    cfg.apk_path = PathToUtf8(apk_path);
 
     std::string dep_st;
-    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+    EnsureDepotOverlayConsistent(Utf8ToPath(cfg.readonly_files_dir), Utf8ToPath(cfg.userdata_dir), dep_st);
     std::string res_st;
-    const bool res_ok = EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, res_st);
+    const bool res_ok = EnsureApkResExtracted(Utf8ToPath(cfg.apk_path), Utf8ToPath(cfg.readonly_files_dir), Utf8ToPath(cfg.userdata_dir), res_st);
 
     SaveVersionProfileMeta(base_dir, profile_id, cfg);
     out_profile_id = profile_id;
@@ -2363,5 +2444,524 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     }
     out_status += "\n\nSaved to versions/" + profile_id + "/.";
     out_status += "\nYou can switch between builds anytime from the Version dropdown.";
+    return true;
+}
+
+namespace {
+
+void WritePngU32BE(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void WritePngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len) {
+    WritePngU32BE(out, static_cast<uint32_t>(len));
+    const size_t type_pos = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (data && len) out.insert(out.end(), data, data + len);
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, out.data() + type_pos, static_cast<uInt>(4 + len));
+    WritePngU32BE(out, static_cast<uint32_t>(crc));
+}
+
+} // namespace
+
+bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0) return false;
+
+    // Store as 24-bit RGB so alpha written by the game's UI or bloom pass never makes PNGs translucent.
+    const size_t row_bytes = static_cast<size_t>(w) * 3;
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (1 + row_bytes));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0); // filter type: None
+        const uint8_t* src = rgba + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            raw.push_back(src[x * 4 + 0]);
+            raw.push_back(src[x * 4 + 1]);
+            raw.push_back(src[x * 4 + 2]);
+        }
+    }
+
+    uLongf comp_len = compressBound(static_cast<uLong>(raw.size()));
+    std::vector<uint8_t> comp(comp_len);
+    if (compress2(comp.data(), &comp_len, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_SPEED) != Z_OK) {
+        return false;
+    }
+    comp.resize(comp_len);
+
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13);
+    WritePngU32BE(ihdr, static_cast<uint32_t>(w));
+    WritePngU32BE(ihdr, static_cast<uint32_t>(h));
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(2); // color type: truecolor RGB
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    WritePngChunk(png, "IDAT", comp.data(), comp.size());
+    WritePngChunk(png, "IEND", nullptr, 0);
+
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    return out.good();
+}
+
+std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char stem[64];
+    std::snprintf(stem, sizeof(stem), "RR3_%04u%02u%02u_%02u%02u%02u_%03u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const std::filesystem::path dir = base_dir / "screenshots";
+    std::error_code ec;
+    std::filesystem::path candidate = dir / (std::string(stem) + ".png");
+    for (int n = 1; std::filesystem::exists(candidate, ec) && n < 1000; ++n) {
+        candidate = dir / (std::string(stem) + "_" + std::to_string(n) + ".png");
+    }
+    return candidate;
+}
+
+DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>& paths) {
+    DropClassification out;
+    std::filesystem::path first_dir;
+    std::error_code ec;
+
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        if (std::filesystem::is_directory(p, ec)) {
+            if (first_dir.empty()) first_dir = p;
+            continue;
+        }
+        std::string ext = p.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".apk") {
+            out.kind = DroppedItemKind::Apk;
+            out.single_path = p;
+            out.save_files.clear();
+            return out;
+        }
+        if (ext == ".dat" || ext == ".zip" || ext == ".bin" || ext == ".pld") {
+            out.save_files.push_back(p);
+        }
+    }
+
+    if (!out.save_files.empty()) {
+        out.kind = DroppedItemKind::SaveFiles;
+        return out;
+    }
+    if (!first_dir.empty()) {
+        out.kind = DroppedItemKind::DataFolder;
+        out.single_path = first_dir;
+    }
+    return out;
+}
+
+namespace {
+
+bool DirectoriesHaveIdenticalFiles(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::error_code ec;
+    auto collect = [&](const std::filesystem::path& root,
+                       std::vector<std::pair<std::string, uintmax_t>>& out) -> bool {
+        if (!std::filesystem::is_directory(root, ec)) return false;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            auto rel = std::filesystem::relative(it->path(), root, ec).generic_string();
+            uintmax_t sz = it->file_size(ec);
+            if (ec) return false;
+            out.emplace_back(std::move(rel), sz);
+        }
+        std::sort(out.begin(), out.end());
+        return !ec;
+    };
+
+    std::vector<std::pair<std::string, uintmax_t>> fa, fb;
+    if (!collect(a, fa) || !collect(b, fb) || fa != fb) return false;
+
+    std::vector<char> ba(65536), bb(65536);
+    for (const auto& [rel, sz] : fa) {
+        std::ifstream sa(a / rel, std::ios::binary);
+        std::ifstream sb(b / rel, std::ios::binary);
+        if (!sa.is_open() || !sb.is_open()) return false;
+        uintmax_t rem = sz;
+        while (rem > 0) {
+            const std::streamsize chunk = static_cast<std::streamsize>(std::min<uintmax_t>(rem, ba.size()));
+            sa.read(ba.data(), chunk);
+            sb.read(bb.data(), chunk);
+            if (sa.gcount() != chunk || sb.gcount() != chunk) return false;
+            if (std::memcmp(ba.data(), bb.data(), static_cast<size_t>(chunk)) != 0) return false;
+            rem -= static_cast<uintmax_t>(chunk);
+        }
+    }
+    return true;
+}
+
+std::filesystem::path MakeUniqueBackupDir(const std::filesystem::path& parent, const std::string& prefix) {
+    std::error_code ec;
+    const std::string base = prefix + MakeTimestampSuffix();
+    std::filesystem::path p = parent / base;
+    for (int n = 1; std::filesystem::exists(p, ec) && n < 100; ++n) {
+        char suf[8]{};
+        std::snprintf(suf, sizeof(suf), "_%02d", n);
+        p = parent / (base + suf);
+    }
+    return p;
+}
+
+std::string FormatBackupTimestamp(const std::string& stamp) {
+    // Expects YYYYMMDD_HHMMSS[...]; falls back to raw string if shorter.
+    if (stamp.size() >= 15 && stamp[8] == '_') {
+        return stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2) + " " +
+               stamp.substr(9, 2) + ":" + stamp.substr(11, 2) + ":" + stamp.substr(13, 2);
+    }
+    return stamp;
+}
+
+std::string ExtractBackupSortKey(const std::string& name) {
+    if (name.rfind("auto_", 0) == 0) return name.substr(5);
+    if (name.rfind("pre_restore_", 0) == 0) return name.substr(12);
+    if (name.rfind("doc_backup_", 0) == 0) return name.substr(11);
+    return name;
+}
+
+} // namespace
+
+bool CreateRollingSaveBackup(const std::filesystem::path& userdata_dir,
+                             size_t max_keep,
+                             std::string& out_status) {
+    out_status.clear();
+    if (userdata_dir.empty() || max_keep == 0) return false;
+
+    std::error_code ec;
+    const auto doc_dir = userdata_dir / "doc";
+    size_t file_count = 0;
+    uintmax_t total_bytes = 0;
+    if (!CountFilesInDir(doc_dir, file_count, total_bytes) || file_count == 0) {
+        return false;
+    }
+
+    const auto backups_root = userdata_dir / "backups";
+    std::vector<std::filesystem::path> existing_auto;
+    if (std::filesystem::is_directory(backups_root, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(backups_root, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("auto_", 0) == 0) {
+                existing_auto.push_back(entry.path());
+            }
+        }
+        std::sort(existing_auto.begin(), existing_auto.end(),
+                  [](const std::filesystem::path& x, const std::filesystem::path& y) {
+                      return x.filename().string() > y.filename().string();
+                  });
+    }
+
+    if (!existing_auto.empty() && DirectoriesHaveIdenticalFiles(doc_dir, existing_auto.front())) {
+        out_status = "Save unchanged since latest backup (" + existing_auto.front().filename().string() + ").";
+        return false;
+    }
+
+    std::filesystem::create_directories(backups_root, ec);
+    if (ec) {
+        out_status = "Failed creating backups folder: " + ec.message();
+        return false;
+    }
+
+    const auto dst_dir = MakeUniqueBackupDir(backups_root, "auto_");
+    std::filesystem::create_directories(dst_dir, ec);
+    if (!ec) {
+        std::filesystem::copy(doc_dir, dst_dir,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+    }
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(dst_dir, rm_ec);
+        out_status = "Auto-backup failed: " + ec.message();
+        return false;
+    }
+
+    existing_auto.insert(existing_auto.begin(), dst_dir);
+    for (size_t i = max_keep; i < existing_auto.size(); ++i) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(existing_auto[i], rm_ec);
+    }
+
+    out_status = "Auto-backup saved to backups/" + dst_dir.filename().string() +
+                 " (" + std::to_string(file_count) + (file_count == 1 ? " file)" : " files)");
+    return true;
+}
+
+std::vector<SaveBackupInfo> ListSaveBackups(const std::filesystem::path& userdata_dir) {
+    std::vector<SaveBackupInfo> out;
+    if (userdata_dir.empty()) return out;
+
+    std::error_code ec;
+    auto scan_dir = [&](const std::filesystem::path& dir, bool legacy_only) {
+        if (!std::filesystem::is_directory(dir, ec)) return;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            std::string tag;
+            std::string stamp;
+            if (!legacy_only && name.rfind("auto_", 0) == 0) {
+                stamp = name.substr(5);
+            } else if (!legacy_only && name.rfind("pre_restore_", 0) == 0) {
+                tag = "Pre-restore ";
+                stamp = name.substr(12);
+            } else if (legacy_only && name.rfind("doc_backup_", 0) == 0) {
+                tag = "Pre-import ";
+                stamp = name.substr(11);
+            } else {
+                continue;
+            }
+            size_t count = 0;
+            uintmax_t bytes = 0;
+            if (!CountFilesInDir(entry.path(), count, bytes) || count == 0) continue;
+
+            SaveBackupInfo info;
+            info.id = name;
+            info.path = entry.path();
+            info.file_count = count;
+            info.total_bytes = bytes;
+            info.display_label = tag + FormatBackupTimestamp(stamp) + "  (" +
+                                 std::to_string(count) + (count == 1 ? " file)" : " files)");
+            out.push_back(std::move(info));
+        }
+    };
+
+    scan_dir(userdata_dir / "backups", false);
+    scan_dir(userdata_dir, true);
+
+    std::sort(out.begin(), out.end(), [](const SaveBackupInfo& a, const SaveBackupInfo& b) {
+        const std::string ka = ExtractBackupSortKey(a.id);
+        const std::string kb = ExtractBackupSortKey(b.id);
+        if (ka != kb) return ka > kb;
+        return a.id > b.id;
+    });
+    return out;
+}
+
+bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
+                       const std::filesystem::path& userdata_dir,
+                       std::string& out_status) {
+    std::error_code ec;
+    size_t src_count = 0;
+    uintmax_t src_bytes = 0;
+    if (!CountFilesInDir(backup_dir, src_count, src_bytes) || src_count == 0) {
+        out_status = "Selected backup is empty or missing.";
+        return false;
+    }
+
+    const auto dst_doc = userdata_dir / "doc";
+    const auto backups_root = userdata_dir / "backups";
+    std::string safety_note;
+    size_t cur_count = 0;
+    uintmax_t cur_bytes = 0;
+    if (CountFilesInDir(dst_doc, cur_count, cur_bytes) && cur_count > 0) {
+        std::filesystem::create_directories(backups_root, ec);
+        const auto pre_dir = MakeUniqueBackupDir(backups_root, "pre_restore_");
+        std::filesystem::create_directories(pre_dir, ec);
+        if (!ec) {
+            std::filesystem::copy(dst_doc, pre_dir,
+                                  std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing,
+                                  ec);
+        }
+        if (ec) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(pre_dir, rm_ec);
+            out_status = "Stopped restore because safety backup failed (" + ec.message() + ").";
+            return false;
+        }
+        safety_note = " Previous save backed up to backups/" + pre_dir.filename().string() + ".";
+    }
+
+    const auto stage_dir = userdata_dir / "doc_restore_tmp";
+    std::filesystem::remove_all(stage_dir, ec);
+    ec.clear();
+    std::filesystem::create_directories(stage_dir, ec);
+    if (!ec) {
+        std::filesystem::copy(backup_dir, stage_dir,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+    }
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(stage_dir, rm_ec);
+        out_status = "Failed staging backup files (" + ec.message() + ").";
+        return false;
+    }
+
+    std::filesystem::remove_all(dst_doc, ec);
+    ec.clear();
+    std::filesystem::rename(stage_dir, dst_doc, ec);
+    if (ec) {
+        // Fallback if rename across handles fails: copy into recreated doc/
+        ec.clear();
+        std::filesystem::create_directories(dst_doc, ec);
+        std::filesystem::copy(stage_dir, dst_doc,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                              ec);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(stage_dir, rm_ec);
+        if (ec) {
+            out_status = "Restore copy failed (" + ec.message() + ")." + safety_note;
+            return false;
+        }
+    }
+
+    out_status = "Restored " + std::to_string(src_count) +
+                 (src_count == 1 ? " save file." : " save files.") + safety_note;
+    return true;
+}
+
+namespace {
+
+const char* ExceptionCodeName(uint32_t code) {
+    switch (code) {
+        case 0: return "TERMINATE";
+        case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "ILLEGAL_INSTRUCTION";
+        case EXCEPTION_STACK_OVERFLOW: return "STACK_OVERFLOW";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_PRIV_INSTRUCTION: return "PRIV_INSTRUCTION";
+        case EXCEPTION_IN_PAGE_ERROR: return "IN_PAGE_ERROR";
+        case STATUS_STACK_BUFFER_OVERRUN: return "STACK_BUFFER_OVERRUN";
+        default: return "WIN32_EXCEPTION";
+    }
+}
+
+// Windows MINIDUMP_EXCEPTION_INFORMATION uses 4-byte packing on x64 (size 16, ExceptionPointers @ +4).
+#pragma pack(push, 4)
+struct MiniDumpExceptionInfoCompat {
+    DWORD ThreadId;
+    EXCEPTION_POINTERS* ExceptionPointers;
+    BOOL ClientPointers;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(MiniDumpExceptionInfoCompat) == 16, "MINIDUMP_EXCEPTION_INFORMATION must be 16 bytes");
+static_assert(offsetof(MiniDumpExceptionInfoCompat, ExceptionPointers) == 4, "ExceptionPointers must sit at +4");
+static_assert(offsetof(MiniDumpExceptionInfoCompat, ClientPointers) == 12, "ClientPointers must sit at +12");
+
+using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE hProcess,
+                                          DWORD ProcessId,
+                                          HANDLE hFile,
+                                          DWORD DumpType,
+                                          MiniDumpExceptionInfoCompat* ExceptionParam,
+                                          void* UserStreamParam,
+                                          void* CallbackParam);
+
+} // namespace
+
+std::filesystem::path WriteCrashReportFile(const std::filesystem::path& base_dir,
+                                           const CrashReportContext& ctx) {
+    std::error_code ec;
+    const auto dir = base_dir / "crashes";
+    std::filesystem::create_directories(dir, ec);
+    const std::string stamp = MakeTimestampSuffix();
+    std::filesystem::path path = dir / ("crash_" + stamp + ".txt");
+    for (int n = 1; std::filesystem::exists(path, ec) && n < 100; ++n) {
+        path = dir / ("crash_" + stamp + "_" + std::to_string(n) + ".txt");
+    }
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return {};
+
+    char hex_buf[128]{};
+    out << "Real Racing 3 PC Port Crash Report\n"
+        << "==================================\n"
+        << "Timestamp      : " << FormatBackupTimestamp(stamp) << "\n"
+        << "Port Version   : " << (ctx.port_version.empty() ? "unknown" : ctx.port_version) << "\n"
+        << "Profile        : " << (ctx.active_version.empty() ? "Default (legacy)" : ctx.active_version) << "\n"
+        << "Guest Arch     : " << (ctx.guest_arch.empty() ? "unknown" : ctx.guest_arch) << "\n"
+        << "RR3 SHA-256    : " << (ctx.rr3_sha256.empty() ? "unknown" : ctx.rr3_sha256) << "\n"
+        << "GPU Renderer   : " << (ctx.gpu_renderer.empty() ? "unknown" : ctx.gpu_renderer) << "\n";
+    if (!ctx.patch_summary.empty()) {
+        out << "Patches        : " << ctx.patch_summary << "\n";
+    }
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X (%s)", ctx.fault_code, ExceptionCodeName(ctx.fault_code));
+    out << "\nFault\n"
+        << "-----\n"
+        << "Exception      : " << hex_buf << "\n";
+    if (ctx.fault_addr) {
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx", static_cast<unsigned long long>(ctx.fault_addr));
+        out << "Fault Address  : " << hex_buf << "\n";
+    }
+    if (!ctx.message.empty()) {
+        out << "Details        : " << ctx.message << "\n";
+    }
+    out << "Last Guest SVC : " << (ctx.last_svc.empty() ? "(none)" : ctx.last_svc) << "\n";
+    if (ctx.last_svc_lr) {
+        if (ctx.rr3_bias && ctx.last_svc_lr >= ctx.rr3_bias) {
+            std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx (rr3+0x%llx)",
+                          static_cast<unsigned long long>(ctx.last_svc_lr),
+                          static_cast<unsigned long long>(ctx.last_svc_lr - ctx.rr3_bias));
+        } else {
+            std::snprintf(hex_buf, sizeof(hex_buf), "0x%llx", static_cast<unsigned long long>(ctx.last_svc_lr));
+        }
+        out << "Last Guest LR  : " << hex_buf << "\n";
+    }
+    if (!ctx.minidump_name.empty()) {
+        out << "Minidump       : " << ctx.minidump_name << "\n";
+    }
+    out.flush();
+    return out.good() ? path : std::filesystem::path();
+}
+
+bool WriteCrashMinidumpFile(const std::filesystem::path& dmp_path, void* exception_pointers) {
+    if (dmp_path.empty()) return false;
+    std::error_code ec;
+    if (dmp_path.has_parent_path()) {
+        std::filesystem::create_directories(dmp_path.parent_path(), ec);
+    }
+
+    HMODULE h_dbg = LoadLibraryW(L"dbghelp.dll");
+    if (!h_dbg) return false;
+    auto fn_dump = reinterpret_cast<FnMiniDumpWriteDump>(GetProcAddress(h_dbg, "MiniDumpWriteDump"));
+    if (!fn_dump) {
+        FreeLibrary(h_dbg);
+        return false;
+    }
+
+    HANDLE h_file = CreateFileW(dmp_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_file == INVALID_HANDLE_VALUE) {
+        FreeLibrary(h_dbg);
+        return false;
+    }
+
+    MiniDumpExceptionInfoCompat mei{};
+    MiniDumpExceptionInfoCompat* mei_ptr = nullptr;
+    if (exception_pointers) {
+        mei.ThreadId = GetCurrentThreadId();
+        mei.ExceptionPointers = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
+        mei.ClientPointers = FALSE;
+        mei_ptr = &mei;
+    }
+
+    const BOOL ok = fn_dump(GetCurrentProcess(), GetCurrentProcessId(), h_file,
+                            0 /* MiniDumpNormal */, mei_ptr, nullptr, nullptr);
+    CloseHandle(h_file);
+    FreeLibrary(h_dbg);
+    if (!ok) {
+        std::filesystem::remove(dmp_path, ec);
+        return false;
+    }
     return true;
 }

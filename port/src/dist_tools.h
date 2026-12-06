@@ -202,3 +202,72 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
 bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
                      const std::filesystem::path& userdata_dir,
                      std::string& out_status);
+
+// Writes top-down RGBA8 pixels as an opaque 24-bit PNG (drops framebuffer alpha so screenshots stay solid).
+bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h);
+
+// Builds a unique timestamped path under <base_dir>/screenshots/RR3_YYYYMMDD_HHMMSS_mmm.png.
+std::filesystem::path MakeScreenshotPath(const std::filesystem::path& base_dir);
+
+enum class DroppedItemKind {
+    None,
+    Apk,
+    DataFolder,
+    SaveFiles,
+};
+
+struct DropClassification {
+    DroppedItemKind kind = DroppedItemKind::None;
+    std::filesystem::path single_path;
+    std::vector<std::filesystem::path> save_files;
+};
+
+// Classifies files or folders dropped onto the launcher window (.apk, save files, or data directory).
+DropClassification ClassifyDroppedPaths(const std::vector<std::filesystem::path>& paths);
+
+struct SaveBackupInfo {
+    std::string id;
+    std::string display_label;
+    std::filesystem::path path;
+    size_t file_count = 0;
+    uintmax_t total_bytes = 0;
+};
+
+// Creates a rolling auto-backup under <userdata_dir>/backups/auto_* when doc/ changed since the latest snapshot.
+// Keeps at most max_keep auto_* snapshots (pruning oldest after a successful copy).
+bool CreateRollingSaveBackup(const std::filesystem::path& userdata_dir,
+                             size_t max_keep,
+                             std::string& out_status);
+
+// Lists save backups newest-first from <userdata_dir>/backups/ and legacy <userdata_dir>/doc_backup_*.
+std::vector<SaveBackupInfo> ListSaveBackups(const std::filesystem::path& userdata_dir);
+
+// Restores backup_dir into <userdata_dir>/doc/ (saving current doc/ to pre_restore_* first).
+bool RestoreSaveBackup(const std::filesystem::path& backup_dir,
+                       const std::filesystem::path& userdata_dir,
+                       std::string& out_status);
+
+struct CrashReportContext {
+    std::string port_version;
+    std::string guest_arch;
+    std::string rr3_sha256;
+    std::string gpu_renderer;
+    std::string active_version;
+    std::string patch_summary;
+    std::string last_svc;
+    uint64_t last_svc_lr = 0;
+    uint64_t rr3_bias = 0;
+    uint32_t fault_code = 0;
+    uint64_t fault_addr = 0;
+    std::string message;
+    std::string minidump_name;
+};
+
+// Writes a crash summary report to <base_dir>/crashes/crash_YYYYMMDD_HHMMSS.txt.
+// Returns the written file path, or an empty path on failure.
+std::filesystem::path WriteCrashReportFile(const std::filesystem::path& base_dir,
+                                           const CrashReportContext& ctx);
+
+// Writes a Windows minidump via dynamically loaded dbghelp.dll (MiniDumpNormal).
+// exception_pointers may be nullptr for non-SEH crashes (e.g. std::terminate).
+bool WriteCrashMinidumpFile(const std::filesystem::path& dmp_path, void* exception_pointers);

@@ -11,6 +11,7 @@
 #include "java_firemint.h"
 #include "java_offline_stubs.h"
 #include "jni_env.h"
+#include "rr3_patches.h"
 #include "updater.h"
 #include "vfs.h"
 #include "../assets/rr3_icon.h"
@@ -18,16 +19,27 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <windows.h>
+#include <shellapi.h>
+
+// Request the discrete GPU on NVIDIA Optimus and AMD PowerXpress laptops.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +47,50 @@
 namespace {
 
 static uint64_t g_rr3_bias = 0;
+static CrashReportContext g_crash_ctx{};
+static std::filesystem::path g_crash_base_dir;
+static std::atomic<bool> g_crash_dialog_allowed{true};
+static std::atomic<bool> g_crash_handled{false};
+
+void HandleFatalCrash(uint32_t ex_code, uint64_t ex_addr, const std::string& msg, void* ep_ptr) {
+    if (g_crash_handled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    CrashReportContext ctx = g_crash_ctx;
+    ctx.rr3_bias = g_rr3_bias;
+    ctx.last_svc = CpuRuntime::LastSvcName() ? CpuRuntime::LastSvcName() : "";
+    ctx.last_svc_lr = CpuRuntime::LastSvcLR();
+    ctx.fault_code = ex_code;
+    ctx.fault_addr = ex_addr;
+    ctx.message = msg;
+
+    const std::filesystem::path base = g_crash_base_dir.empty() ? GetPortBaseDir() : g_crash_base_dir;
+    std::filesystem::path txt_path = WriteCrashReportFile(base, ctx);
+    if (!txt_path.empty()) {
+        std::filesystem::path dmp_path = txt_path;
+        dmp_path.replace_extension(".dmp");
+        if (WriteCrashMinidumpFile(dmp_path, ep_ptr)) {
+            ctx.minidump_name = PathToUtf8(dmp_path.filename());
+            std::ofstream append(txt_path, std::ios::binary | std::ios::app);
+            if (append.is_open()) {
+                append << "Minidump       : " << ctx.minidump_name << "\n";
+            }
+        }
+        std::fprintf(stderr, "[RR3] Crash report saved to %s\n", PathToUtf8(txt_path).c_str());
+        std::fflush(stderr);
+
+        if (g_crash_dialog_allowed.load(std::memory_order_acquire)) {
+            std::wstring text = L"Real Racing 3 PC ran into an error and had to close.\n\n"
+                                L"A crash report was saved to:\n" + txt_path.wstring() +
+                                L"\n\nOpen the crashes folder?";
+            int ans = MessageBoxW(nullptr, text.c_str(), L"Real Racing 3 PC Crashed",
+                                  MB_YESNO | MB_ICONERROR | MB_DEFBUTTON2);
+            if (ans == IDYES) {
+                ShellExecuteW(nullptr, L"open", txt_path.parent_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
+    }
+}
 
 void OnInvalidCrtParam(const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned int line, uintptr_t) {
     std::fprintf(stderr, "[CRT INVALID PARAM] last_svc='%s' LR=0x%llx (rr3+0x%llx) func=%ls expr=%ls (%ls:%u)\n",
@@ -47,6 +103,7 @@ void OnInvalidCrtParam(const wchar_t* expr, const wchar_t* func, const wchar_t* 
 }
 
 void OnTerminate() {
+    std::string detail;
     std::fprintf(stderr, "[TERMINATE] last_svc='%s' LR=0x%llx (rr3+0x%llx)",
                  CpuRuntime::LastSvcName(),
                  static_cast<unsigned long long>(CpuRuntime::LastSvcLR()),
@@ -54,12 +111,15 @@ void OnTerminate() {
     try {
         if (auto ep = std::current_exception()) std::rethrow_exception(ep);
     } catch (const std::exception& e) {
+        detail = e.what();
         std::fprintf(stderr, " exception='%s'", e.what());
     } catch (...) {
+        detail = "unknown C++ exception";
         std::fprintf(stderr, " exception=(unknown)");
     }
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
+    HandleFatalCrash(0, 0, detail, nullptr);
     std::_Exit(99);
 }
 
@@ -77,59 +137,70 @@ LONG WINAPI OnVehException(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void WriteU32BE(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(v & 0xFF));
+LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    const uint64_t addr = ep && ep->ExceptionRecord
+                              ? reinterpret_cast<uint64_t>(ep->ExceptionRecord->ExceptionAddress)
+                              : 0ULL;
+    HandleFatalCrash(static_cast<uint32_t>(code), addr, "", ep);
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
-void WritePngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t len) {
-    WriteU32BE(out, static_cast<uint32_t>(len));
-    size_t type_pos = out.size();
-    out.insert(out.end(), type, type + 4);
-    if (data && len) out.insert(out.end(), data, data + len);
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, out.data() + type_pos, static_cast<uInt>(4 + len));
-    WriteU32BE(out, static_cast<uint32_t>(crc));
-}
+// Background PNG encoder so pressing F12 mid-race does not hitch the render loop.
+class ScreenshotWorker {
+public:
+    ~ScreenshotWorker() { Shutdown(); }
 
-bool SaveRgbaPng(const std::filesystem::path& path, const uint8_t* rgba, int w, int h) {
-    if (!rgba || w <= 0 || h <= 0) return false;
-    std::vector<uint8_t> raw;
-    raw.reserve(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 4));
-    for (int y = 0; y < h; ++y) {
-        raw.push_back(0);
-        const uint8_t* row = rgba + static_cast<size_t>(y) * w * 4;
-        raw.insert(raw.end(), row, row + static_cast<size_t>(w) * 4);
+    bool Enqueue(std::filesystem::path path, std::vector<uint8_t> rgba, int w, int h) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_ || queue_.size() >= 4) return false;
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this]() { Run(); });
+        }
+        queue_.push_back({std::move(path), std::move(rgba), w, h});
+        cv_.notify_one();
+        return true;
     }
-    uLongf comp_len = compressBound(static_cast<uLong>(raw.size()));
-    std::vector<uint8_t> comp(comp_len);
-    if (compress2(comp.data(), &comp_len, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_SPEED) != Z_OK) {
-        return false;
+
+    void Shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
     }
-    comp.resize(comp_len);
 
-    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    std::vector<uint8_t> ihdr;
-    WriteU32BE(ihdr, static_cast<uint32_t>(w));
-    WriteU32BE(ihdr, static_cast<uint32_t>(h));
-    ihdr.push_back(8);
-    ihdr.push_back(6);
-    ihdr.push_back(0);
-    ihdr.push_back(0);
-    ihdr.push_back(0);
-    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
-    WritePngChunk(png, "IDAT", comp.data(), comp.size());
-    WritePngChunk(png, "IEND", nullptr, 0);
+private:
+    struct Job {
+        std::filesystem::path path;
+        std::vector<uint8_t> rgba;
+        int w = 0;
+        int h = 0;
+    };
 
-    std::error_code ec;
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary);
-    if (!out) return false;
-    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    return out.good();
-}
+    void Run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+                if (queue_.empty()) return;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            const bool ok = SaveRgbaPng(job.path, job.rgba.data(), job.w, job.h);
+            std::fprintf(stdout, "[RR3] Screenshot (%dx%d) -> %s (%s)\n",
+                         job.w, job.h, PathToUtf8(job.path).c_str(), ok ? "OK" : "FAILED");
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> queue_;
+    std::thread worker_;
+    bool stopping_ = false;
+};
 
 void EnableDpiAwareness() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -185,8 +256,11 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     _set_invalid_parameter_handler(OnInvalidCrtParam);
+    g_crash_ctx.port_version = kPortVersion;
+    g_crash_base_dir = GetPortBaseDir();
     std::set_terminate(OnTerminate);
     AddVectoredExceptionHandler(1, OnVehException);
+    SetUnhandledExceptionFilter(OnUnhandledException);
     EnableDpiAwareness();
 
     std::vector<std::pair<int, std::string>> dump_frames;
@@ -201,14 +275,19 @@ int main(int argc, char** argv) {
     std::string renderer_override;
     bool cli_has_renderer = false;
     std::filesystem::path config_path = ResolveDefaultConfigPath();
+    const auto proc_start = std::chrono::steady_clock::now();
     bool cli_no_vsync = false;
     bool cli_profile_slow = false;
+    bool cli_profile_load = false;
+    bool cli_profile_svc = false;
     bool cli_has_verbose = false;
     bool cli_verbose = false;
     bool cli_has_online = false;
     bool cli_online = false;
     bool cli_has_quality = false;
     QualityPreset cli_quality = QualityPreset::Ultra;
+    bool cli_has_tex_upscale = false;
+    TextureUpscaleMode cli_tex_upscale = TextureUpscaleMode::Off;
     bool cli_config_ui = false;
     bool cli_play = false;
     bool cli_check_update = false;
@@ -296,6 +375,10 @@ int main(int argc, char** argv) {
             cli_no_vsync = true;
         } else if (arg == "--profile-slow") {
             cli_profile_slow = true;
+        } else if (arg == "--profile-load") {
+            cli_profile_load = true;
+        } else if (arg == "--profile-svc") {
+            cli_profile_svc = true;
         } else if (arg == "--windowed") {
             cli_has_mode = true;
             cli_mode = WindowMode::Windowed;
@@ -314,6 +397,9 @@ int main(int argc, char** argv) {
             cli_height = std::atoi(argv[++i]);
         } else if (arg == "--render-scale" && i + 1 < argc) {
             cli_render_scale = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--texture-upscale" && i + 1 < argc) {
+            cli_has_tex_upscale = true;
+            cli_tex_upscale = ParseTextureUpscaleMode(argv[++i], TextureUpscaleMode::Off);
         } else if (arg == "--resize-at" && i + 3 < argc) {
             resize_frame = std::atoi(argv[++i]);
             resize_w = std::atoi(argv[++i]);
@@ -330,7 +416,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (max_frames > 0 || max_seconds > 0.0 || !cli_screenshot.empty() ||
+        !cli_update_popup_screenshot.empty() || !dump_frames.empty() || !timed_dumps.empty()) {
+        g_crash_dialog_allowed.store(false, std::memory_order_release);
+    }
+
     PcConfig cfg = LoadConfig(config_path);
+    g_crash_ctx.active_version = cfg.active_version;
     SaveDefaultConfigIfMissing(config_path, cfg);
 
     if (cli_check_update) {
@@ -386,11 +478,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_crash_ctx.active_version = cfg.active_version;
+
     {
         GameDataStatus launch_st = CheckGameDataStatus(cfg);
         if (launch_st.is_project_resurrection && !launch_st.has_depot && !cli_has_online && !cfg.online_mode) {
-            cfg.online_mode = true;
-            std::fprintf(stdout, "[RR3] Project Resurrection detected with no local .depot — enabling Online mode.\n");
+            std::fprintf(stdout, "[RR3] Project Resurrection has no local .depot and Online mode is OFF; enable Online mode in Graphics to download assets.\n");
         }
     }
 
@@ -398,6 +491,7 @@ int main(int argc, char** argv) {
     if (cli_has_verbose) cfg.verbose_logs = cli_verbose;
     if (cli_has_online) cfg.online_mode = cli_online;
     if (cli_has_quality) cfg.quality_preset = cli_quality;
+    if (cli_has_tex_upscale) cfg.texture_upscale = cli_tex_upscale;
     if (cli_render_scale > 0.0f) cfg.render_scale = std::clamp(cli_render_scale, 0.5f, 2.0f);
     if (cli_has_mode) cfg.window_mode = cli_mode;
     if (cli_width >= 0) cfg.width = cli_width;
@@ -574,25 +668,43 @@ int main(int argc, char** argv) {
     int fixed_render_h = std::max(360, native_disp.h);
 
     // Core subsystems
+    auto stamp_load = [&](const char* stage, std::chrono::steady_clock::time_point& prev) {
+        auto now = std::chrono::steady_clock::now();
+        if (cli_profile_load) {
+            double step_ms = std::chrono::duration<double, std::milli>(now - prev).count();
+            double total_ms = std::chrono::duration<double, std::milli>(now - proc_start).count();
+            std::fprintf(stdout, "[LOAD] %-24s +%7.1f ms (total %7.1f ms)\n", stage, step_ms, total_ms);
+        }
+        prev = now;
+    };
+    auto load_t = proc_start;
+    stamp_load("sdl_window_ready", load_t);
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
+    const std::filesystem::path apk_fs = Utf8ToPath(cfg.apk_path);
+    const std::filesystem::path ro_fs = Utf8ToPath(cfg.readonly_files_dir);
+    const std::filesystem::path ud_fs = Utf8ToPath(cfg.userdata_dir);
+    const std::filesystem::path bin_dir = Utf8ToPath(cfg.work_bins_dir);
     {
         std::string dep_st;
-        EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+        EnsureDepotOverlayConsistent(ro_fs, ud_fs, dep_st);
         if (!dep_st.empty()) {
             std::fprintf(stdout, "[RR3] %s\n", dep_st.c_str());
         }
     }
+    stamp_load("depot_overlay", load_t);
     // Ensure Android APK res/ (shaders, asset lists, core gui) exists in readonly or userdata overlay
     {
         std::string apk_res_status;
-        if (!EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, apk_res_status)) {
+        if (!EnsureApkResExtracted(apk_fs, ro_fs, ud_fs, apk_res_status)) {
             std::fprintf(stderr, "[RR3] Warning: %s\n", apk_res_status.c_str());
         } else if (apk_res_status.rfind("Unpacked ", 0) == 0) {
             std::fprintf(stdout, "[RR3] %s\n", apk_res_status.c_str());
         }
     }
+    stamp_load("apk_res_check", load_t);
 
-    const DepotProfile depot_profile = DetectDepotProfile(cfg.readonly_files_dir, cfg.userdata_dir);
+    const DepotProfile depot_profile = DetectDepotProfile(ro_fs, ud_fs);
+    stamp_load("detect_depot_profile", load_t);
     std::fprintf(stdout,
                  "[RR3] Depot profile: gpu=%s (atc=%zu etc=%zu dxt=%zu pvrtc=%zu) | gui=%s (2048=%zu 960=%zu 480=%zu) | apk_res=%s | cache_build=%s\n",
                  DepotGpuFormatToString(depot_profile.gpu_format),
@@ -606,24 +718,30 @@ int main(int argc, char** argv) {
         renderer_override = DepotGpuDefaultRenderer(depot_profile.gpu_format);
     }
 
-    const std::filesystem::path bin_dir(cfg.work_bins_dir);
     GuestArch guest_arch = GuestArch::Arm64;
     if (!ElfLoader::DetectElfArch(bin_dir / "libRealRacing3.so", guest_arch)) {
         std::fprintf(stderr, "[RR3] Failed to detect ELF architecture of %s\n",
-                     (bin_dir / "libRealRacing3.so").string().c_str());
+                     PathToUtf8(bin_dir / "libRealRacing3.so").c_str());
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
 
     LayeredVfs vfs;
-    vfs.Initialize(cfg.readonly_files_dir, cfg.userdata_dir, guest_arch == GuestArch::Arm32);
+    vfs.Initialize(ro_fs, ud_fs, guest_arch == GuestArch::Arm32);
+    {
+        std::string bak_st;
+        if (CreateRollingSaveBackup(ud_fs, 5, bak_st) && !bak_st.empty()) {
+            std::fprintf(stdout, "[RR3] %s\n", bak_st.c_str());
+        }
+    }
+    stamp_load("vfs_and_backup", load_t);
     vfs.SetQualityPreset(cfg.quality_preset);
     if (depot_profile.gui_tier != DepotGuiTier::Auto) {
         vfs.SetPreferredGuiTier(DepotGuiTierToDirName(depot_profile.gui_tier));
     }
-    if (!cfg.apk_path.empty()) {
-        vfs.SetApkPath(cfg.apk_path);
+    if (!apk_fs.empty()) {
+        vfs.SetApkPath(apk_fs);
     }
 
     CpuRuntime cpu(guest_arch);
@@ -641,16 +759,19 @@ int main(int argc, char** argv) {
 
     GlesBridge gles(cpu);
     gles.SetTargetGpuFormat(depot_profile.gpu_format);
+    gles.SetShaderCachePath(ud_fs / "cache" / "angle_shader_cache.bin");
     if (!gles.Init(wm.info.win.window, cur_w, cur_h, cfg, fixed_render_h)) {
         std::fprintf(stderr, "[RR3] GlesBridge::Init failed\n");
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
+    stamp_load("gles_init", load_t);
     if (!renderer_override.empty()) {
         gles.SetRendererOverride(renderer_override);
     }
     gles.RegisterSymbols(loader);
+    g_crash_ctx.gpu_renderer = gles.GlRenderer();
 
     FakeJvm jvm(cpu);
     FiremintRuntime firemint(cpu, loader, gles, jvm, vfs, cfg);
@@ -679,6 +800,7 @@ int main(int argc, char** argv) {
         }
     }
     LoadedModule* mod_rr3 = loader.LoadModule(bin_dir / "libRealRacing3.so");
+    stamp_load("elf_load_modules", load_t);
     const bool libs_ok = cpu.IsArm32() ? (mod_fmod && mod_rr3) : (mod_cpp && mod_fmod && mod_rr3);
     if (!libs_ok) {
         std::fprintf(stderr, "[RR3] Failed to load guest %s libraries from %s\n",
@@ -691,47 +813,7 @@ int main(int argc, char** argv) {
         !cpu.IsArm32() && (mod_rr3->sha256_hex == kExpectedRr3SoSha256);
     const bool patched_14_0_1 =
         !cpu.IsArm32() && !exact_stock_14_0_1 && IsCompatibleRr3_14_0_1So(bin_dir / "libRealRacing3.so");
-    const bool known_rr3_14_0_1 = exact_stock_14_0_1 || patched_14_0_1;
-    if (cfg.unlock_menu_fps && known_rr3_14_0_1) {
-        bionic.SetSkipMenuUsleep(true);
-        bionic.SetMenuUsleepRange(mod_rr3->load_bias + 0x012af0d0ULL, mod_rr3->load_bias + 0x012af130ULL);
-    }
-    if (known_rr3_14_0_1) {
-        // Let RR3 run Display::SetScreen (0x1476f78) and GuiLayout::SetDimensions (0x11c07a4)
-        // on live aspect-ratio changes so buffers and HUD edges match the window.
-        // 0x12ae40c: cbnz x8, #0x12ae700 (0xb50017a8) -> nop (0xd503201f)
-        auto* resize_skip = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x12ae40cULL);
-        if (*resize_skip == 0xb50017a8u) {
-            *resize_skip = 0xd503201fu;
-        }
-        // Native RR3 quality tier selection (CGlobalAndroid::ApplyPlatformSettings(this, tier)):
-        // 0=AndroidLow, 1=AndroidMid, 2=AndroidMid2, 3=AndroidHigh, 4=AndroidXtraHigh.
-        // Patching callers 0x12ad664 and 0x12adbd4 (mov w1, w0 -> mov w1, #<tier>) loads the real
-        // .plist and .feats natively without triggering RR3's internal settings ID mismatch error.
-        uint32_t tier = 4u;
-        switch (cfg.quality_preset) {
-            case QualityPreset::Low:    tier = 0u; break;
-            case QualityPreset::Medium: tier = 1u; break;
-            case QualityPreset::High:   tier = 3u; break;
-            case QualityPreset::Ultra:  tier = 4u; break;
-        }
-        const uint32_t mov_w1_tier = 0x52800001u | (tier << 5);
-        for (uint64_t patch_off : {0x12ad664ULL, 0x12adbd4ULL}) {
-            auto* insn = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + patch_off);
-            if (*insn == 0x2a0003e1u) {
-                *insn = mov_w1_tier;
-            }
-        }
-        // Prevent GuiResourceManager::Init (0x10f8cf8) from rejecting 2048x1536 if it re-runs
-        // after boot/races on <2048px monitors when 960x640 is missing or only partially present.
-        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 &&
-            !IsDepotGuiTierInstalled(depot_profile, DepotGuiTier::Res960x640)) {
-            auto* skip_2048 = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x10f8edcULL);
-            if (*skip_2048 == 0x54fffd88u) {
-                *skip_2048 = 0xd503201fu; // nop
-            }
-        }
-    }
+    stamp_load("compat_check", load_t);
 
     if (cfg.gamepad_rumble && mod_fmod) {
         input.InstallFmodRumbleHooks(cpu, loader, mod_fmod);
@@ -739,17 +821,61 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> unresolved;
     loader.ApplyRelocations(&unresolved);
+    stamp_load("apply_relocations", load_t);
+
+    // Scan libRealRacing3.so for patch sites so stock, modded, and older builds work without fixed offsets.
+    const Rr3PatchSites patches = DiscoverRr3PatchSites(*mod_rr3);
+    stamp_load("discover_patches", load_t);
+    if (patches.menu_usleep_lo && patches.menu_usleep_hi) {
+        bionic.SetMenuUsleepRange(patches.menu_usleep_lo, patches.menu_usleep_hi);
+        bionic.SetSkipMenuUsleep(cfg.unlock_menu_fps);
+    }
+    int camera_fov = std::clamp(cfg.camera_fov, 70, 150);
+    if (patches.race_fov_tanf_lo && patches.race_fov_tanf_hi) {
+        bionic.SetRaceFovTanfRange(patches.race_fov_tanf_lo, patches.race_fov_tanf_hi);
+    }
+    if (patches.render_fov_tanf_lo && patches.render_fov_tanf_hi) {
+        bionic.SetRenderFovTanfRange(patches.render_fov_tanf_lo, patches.render_fov_tanf_hi);
+    }
+    bionic.SetRaceFovDegrees(camera_fov);
+    patches.ApplyResizeSkipPatch();
+    {
+        // Native RR3 quality tier selection (ApplyPlatformSettings / ndActivity::loadSettings):
+        // 0=AndroidLow, 1=AndroidMid, 2=AndroidMid2, 3=AndroidHigh, 4=AndroidXtraHigh.
+        uint32_t tier = 4u;
+        switch (cfg.quality_preset) {
+            case QualityPreset::Low:    tier = 0u; break;
+            case QualityPreset::Medium: tier = 1u; break;
+            case QualityPreset::High:   tier = 3u; break;
+            case QualityPreset::Ultra:  tier = 4u; break;
+        }
+        patches.ApplyQualityTierPatch(tier);
+    }
+    // Prevent GuiResourceManager::Init from rejecting 2048x1536 if it re-runs
+    // after boot/races on <2048px monitors when 960x640 is missing or only partially present.
+    if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 &&
+        !IsDepotGuiTierInstalled(depot_profile, DepotGuiTier::Res960x640)) {
+        patches.ApplySkip2048Patch();
+    }
+
+    g_rr3_bias = mod_rr3->load_bias;
+    g_crash_ctx.guest_arch = cpu.IsArm32() ? "ARMv7" : "ARM64";
+    g_crash_ctx.rr3_sha256 = mod_rr3->sha256_hex;
+    g_crash_ctx.patch_summary = patches.FormatSummary(mod_rr3->load_bias);
     std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (arch=%s, bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
                  cpu.IsArm32() ? "ARMv7" : "ARM64",
                  static_cast<unsigned long long>(mod_rr3->load_bias),
                  mod_rr3->sha256_hex.c_str(),
-                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : (cpu.IsArm32() ? "armv7" : "unknown")),
+                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : (cpu.IsArm32() ? "armv7" : "universal")),
                  unresolved.size(),
                  QualityPresetToDisplayName(cfg.quality_preset),
                  cfg.online_mode ? "ON" : "OFF",
                  cfg.verbose_logs ? "ON" : "OFF");
+    std::fprintf(stdout, "[RR3] Universal patches: %s\n",
+                 patches.FormatSummary(mod_rr3->load_bias).c_str());
 
     loader.RunInitArrays();
+    stamp_load("run_init_arrays", load_t);
 
     // Locate FrontEnd2::JoystickHighlight::Update and ::Render so the red gamepad glove cursor
     // stays hidden while playing with keyboard/mouse and re-enables automatically when a real
@@ -772,10 +898,21 @@ int main(int argc, char** argv) {
         }
         if (!mod_rr3->is_elf32 && (!upd_va || !rnd_va) && mod_rr3->base && mod_rr3->map_size > 64) {
             static constexpr char kNeedle[] = "party_play/pp_red_cursor.png";
+            constexpr size_t kNeedleLen = sizeof(kNeedle) - 1;
             const uint8_t* m_begin = mod_rr3->base;
-            const uint8_t* m_end = mod_rr3->base + mod_rr3->map_size;
-            const auto* found = std::search(m_begin, m_end, kNeedle, kNeedle + sizeof(kNeedle) - 1);
-            if (found != m_end) {
+            const uint8_t* found = nullptr;
+            size_t pos = 0;
+            while (pos + kNeedleLen <= mod_rr3->map_size) {
+                const void* hit = std::memchr(m_begin + pos, 'p', mod_rr3->map_size - pos - kNeedleLen + 1);
+                if (!hit) break;
+                const auto* hp = static_cast<const uint8_t*>(hit);
+                if (std::memcmp(hp, kNeedle, kNeedleLen) == 0) {
+                    found = hp;
+                    break;
+                }
+                pos = static_cast<size_t>(hp - m_begin) + 1;
+            }
+            if (found != nullptr) {
                 const uint64_t str_va = reinterpret_cast<uint64_t>(found);
                 const uint64_t str_page = str_va & ~0xFFFULL;
                 const uint32_t str_lo = static_cast<uint32_t>(str_va & 0xFFFULL);
@@ -857,7 +994,8 @@ int main(int argc, char** argv) {
     bool highlight_suppressed = false;
     auto sync_joystick_highlight = [&](bool force) {
         if (highlight_hooks.empty()) return;
-        const bool want_suppress = (input.ConnectedGamepadCount() == 0);
+        const bool want_suppress =
+            (input.ConnectedGamepadCount() == 0 && input.ConnectedWheelCount() == 0);
         if (!force && want_suppress == highlight_suppressed) return;
         highlight_suppressed = want_suppress;
         for (const auto& s : highlight_hooks) {
@@ -874,6 +1012,65 @@ int main(int argc, char** argv) {
         }
     };
     sync_joystick_highlight(/*force=*/true);
+
+    // Live F9 toggle to hide/show the in-race HUD (HudLayout + opponent tags + InGameScreen top bar + touch HUD)
+    // while leaving pause and career menus untouched.
+    struct RaceHudHookSite {
+        uint64_t addr = 0;
+        uint32_t orig_insn = 0;
+        uint32_t hidden_insn = 0;
+    };
+    std::vector<RaceHudHookSite> race_hud_hooks;
+    auto add_ret_hook = [&](uint64_t fn_va) {
+        if (!fn_va) return;
+        const bool is_thumb = cpu.IsArm32() && ((fn_va & 1ULL) != 0);
+        const uint64_t addr = fn_va & ~1ULL;
+        const uint32_t ret_insn = cpu.IsArm32() ? (is_thumb ? 0xBF004770u : 0xE12FFF1Eu) : 0xD65F03C0u;
+        race_hud_hooks.push_back({addr, *reinterpret_cast<const uint32_t*>(addr), ret_insn});
+    };
+    add_ret_hook(patches.fn_game_draw_hud);
+    add_ret_hook(patches.fn_hud_layout_render);
+    add_ret_hook(patches.fn_hud_setup_opponents);
+    if (patches.fn_in_game_show_ui && patches.fn_in_game_hide_ui) {
+        const bool show_thumb = cpu.IsArm32() && ((patches.fn_in_game_show_ui & 1ULL) != 0);
+        const bool hide_thumb = cpu.IsArm32() && ((patches.fn_in_game_hide_ui & 1ULL) != 0);
+        const uint64_t src = patches.fn_in_game_show_ui & ~1ULL;
+        const uint64_t dst = patches.fn_in_game_hide_ui & ~1ULL;
+        if (!cpu.IsArm32()) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
+            if (delta >= -(128LL << 20) && delta < (128LL << 20)) {
+                const uint32_t br = 0x14000000u | (static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFu);
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), br});
+            }
+        } else if (!show_thumb && !hide_thumb) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src + 8ULL);
+            if (delta >= -(32LL << 20) && delta < (32LL << 20)) {
+                const uint32_t br = 0xEA000000u | (static_cast<uint32_t>(delta >> 2) & 0x00FFFFFFu);
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), br});
+            }
+        } else if (show_thumb && hide_thumb) {
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(src + 4ULL);
+            if ((delta & 1LL) == 0 && delta >= -(16LL << 20) && delta < (16LL << 20)) {
+                const uint32_t s = static_cast<uint32_t>((delta >> 24) & 1LL);
+                const uint32_t i1 = static_cast<uint32_t>((delta >> 23) & 1LL);
+                const uint32_t i2 = static_cast<uint32_t>((delta >> 22) & 1LL);
+                const uint32_t j1 = (~(i1 ^ s)) & 1u;
+                const uint32_t j2 = (~(i2 ^ s)) & 1u;
+                const uint32_t imm10 = static_cast<uint32_t>((delta >> 12) & 0x3FFLL);
+                const uint32_t imm11 = static_cast<uint32_t>((delta >> 1) & 0x7FFLL);
+                const uint32_t hw1 = 0xF000u | (s << 10) | imm10;
+                const uint32_t hw2 = 0x9000u | (j1 << 13) | (j2 << 11) | imm11;
+                race_hud_hooks.push_back({src, *reinterpret_cast<const uint32_t*>(src), (hw2 << 16) | hw1});
+            }
+        }
+    }
+    bool hide_race_hud = false;
+    auto apply_race_hud_visibility = [&]() {
+        for (const auto& s : race_hud_hooks) {
+            *reinterpret_cast<uint32_t*>(s.addr) = hide_race_hud ? s.hidden_insn : s.orig_insn;
+            cpu.InvalidateCodeRange(s.addr, 4);
+        }
+    };
 
     auto req_export = [&](const char* name) -> uint64_t {
         uint64_t addr = loader.FindExport(name);
@@ -913,6 +1110,12 @@ int main(int argc, char** argv) {
                      boot_w, boot_h, gles.RenderWidth(), gles.RenderHeight());
     }
 
+    if (cli_profile_load && cli_profile_svc) {
+        cpu.SetProfileMainThreadId(GetCurrentThreadId());
+        cpu.ResetSvcProfile();
+        cpu.SetSvcProfileEnabled(true);
+    }
+    const auto boot_jni_t0 = std::chrono::steady_clock::now();
     if (fn_set_tv) cpu.CallGuest(fn_set_tv, {env_ptr, act, cfg.android_tv_mode ? 1ULL : 0ULL});
     cpu.CallGuest(fn_on_create, {env_ptr, act});
     if (fn_on_start) cpu.CallGuest(fn_on_start, {env_ptr, act});
@@ -925,26 +1128,114 @@ int main(int argc, char** argv) {
         static_cast<uint64_t>(boot_h),
         2ULL, 0ULL
     });
+    stamp_load("boot_activity_jni", load_t);
+
+    if (cli_profile_load && cli_profile_svc) {
+        const double bjni_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - boot_jni_t0).count();
+        cpu.DumpPhaseSvcs("BOOT_JNI", bjni_ms, 10);
+        cpu.ResetSvcProfile();
+    }
+    const auto loop_start = std::chrono::steady_clock::now();
+    bool prof_home_logged = false;
+    bool prof_race_loading = false;
+    bool prof_race_loaded = false;
+    bool prof_steady_started = false;
+    auto prof_race_tap_t = loop_start;
+    auto prof_steady_t = loop_start;
+    int prof_boot_frames = 0;
+    int prof_load_frames = 0;
+    int prof_steady_frames = 0;
+    double prof_guest_ms = 0.0;
+    double prof_swap_ms = 0.0;
+    std::string prof_prev_scene;
+    std::string prof_prev_slug;
+    int prof_dc_bucket = -1;
+    std::vector<double> prof_race_frame_ms;
 
     std::fprintf(stdout, "[RR3] Entering render loop...\n");
     DiscordRpcClient discord_rpc;
+    Rr3PresenceState rpc_state = Rr3PresenceState::Menus;
+    std::string rpc_track;
+    uint64_t prev_race_cam_hits = bionic.RaceCamHitCount();
+    uint64_t prev_menu_usleep_hits = bionic.MenuUsleepHitCount();
+    bool last_frame_was_menu = true;
     if (cfg.discord_rpc) {
-        DiscordActivity act_rpc;
-        act_rpc.details = "Real Racing 3 PC Port by paithon_xd";
-        act_rpc.large_image = kDefaultDiscordIconUrl;
-        act_rpc.large_text = "Real Racing 3 PC Port by paithon_xd";
-        act_rpc.button_label = "GitHub Repo";
-        act_rpc.button_url = kGithubRepoUrl;
-        discord_rpc.Start(cfg.discord_app_id, act_rpc);
+        discord_rpc.Start(cfg.discord_app_id, BuildRr3DiscordActivity(rpc_state, ""));
     }
     bool running = true;
     bool mouse_down = false;
+    float last_touch_x = 0.0f;
+    float last_touch_y = 0.0f;
     int frame = 0;
     const auto run_start = std::chrono::steady_clock::now();
     auto last_frame_t = run_start;
     auto fps_t0 = run_start;
     int fps_frames = 0;
     std::vector<double> steady_frame_ms; // frame durations after initial load (frame > 60)
+    ScreenshotWorker screenshot_worker;
+    bool pending_screenshot = false;
+    bool show_fps_overlay = cfg.show_fps_overlay;
+    bool show_input_telemetry = cfg.show_input_telemetry;
+    double overlay_ring[120] = {};
+    size_t overlay_ring_n = 0;
+    size_t overlay_ring_idx = 0;
+    auto overlay_t0 = run_start;
+    std::string overlay_fps_line;
+    std::string overlay_toast;
+    auto overlay_toast_until = run_start;
+    auto apply_overlay_text = [&]() {
+        const bool has_toast = !overlay_toast.empty() &&
+            std::chrono::steady_clock::now() < overlay_toast_until;
+        if (!has_toast) overlay_toast.clear();
+        if (show_fps_overlay && has_toast) {
+            gles.SetOverlayText(overlay_fps_line + "\n" + overlay_toast);
+        } else if (show_fps_overlay) {
+            gles.SetOverlayText(overlay_fps_line);
+        } else if (has_toast) {
+            gles.SetOverlayText(overlay_toast);
+        } else {
+            gles.SetOverlayText("");
+        }
+    };
+    auto show_overlay_toast = [&](const std::string& msg, double sec = 2.5) {
+        overlay_toast = msg;
+        overlay_toast_until = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(static_cast<int>(sec * 1000.0));
+        apply_overlay_text();
+    };
+    auto refresh_fps_overlay = [&](bool force) {
+        if (!show_fps_overlay) {
+            overlay_fps_line.clear();
+            apply_overlay_text();
+            return;
+        }
+        if (!force && overlay_ring_n == 0) return;
+        if (overlay_ring_n == 0) {
+            overlay_fps_line = "FPS -- | --.- ms | 1% --";
+            apply_overlay_text();
+            return;
+        }
+        double samples[120];
+        double sum = 0.0;
+        for (size_t i = 0; i < overlay_ring_n; ++i) {
+            samples[i] = overlay_ring[i];
+            sum += samples[i];
+        }
+        std::sort(samples, samples + overlay_ring_n);
+        const double avg_ms = std::max(0.05, sum / static_cast<double>(overlay_ring_n));
+        const size_t p99_i = std::min(overlay_ring_n - 1,
+                                      static_cast<size_t>(static_cast<double>(overlay_ring_n) * 0.99));
+        const double p99_ms = std::max(0.05, samples[p99_i]);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "%.1f FPS | %.1f ms | 1%% %.1f",
+                      1000.0 / avg_ms, avg_ms, 1000.0 / p99_ms);
+        overlay_fps_line = buf;
+        apply_overlay_text();
+    };
+    if (show_fps_overlay) {
+        refresh_fps_overlay(true);
+    }
 
     bool pending_post_resize_sync = false;
     uint64_t pre_resize_scr = 0;
@@ -961,10 +1252,12 @@ int main(int argc, char** argv) {
                      tag, cur_w, cur_h, gles.RenderWidth(), gles.RenderHeight(),
                      render_changed ? "YES" : "NO");
         if (render_changed) {
-            if (known_rr3_14_0_1) {
-                auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            if (!cpu.IsArm32() && patches.g_screen_got) {
+                auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
                 pre_resize_scr = pp_scr ? *pp_scr : 0;
-                pre_resize_hdr = pre_resize_scr ? *reinterpret_cast<uint8_t*>(pre_resize_scr + 0x78ULL) : 0;
+                pre_resize_hdr = pre_resize_scr
+                    ? *reinterpret_cast<uint8_t*>(pre_resize_scr + patches.scr_hdr_flag_off)
+                    : 0;
                 pending_post_resize_sync = true;
                 pending_resize_frames = 0;
             }
@@ -1036,6 +1329,12 @@ int main(int argc, char** argv) {
                     do_resize(nw, nh, "Window resized");
                 }
             } else if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                if (mouse_down && fn_touch_end) {
+                    cpu.CallGuestTyped(fn_touch_end, {
+                        GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                        GuestCallArg::I32(0), GuestCallArg::F32(last_touch_x), GuestCallArg::F32(last_touch_y), GuestCallArg::I32(1)
+                    });
+                }
                 mouse_down = false;
                 input.CancelWheelScroll(synth_touches);
                 dispatch_synth_touches(synth_touches);
@@ -1054,6 +1353,8 @@ int main(int argc, char** argv) {
                     mouse_down = true;
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.button.x, e.button.y, sx, sy);
+                    last_touch_x = sx;
+                    last_touch_y = sy;
                     cpu.CallGuestTyped(fn_touch_begin, {
                         GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
                         GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
@@ -1065,6 +1366,8 @@ int main(int argc, char** argv) {
                 } else if (mouse_down && fn_touch_move) {
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
+                    last_touch_x = sx;
+                    last_touch_y = sy;
                     cpu.CallGuestTyped(fn_touch_move, {
                         GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
                         GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
@@ -1096,10 +1399,25 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
-                       e.key.keysym.sym != SDLK_F10 && e.key.keysym.sym != SDLK_F11) {
+                       e.key.keysym.sym != SDLK_F3 && e.key.keysym.sym != SDLK_F4 &&
+                       e.key.keysym.sym != SDLK_F9 && e.key.keysym.sym != SDLK_F10 &&
+                       e.key.keysym.sym != SDLK_F11 && e.key.keysym.sym != SDLK_F12) {
                 firemint.OnTextKeyDown(e.key.keysym.sym, e.key.keysym.mod);
             } else if (e.type == SDL_KEYUP && firemint.IsTextInputActive()) {
                 // Swallow key releases while typing in an in-game text box
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F3) {
+                show_fps_overlay = !show_fps_overlay;
+                refresh_fps_overlay(true);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F4) {
+                show_input_telemetry = !show_input_telemetry;
+                if (!show_input_telemetry) gles.SetInputTelemetry(false, 0.0f, 0.0f, 0.0f);
+                show_overlay_toast(show_input_telemetry ? "Input telemetry on" : "Input telemetry off", 1.8);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && !race_hud_hooks.empty()) {
+                hide_race_hud = !hide_race_hud;
+                apply_race_hud_visibility();
+                show_overlay_toast(hide_race_hud ? "Race HUD hidden" : "Race HUD shown", 1.8);
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F12) {
+                pending_screenshot = true;
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
                        (e.key.keysym.sym == SDLK_F11 ||
                         (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT)))) {
@@ -1130,6 +1448,23 @@ int main(int argc, char** argv) {
                 if (nw > 0 && nh > 0 && (nw != cur_w || nh != cur_h)) {
                     do_resize(nw, nh, "Mode cycled");
                 }
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
+                       patches.race_fov_tanf_lo &&
+                       (e.key.keysym.sym == SDLK_LEFTBRACKET ||
+                        e.key.keysym.sym == SDLK_RIGHTBRACKET ||
+                        e.key.keysym.sym == SDLK_BACKSLASH) &&
+                       !input.IsKeyBound(e.key.keysym.sym)) {
+                if (e.key.keysym.sym == SDLK_LEFTBRACKET) {
+                    camera_fov = std::clamp(camera_fov - 5, 70, 150);
+                } else if (e.key.keysym.sym == SDLK_RIGHTBRACKET) {
+                    camera_fov = std::clamp(camera_fov + 5, 70, 150);
+                } else {
+                    camera_fov = 90;
+                }
+                bionic.SetRaceFovDegrees(camera_fov);
+                char fov_msg[48];
+                std::snprintf(fov_msg, sizeof(fov_msg), "FOV %d", camera_fov);
+                show_overlay_toast(fov_msg, 1.8);
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat &&
                        input.IsMouseSteeringEnabled() &&
                        e.key.keysym.sym == SDLK_m && !input.IsKeyBound(SDLK_m)) {
@@ -1168,10 +1503,19 @@ int main(int argc, char** argv) {
         }
         for (auto& tk : timed_keys) {
             if (tk.state == 0 && elapsed_total >= tk.start_sec) {
-                input.SetKeyState(tk.key, true);
+                if (tk.key == SDLK_F3 || tk.key == SDLK_F4 || tk.key == SDLK_F9) {
+                    SDL_Event ev{};
+                    ev.type = SDL_KEYDOWN;
+                    ev.key.keysym.sym = tk.key;
+                    SDL_PushEvent(&ev);
+                } else {
+                    input.SetKeyState(tk.key, true);
+                }
                 tk.state = 1;
             } else if (tk.state == 1 && elapsed_total >= tk.end_sec) {
-                input.SetKeyState(tk.key, false);
+                if (tk.key != SDLK_F3 && tk.key != SDLK_F4 && tk.key != SDLK_F9) {
+                    input.SetKeyState(tk.key, false);
+                }
                 tk.state = 2;
             }
         }
@@ -1198,48 +1542,57 @@ int main(int argc, char** argv) {
             }
         }
 
-        // RR3 v14.0.1 (stock & compatible patched builds like Project Resurrection):
-        // 1) EA servers enabled "enable_optimized_logic" (0x1f894f8) to cache expired LTS event
-        //    lookups; leaving it 0 causes 6.8M/frame string scans (~16 FPS).
-        // 2) DeviceSettings (g_deviceConfig @ [bias + 0x1f6df48]):
-        //    - Pin 3D_SCENE_SCALE (+0x74) = 1.0f so EnterRaceScale never shrinks mtScreen/GuiLayout
-        //      during races (prevents post-race shrunken menu UI and keeps 3D races at native res).
-        //    - Boost draw distance on High and Ultra by lowering PIXEL_THRESHOLD_* (+0x3c..+0x48)
-        //      and PROP_MIN_COVERAGE (+0x78) so distant track props/buildings stay rendered longer.
-        if (known_rr3_14_0_1) {
-            auto* opt_flag = reinterpret_cast<uint8_t*>(mod_rr3->load_bias + 0x1f894f8ULL);
+        // Newer LTS builds check "enable_optimized_logic" to cache expired LTS event lookups.
+        // Leaving it 0 causes millions of per-frame string scans (~16 FPS).
+        if (patches.optimized_logic_flag) {
+            auto* opt_flag = reinterpret_cast<uint8_t*>(patches.optimized_logic_flag);
             if (*opt_flag == 0) *opt_flag = 1;
+        }
 
-            auto* pp_dev_cfg = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df48ULL);
-            uint64_t dev_cfg = pp_dev_cfg ? *pp_dev_cfg : 0;
+        // Pin 3D_SCENE_SCALE to 1.0f so EnterRaceScale keeps native resolution during races
+        // and does not shrink menu UI afterward. When Extended Draw Distance is enabled on
+        // High or Ultra, also lower pixel/prop thresholds and extend opponent car LOD ranges.
+        if (!cpu.IsArm32() && patches.dev_cfg_got && patches.dev_scene_scale_off) {
+            const uint64_t dev_cfg = patches.ResolveDeviceSettingsPtr();
             if (dev_cfg && dev_cfg != tuned_dev_cfg) {
-                auto* pix_norm = reinterpret_cast<int32_t*>(dev_cfg + 0x3cULL);
-                auto* pix_cm_n = reinterpret_cast<int32_t*>(dev_cfg + 0x40ULL);
-                auto* pix_cm_h = reinterpret_cast<int32_t*>(dev_cfg + 0x44ULL);
-                auto* pix_cm_l = reinterpret_cast<int32_t*>(dev_cfg + 0x48ULL);
-                auto* scene_scale = reinterpret_cast<float*>(dev_cfg + 0x74ULL);
-                auto* prop_cov = reinterpret_cast<float*>(dev_cfg + 0x78ULL);
-                auto* lemans_hack = reinterpret_cast<uint8_t*>(dev_cfg + 0x1e8ULL);
-
+                auto* scene_scale = reinterpret_cast<float*>(dev_cfg + patches.dev_scene_scale_off);
                 // Wait until DeviceSettings::Init has populated valid values (scene_scale > 0).
                 if (*scene_scale > 0.0f && *scene_scale <= 2.0f) {
                     tuned_dev_cfg = dev_cfg;
-                    const int32_t orig_pn = *pix_norm;
+                    auto* pix_norm = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off)
+                        : nullptr;
+                    auto* pix_cm_n = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 4ULL)
+                        : nullptr;
+                    auto* pix_cm_h = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 8ULL)
+                        : nullptr;
+                    auto* pix_cm_l = patches.dev_pix_thresh_off
+                        ? reinterpret_cast<int32_t*>(dev_cfg + patches.dev_pix_thresh_off + 12ULL)
+                        : nullptr;
+                    auto* prop_cov = patches.dev_prop_cov_off
+                        ? reinterpret_cast<float*>(dev_cfg + patches.dev_prop_cov_off)
+                        : nullptr;
+                    auto* lemans_hack = patches.dev_lemans_hack_off
+                        ? reinterpret_cast<uint8_t*>(dev_cfg + patches.dev_lemans_hack_off)
+                        : nullptr;
+
+                    const int32_t orig_pn = pix_norm ? *pix_norm : 0;
                     const float orig_ss = *scene_scale;
-                    const float orig_pc = *prop_cov;
+                    const float orig_pc = prop_cov ? *prop_cov : 0.0f;
 
                     *scene_scale = 1.0f;
-                    // Adjust opponent car LOD mappings (+0x98 body, +0xc8 wheels, +0x128 driver, +0x158 mipmaps)
-                    // on High and Ultra so distant cars keep full 3D models. Each CarLodMapping is
-                    // {int32_t count, pad, int32_t* lod, int32_t* thr} ending with sentinel (lod=7 'H', thr=0)
-                    // from CarLodMapping::Parse (0x11782e4).
+                    // Each CarLodMapping is {int32_t count, pad, int32_t* lod, int32_t* thr}
+                    // ending with sentinel (lod=7 'H', thr=0).
                     struct GuestCarLodMapping {
                         int32_t count;
                         int32_t pad;
                         uint64_t lod_ptr;
                         uint64_t thr_ptr;
                     };
-                    auto format_lod_map = [&](uint64_t off) -> std::string {
+                    auto format_lod_map = [&](uint32_t off) -> std::string {
+                        if (!off) return "n/a";
                         auto* m = reinterpret_cast<const GuestCarLodMapping*>(dev_cfg + off);
                         if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
                             return "n/a";
@@ -1257,7 +1610,8 @@ int main(int argc, char** argv) {
                         }
                         return s;
                     };
-                    auto boost_lod_map = [&](uint64_t off, bool ultra_full_detail) -> bool {
+                    auto boost_lod_map = [&](uint32_t off, bool ultra_full_detail) -> bool {
+                        if (!off) return false;
                         auto* m = reinterpret_cast<GuestCarLodMapping*>(dev_cfg + off);
                         if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
                             return false;
@@ -1267,48 +1621,53 @@ int main(int argc, char** argv) {
                         if (lods[m->count - 1] != 7 || thrs[m->count - 1] != 0) return false;
                         const int32_t real_cnt = m->count - 1;
                         if (ultra_full_detail || real_cnt == 1) {
-                            // Ultra: use the top opponent LOD (lod[0]) at all distances.
                             thrs[0] = 0;
                         } else {
-                            // High: extend top LOD distance and floor far cars at lod[1].
                             thrs[0] = std::max<int32_t>(0, thrs[0] / 4);
                             thrs[1] = 0;
                         }
                         return true;
                     };
 
-                    const std::string orig_opp_lod = format_lod_map(0x98ULL);
-                    if (cfg.quality_preset == QualityPreset::High) {
-                        *pix_norm = std::min(*pix_norm, 2);
-                        *pix_cm_n = std::min(*pix_cm_n, 8);
-                        *pix_cm_h = std::min(*pix_cm_h, 6);
-                        *pix_cm_l = std::min(*pix_cm_l, 12);
-                        if (*prop_cov > 0.002f) *prop_cov = 0.002f;
-                        boost_lod_map(0x98ULL, false);  // CAR_LOD_MAPPING_OPPONENT
-                        boost_lod_map(0xc8ULL, false);  // CAR_LOD_MAPPING_WHEELS
-                        boost_lod_map(0x128ULL, false); // CAR_LOD_MAPPING_DRIVER
-                        boost_lod_map(0x158ULL, false); // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
-                    } else if (cfg.quality_preset == QualityPreset::Ultra) {
-                        *pix_norm = 1;
-                        *pix_cm_n = std::min(*pix_cm_n, 4);
-                        *pix_cm_h = std::min(*pix_cm_h, 3);
-                        *pix_cm_l = std::min(*pix_cm_l, 6);
-                        if (*prop_cov > 0.0005f) *prop_cov = 0.0005f;
-                        *lemans_hack = 0;
-                        boost_lod_map(0x98ULL, true);   // CAR_LOD_MAPPING_OPPONENT
-                        boost_lod_map(0xc8ULL, true);   // CAR_LOD_MAPPING_WHEELS
-                        boost_lod_map(0x128ULL, true);  // CAR_LOD_MAPPING_DRIVER
-                        boost_lod_map(0x158ULL, true);  // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
+                    const std::string orig_opp_lod = format_lod_map(patches.dev_opp_lod_off);
+                    if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::High) {
+                        if (pix_norm) {
+                            *pix_norm = std::min(*pix_norm, 2);
+                            *pix_cm_n = std::min(*pix_cm_n, 8);
+                            *pix_cm_h = std::min(*pix_cm_h, 6);
+                            *pix_cm_l = std::min(*pix_cm_l, 12);
+                        }
+                        if (prop_cov && *prop_cov > 0.002f) *prop_cov = 0.002f;
+                        boost_lod_map(patches.dev_opp_lod_off, false);
+                        boost_lod_map(patches.dev_wheels_lod_off, false);
+                        boost_lod_map(patches.dev_driver_lod_off, false);
+                        boost_lod_map(patches.dev_mipmap_lod_off, false);
+                    } else if (cfg.extended_draw_distance && cfg.quality_preset == QualityPreset::Ultra) {
+                        if (pix_norm) {
+                            *pix_norm = 1;
+                            *pix_cm_n = std::min(*pix_cm_n, 4);
+                            *pix_cm_h = std::min(*pix_cm_h, 3);
+                            *pix_cm_l = std::min(*pix_cm_l, 6);
+                        }
+                        if (prop_cov && *prop_cov > 0.0005f) *prop_cov = 0.0005f;
+                        if (lemans_hack) *lemans_hack = 0;
+                        boost_lod_map(patches.dev_opp_lod_off, true);
+                        boost_lod_map(patches.dev_wheels_lod_off, true);
+                        boost_lod_map(patches.dev_driver_lod_off, true);
+                        boost_lod_map(patches.dev_mipmap_lod_off, true);
                     }
-                    const std::string new_opp_lod = format_lod_map(0x98ULL);
+                    const std::string new_opp_lod = format_lod_map(patches.dev_opp_lod_off);
                     std::fprintf(stdout,
-                                 "[RR3] DeviceSettings tuned (%s): 3D_SCENE_SCALE %.2f->%.2f, "
+                                 "[RR3] DeviceSettings tuned (%s, extDraw=%s): 3D_SCENE_SCALE %.2f->%.2f, "
                                  "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f, "
                                  "OPP_LOD [%s] -> [%s], WHEELS [%s]\n",
                                  QualityPresetToDisplayName(cfg.quality_preset),
-                                 orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov,
+                                 cfg.extended_draw_distance ? "ON" : "OFF",
+                                 orig_ss, *scene_scale,
+                                 orig_pn, pix_norm ? *pix_norm : 0,
+                                 orig_pc, prop_cov ? *prop_cov : 0.0f,
                                  orig_opp_lod.c_str(), new_opp_lod.c_str(),
-                                 format_lod_map(0xc8ULL).c_str());
+                                 format_lod_map(patches.dev_wheels_lod_off).c_str());
                 }
             }
         }
@@ -1317,10 +1676,12 @@ int main(int argc, char** argv) {
         if (need_post_boot_promote && frame == 12) {
             need_post_boot_promote = false;
             std::fprintf(stdout, "[RR3] Post-boot promote -> render=%dx%d\n", gles.RenderWidth(), gles.RenderHeight());
-            if (known_rr3_14_0_1) {
-                auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            if (!cpu.IsArm32() && patches.g_screen_got) {
+                auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
                 pre_resize_scr = pp_scr ? *pp_scr : 0;
-                pre_resize_hdr = pre_resize_scr ? *reinterpret_cast<uint8_t*>(pre_resize_scr + 0x78ULL) : 0;
+                pre_resize_hdr = pre_resize_scr
+                    ? *reinterpret_cast<uint8_t*>(pre_resize_scr + patches.scr_hdr_flag_off)
+                    : 0;
                 pending_post_resize_sync = true;
                 pending_resize_frames = 0;
             }
@@ -1349,10 +1710,15 @@ int main(int argc, char** argv) {
             cpu.ResetSvcProfile();
         }
         gles.ResetFrameCounters();
+        const uint64_t pre_menu_hits = bionic.MenuUsleepHitCount();
+        bionic.SetRaceFovActive(!last_frame_was_menu && vfs.LastTrackScene() == "race");
+        const auto guest_t0 = std::chrono::steady_clock::now();
         cpu.CallGuest(fn_view_render, {env_ptr, act, 2ULL, 0ULL});
-        if (pending_post_resize_sync && known_rr3_14_0_1) {
+        const auto guest_t1 = std::chrono::steady_clock::now();
+        last_frame_was_menu = (bionic.MenuUsleepHitCount() != pre_menu_hits);
+        if (pending_post_resize_sync && !cpu.IsArm32() && patches.g_screen_got) {
             ++pending_resize_frames;
-            auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
             uint64_t cur_scr = pp_scr ? *pp_scr : 0;
             // onViewChangedJNI executes Display::SetScreen asynchronously during fn_view_render.
             // Wait until Display::SetScreen has replaced mtScreenGL with the new render width,
@@ -1362,40 +1728,50 @@ int main(int argc, char** argv) {
                 pending_post_resize_sync = false;
                 if (cur_scr) {
                     if (pre_resize_hdr) {
-                        *reinterpret_cast<uint8_t*>(cur_scr + 0x78ULL) = pre_resize_hdr;
+                        *reinterpret_cast<uint8_t*>(cur_scr + patches.scr_hdr_flag_off) = pre_resize_hdr;
                     }
                     // Free any pause-blur RT captured during the transitional resize frame
                     // so MainMenuManager::Render recreates it at the new viewport size next frame.
                     uint64_t scr_vt = *reinterpret_cast<uint64_t*>(cur_scr);
-                    uint64_t fn_clear_blur = scr_vt ? *reinterpret_cast<uint64_t*>(scr_vt + 0xa0ULL) : 0;
-                    uint64_t blur_rt = *reinterpret_cast<uint64_t*>(cur_scr + 0xd0ULL);
+                    uint64_t fn_clear_blur = scr_vt
+                        ? *reinterpret_cast<uint64_t*>(scr_vt + patches.scr_clear_blur_vtable_off)
+                        : 0;
+                    uint64_t blur_rt = *reinterpret_cast<uint64_t*>(cur_scr + patches.scr_blur_rt_off);
                     if (blur_rt && fn_clear_blur) {
                         cpu.CallGuest(fn_clear_blur, {cur_scr});
                     }
                 }
-                auto* pp_gfx = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df50ULL);
-                uint64_t g_gfx = pp_gfx ? *pp_gfx : 0;
-                if (g_gfx) {
-                    *reinterpret_cast<uint64_t*>(g_gfx + 0x5a0ULL) = 0;
-                    *reinterpret_cast<uint64_t*>(g_gfx + 0x5a8ULL) = 0;
-                    *reinterpret_cast<uint32_t*>(g_gfx + 0x5b0ULL) = 0;
-                    uint64_t vtable = *reinterpret_cast<uint64_t*>(g_gfx);
-                    uint64_t fn_set_vp = vtable ? *reinterpret_cast<uint64_t*>(vtable + 0xf8ULL) : 0;
-                    if (fn_set_vp) {
-                        cpu.CallGuest(fn_set_vp, {
-                            g_gfx, 0ULL, 0ULL,
-                            static_cast<uint64_t>(gles.RenderWidth()),
-                            static_cast<uint64_t>(gles.RenderHeight())
-                        });
+                if (patches.g_gfx_got) {
+                    auto* pp_gfx = *reinterpret_cast<uint64_t**>(patches.g_gfx_got);
+                    uint64_t g_gfx = pp_gfx ? *pp_gfx : 0;
+                    if (g_gfx) {
+                        if (patches.gfx_fbo_cache_off) {
+                            *reinterpret_cast<uint64_t*>(g_gfx + patches.gfx_fbo_cache_off) = 0;
+                            *reinterpret_cast<uint64_t*>(g_gfx + patches.gfx_fbo_cache_off + 8ULL) = 0;
+                            *reinterpret_cast<uint32_t*>(g_gfx + patches.gfx_fbo_cache_off + 16ULL) = 0;
+                        }
+                        uint64_t vtable = *reinterpret_cast<uint64_t*>(g_gfx);
+                        uint64_t fn_set_vp = vtable
+                            ? *reinterpret_cast<uint64_t*>(vtable + patches.gfx_set_vp_vtable_off)
+                            : 0;
+                        if (fn_set_vp) {
+                            cpu.CallGuest(fn_set_vp, {
+                                g_gfx, 0ULL, 0ULL,
+                                static_cast<uint64_t>(gles.RenderWidth()),
+                                static_cast<uint64_t>(gles.RenderHeight())
+                            });
+                        }
                     }
                 }
             }
         }
-        if (known_rr3_14_0_1 && !need_post_boot_promote && !pending_post_resize_sync && frame > 20) {
+        if (!cpu.IsArm32() && patches.g_gui_layout_got && patches.g_screen_got &&
+            patches.fn_gui_set_dims && patches.fn_screen_set_vp && patches.fn_screen_set_clip &&
+            !need_post_boot_promote && !pending_post_resize_sync && frame > 20) {
             // Guard against post-race / mid-race controller-connect GuiLayout shrink:
             // keep GuiLayout dimensions synced to the active render viewport.
-            auto* pp_layout = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df18ULL);
-            auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            auto* pp_layout = *reinterpret_cast<uint64_t**>(patches.g_gui_layout_got);
+            auto* pp_scr = *reinterpret_cast<uint64_t**>(patches.g_screen_got);
             uint64_t layout = pp_layout ? *pp_layout : 0;
             uint64_t cur_scr = pp_scr ? *pp_scr : 0;
             if (layout && cur_scr) {
@@ -1404,11 +1780,11 @@ int main(int argc, char** argv) {
                 const int rw = gles.RenderWidth();
                 const int rh = gles.RenderHeight();
                 if (lw > 0 && lh > 0 && (lw != rw || lh != rh)) {
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c07a4ULL,
+                    cpu.CallGuest(patches.fn_gui_set_dims,
                                   {layout, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c3260ULL,
+                    cpu.CallGuest(patches.fn_screen_set_vp,
                                   {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
-                    cpu.CallGuest(mod_rr3->load_bias + 0x11c32f4ULL,
+                    cpu.CallGuest(patches.fn_screen_set_clip,
                                   {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
                     if (IsVerboseLogging()) {
                         std::fprintf(stdout, "[RR3] Restored drifted GuiLayout %dx%d -> %dx%d\n", lw, lh, rw, rh);
@@ -1439,11 +1815,103 @@ int main(int argc, char** argv) {
                 dump_now(td.path);
             }
         }
+        if (pending_screenshot) {
+            pending_screenshot = false;
+            std::vector<uint8_t> rgba;
+            int sw = 0, sh = 0;
+            if (gles.ReadPixelsRgba(rgba, sw, sh, true, false)) {
+                const auto shot_path = MakeScreenshotPath(GetPortBaseDir());
+                if (screenshot_worker.Enqueue(shot_path, std::move(rgba), sw, sh)) {
+                    show_overlay_toast("Saved " + shot_path.filename().string());
+                } else {
+                    show_overlay_toast("Screenshot queue busy");
+                }
+            } else {
+                show_overlay_toast("Screenshot failed");
+            }
+        }
 
+        if (show_input_telemetry) {
+            float tel_steer = 0.0f, tel_throttle = 0.0f, tel_brake = 0.0f;
+            input.CurrentTelemetry(tel_steer, tel_throttle, tel_brake);
+            gles.SetInputTelemetry(true, tel_steer, tel_throttle, tel_brake);
+        }
+
+        const auto swap_t0 = std::chrono::steady_clock::now();
         gles.SwapBuffers();
-
         auto frame_end = std::chrono::steady_clock::now();
         double frame_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
+        if (cli_profile_load) {
+            const double g_ms = std::chrono::duration<double, std::milli>(guest_t1 - guest_t0).count();
+            const double s_ms = std::chrono::duration<double, std::milli>(frame_end - swap_t0).count();
+            prof_guest_ms += g_ms;
+            prof_swap_ms += s_ms;
+            const std::string cur_scene = vfs.LastTrackScene();
+            const std::string cur_slug = vfs.LastRaceTrackSlug();
+            const uint64_t cur_dc = gles.DrawCallCount();
+            const double t_proc = std::chrono::duration<double>(frame_end - proc_start).count();
+            const int dc_bucket = (cur_dc >= 400) ? 2 : (cur_dc >= 80 ? 1 : 0);
+            if (cur_scene != prof_prev_scene || cur_slug != prof_prev_slug || dc_bucket != prof_dc_bucket) {
+                std::fprintf(stdout, "[LOAD] t=%.3fs frame=%d scene=%s slug=%s dc=%llu\n",
+                             t_proc, frame, cur_scene.c_str(), cur_slug.c_str(),
+                             static_cast<unsigned long long>(cur_dc));
+                prof_prev_scene = cur_scene;
+                prof_prev_slug = cur_slug;
+                prof_dc_bucket = dc_bucket;
+            }
+            if (!prof_home_logged) {
+                ++prof_boot_frames;
+                if (cur_dc >= 80 && frame > 100) {
+                    prof_home_logged = true;
+                    const double boot_wall_ms = std::chrono::duration<double, std::milli>(frame_end - loop_start).count();
+                    std::fprintf(stdout, "[LOAD] HOME_READY t_proc=%.3fs loop=%.1fms frames=%d guest=%.1fms swap=%.1fms dc=%llu\n",
+                                 t_proc, boot_wall_ms, prof_boot_frames, prof_guest_ms, prof_swap_ms,
+                                 static_cast<unsigned long long>(cur_dc));
+                    if (cli_profile_svc) {
+                        cpu.DumpPhaseSvcs("BOOT_TO_HOME", boot_wall_ms, 15);
+                        cpu.ResetSvcProfile();
+                    }
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                }
+            } else if (!prof_race_loading && !prof_race_loaded && elapsed_total >= 39.0) {
+                prof_race_loading = true;
+                prof_race_tap_t = frame_end;
+                prof_load_frames = 0;
+                prof_guest_ms = 0.0;
+                prof_swap_ms = 0.0;
+                if (cli_profile_svc) cpu.ResetSvcProfile();
+            } else if (prof_race_loading && !prof_race_loaded) {
+                ++prof_load_frames;
+                if (cur_slug == "cota" && cur_dc >= 400) {
+                    prof_race_loaded = true;
+                    prof_race_loading = false;
+                    const double load_ms = std::chrono::duration<double, std::milli>(frame_end - prof_race_tap_t).count();
+                    std::fprintf(stdout, "[LOAD] TRACK_READY t_proc=%.3fs track_load=%.1fms frames=%d guest=%.1fms swap=%.1fms dc=%llu\n",
+                                 t_proc, load_ms, prof_load_frames, prof_guest_ms, prof_swap_ms,
+                                 static_cast<unsigned long long>(cur_dc));
+                    if (cli_profile_svc) {
+                        cpu.DumpPhaseSvcs("TRACK_LOAD", load_ms, 15);
+                        cpu.ResetSvcProfile();
+                    }
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                }
+            } else if (prof_race_loaded && elapsed_total >= 55.0 && cur_dc >= 400) {
+                if (!prof_steady_started) {
+                    prof_steady_started = true;
+                    prof_steady_t = frame_end;
+                    prof_steady_frames = 0;
+                    prof_guest_ms = 0.0;
+                    prof_swap_ms = 0.0;
+                    prof_race_frame_ms.clear();
+                    if (cli_profile_svc) cpu.ResetSvcProfile();
+                } else {
+                    ++prof_steady_frames;
+                    prof_race_frame_ms.push_back(frame_ms);
+                }
+            }
+        }
         if (cli_profile_slow && frame_ms >= 200.0 && frame >= 20) {
             cpu.DumpTopSvcs(frame, frame_ms, 8);
         }
@@ -1462,17 +1930,55 @@ int main(int argc, char** argv) {
         if (frame > 60 && frame_ms < 250.0) {
             steady_frame_ms.push_back(frame_ms);
         }
+        overlay_ring[overlay_ring_idx] = std::max(0.05, frame_ms);
+        overlay_ring_idx = (overlay_ring_idx + 1) % 120;
+        if (overlay_ring_n < 120) ++overlay_ring_n;
+        if (show_fps_overlay &&
+            std::chrono::duration<double>(frame_end - overlay_t0).count() >= 0.25) {
+            refresh_fps_overlay(false);
+            overlay_t0 = frame_end;
+        } else if (!overlay_toast.empty() && frame_end >= overlay_toast_until) {
+            apply_overlay_text();
+        }
 
         double elapsed = std::chrono::duration<double>(frame_end - fps_t0).count();
         if (elapsed >= 1.0) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu%s | F10:Mode F11:FS",
+                          "Real Racing 3 PC [%s]%s | F3:FPS F4:Input F9:HUD F10:Mode F11:FS F12:Shot",
                           WindowModeToString(active_mode),
-                          fps, input.ConnectedGamepadCount(),
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
+            if (cfg.discord_rpc) {
+                const uint64_t cur_race_hits = bionic.RaceCamHitCount();
+                const uint64_t cur_menu_hits = bionic.MenuUsleepHitCount();
+                const bool menu_active = (cur_menu_hits != prev_menu_usleep_hits);
+                const std::string scene = vfs.LastTrackScene();
+                const bool race_active =
+                    (cur_race_hits != prev_race_cam_hits) ||
+                    (patches.race_fov_tanf_lo == 0 && scene == "race" && !menu_active);
+                prev_race_cam_hits = cur_race_hits;
+                prev_menu_usleep_hits = cur_menu_hits;
+
+                Rr3PresenceState next_state = rpc_state;
+                if (race_active) {
+                    next_state = Rr3PresenceState::Racing;
+                } else if (scene == "garage") {
+                    next_state = Rr3PresenceState::Garage;
+                } else if (menu_active || scene == "menu") {
+                    next_state = Rr3PresenceState::Menus;
+                }
+                const std::string next_track =
+                    (next_state == Rr3PresenceState::Racing) ? vfs.LastRaceTrackSlug() : std::string();
+                if (next_state != rpc_state || next_track != rpc_track) {
+                    const bool reset_timer = (next_state == Rr3PresenceState::Racing) &&
+                                             (rpc_state != Rr3PresenceState::Racing || next_track != rpc_track);
+                    rpc_state = next_state;
+                    rpc_track = next_track;
+                    discord_rpc.UpdateActivity(BuildRr3DiscordActivity(rpc_state, rpc_track), reset_timer);
+                }
+            }
             if (IsVerboseLogging()) {
                 std::fprintf(stdout, "[RR3] t=%.1fs frame=%d fps=%.1f drawCalls=%llu\n",
                              elapsed_total, frame, fps, static_cast<unsigned long long>(gles.DrawCallCount()));
@@ -1489,6 +1995,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cli_profile_load && prof_steady_started && !prof_race_frame_ms.empty()) {
+        const double steady_wall = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prof_steady_t).count();
+        std::vector<double> rs = prof_race_frame_ms;
+        std::sort(rs.begin(), rs.end());
+        double rsum = 0.0;
+        for (double v : rs) rsum += v;
+        double ravg = rsum / rs.size();
+        double rp99 = rs[static_cast<size_t>(rs.size() * 0.99)];
+        std::fprintf(stdout,
+                     "[LOAD] STEADY_RACE (%zu frames, %.1fms): avg=%.1f FPS (%.2fms), 1%% low=%.1f FPS (%.2fms) | guest=%.2fms/f swap=%.2fms/f\n",
+                     rs.size(), steady_wall, 1000.0 / ravg, ravg, 1000.0 / rp99, rp99,
+                     prof_guest_ms / rs.size(), prof_swap_ms / rs.size());
+        if (cli_profile_svc) {
+            cpu.DumpPhaseSvcs("STEADY_RACE", steady_wall, 15);
+        }
+    }
     if (!steady_frame_ms.empty()) {
         std::vector<double> sorted = steady_frame_ms;
         std::sort(sorted.begin(), sorted.end());
@@ -1505,6 +2028,7 @@ int main(int argc, char** argv) {
                  audio.SampleRate(), audio.Channels());
 
     SDL_SetRelativeMouseMode(SDL_FALSE);
+    screenshot_worker.Shutdown();
     discord_rpc.Shutdown();
     input.Shutdown();
     audio.Shutdown();

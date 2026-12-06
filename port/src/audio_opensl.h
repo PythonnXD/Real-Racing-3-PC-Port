@@ -3,6 +3,7 @@
 #include "cpu_dynarmic.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -62,6 +63,9 @@ private:
     uint32_t last_buf_bytes_ = 2048;
 
     std::mutex audio_mtx_;
+    std::condition_variable cb_done_cv_;
+    bool cb_in_flight_ = false;
+    std::thread::id pump_tid_;
     uint32_t play_state_ = 1; // SL_PLAYSTATE_STOPPED
     uint64_t guest_cb_fn_ = 0;
     uint64_t guest_cb_ctx_ = 0;

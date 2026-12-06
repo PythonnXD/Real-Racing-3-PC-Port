@@ -289,14 +289,29 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
     }
 
     std::vector<uint8_t> chunk(65536);
+    constexpr size_t kMaxHttpBody = 64 * 1024 * 1024;
     while (!req->closed.load(std::memory_order_acquire)) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(h_req, &avail) || avail == 0) break;
+        if (!WinHttpQueryDataAvailable(h_req, &avail)) {
+            res.network_ok = false;
+            break;
+        }
+        if (avail == 0) break;
         DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(chunk.size()));
         DWORD got = 0;
-        if (!WinHttpReadData(h_req, chunk.data(), to_read, &got) || got == 0) break;
+        if (!WinHttpReadData(h_req, chunk.data(), to_read, &got)) {
+            res.network_ok = false;
+            break;
+        }
+        if (got == 0) break;
+        if (res.resp_body.size() + got > kMaxHttpBody) {
+            res.network_ok = false;
+            break;
+        }
         res.resp_body.insert(res.resp_body.end(), chunk.begin(), chunk.begin() + got);
-        if (res.resp_body.size() > 64 * 1024 * 1024) break; // safety cap
+    }
+    if (req->closed.load(std::memory_order_acquire)) {
+        res.network_ok = false;
     }
     if (res.content_length == 0 && !res.resp_body.empty()) {
         res.content_length = static_cast<int>(res.resp_body.size());
@@ -395,9 +410,11 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         };
         d.methods["size"] = [](FakeJvm& j, uint64_t self, const auto&) {
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                const auto& items = std::any_cast<const std::vector<uint64_t>&>(o->native_state);
-                return JniVal::Int(static_cast<int32_t>(items.size()));
+            if (o) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* items = std::any_cast<std::vector<uint64_t>>(&o->native_state)) {
+                    return JniVal::Int(static_cast<int32_t>(items->size()));
+                }
             }
             return JniVal::Int(0);
         };
@@ -408,19 +425,23 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         d.name = "java/util/List";
         d.methods["size"] = [](FakeJvm& j, uint64_t self, const auto&) {
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                const auto& items = std::any_cast<const std::vector<uint64_t>&>(o->native_state);
-                return JniVal::Int(static_cast<int32_t>(items.size()));
+            if (o) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* items = std::any_cast<std::vector<uint64_t>>(&o->native_state)) {
+                    return JniVal::Int(static_cast<int32_t>(items->size()));
+                }
             }
             return JniVal::Int(0);
         };
         d.methods["get"] = [](FakeJvm& j, uint64_t self, const auto& a) {
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value() && !a.empty()) {
-                const auto& items = std::any_cast<const std::vector<uint64_t>&>(o->native_state);
-                int idx = a[0].AsInt();
-                if (idx >= 0 && static_cast<size_t>(idx) < items.size()) {
-                    return JniVal::Obj(items[static_cast<size_t>(idx)]);
+            if (o && !a.empty()) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* items = std::any_cast<std::vector<uint64_t>>(&o->native_state)) {
+                    int idx = a[0].AsInt();
+                    if (idx >= 0 && static_cast<size_t>(idx) < items->size()) {
+                        return JniVal::Obj((*items)[static_cast<size_t>(idx)]);
+                    }
                 }
             }
             return JniVal::Obj(0);
@@ -428,8 +449,11 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         d.methods["iterator"] = [](FakeJvm& j, uint64_t self, const auto&) {
             auto st = std::make_shared<JavaIterState>();
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                st->items = std::any_cast<std::vector<uint64_t>>(o->native_state);
+            if (o) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* items = std::any_cast<std::vector<uint64_t>>(&o->native_state)) {
+                    st->items = *items;
+                }
             }
             return JniVal::Obj(j.NewObjectInstance("java/util/Iterator", st));
         };
@@ -439,41 +463,66 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         JniClassDef d;
         d.name = "java/util/Map";
         d.methods["keySet"] = [](FakeJvm& j, uint64_t self, const auto&) {
-            std::vector<uint64_t> keys;
+            std::vector<std::string> key_names;
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                auto mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(o->native_state);
-                if (mp) {
-                    for (const auto& kv : mp->entries) {
-                        keys.push_back(j.NewStringUtf(kv.first));
+            if (o) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(&o->native_state)) {
+                    if (*mp) {
+                        for (const auto& kv : (*mp)->entries) key_names.push_back(kv.first);
                     }
+                } else if (const auto* hm = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state)) {
+                    for (const auto& kv : *hm) key_names.push_back(kv.first);
                 }
             }
+            std::vector<uint64_t> keys;
+            keys.reserve(key_names.size());
+            for (const auto& k : key_names) keys.push_back(j.NewStringUtf(k));
             return JniVal::Obj(j.NewObjectInstance("java/util/Set", std::move(keys)));
         };
         d.methods["get"] = [](FakeJvm& j, uint64_t self, const auto& a) {
             if (a.empty()) return JniVal::Obj(0);
-            std::string req_key = ToLowerStr(j.GetStringUtf(a[0].AsObj()));
+            std::string raw_key = j.GetStringUtf(a[0].AsObj());
+            std::string req_key = ToLowerStr(raw_key);
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                auto mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(o->native_state);
-                if (mp) {
-                    for (const auto& kv : mp->entries) {
-                        if (ToLowerStr(kv.first) == req_key) {
-                            std::vector<uint64_t> vals;
-                            for (const auto& s : kv.second) vals.push_back(j.NewStringUtf(s));
-                            return JniVal::Obj(j.NewObjectInstance("java/util/List", std::move(vals)));
+            if (o) {
+                std::vector<std::string> header_vals;
+                bool matched_header = false;
+                {
+                    std::lock_guard<std::mutex> lk(o->obj_mtx);
+                    if (const auto* mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(&o->native_state)) {
+                        if (*mp) {
+                            for (const auto& kv : (*mp)->entries) {
+                                if (ToLowerStr(kv.first) == req_key) {
+                                    header_vals = kv.second;
+                                    matched_header = true;
+                                    break;
+                                }
+                            }
                         }
+                    } else if (const auto* hm = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state)) {
+                        auto it = hm->find(raw_key);
+                        return JniVal::Obj(it != hm->end() ? it->second : 0);
                     }
+                }
+                if (matched_header) {
+                    std::vector<uint64_t> vals;
+                    vals.reserve(header_vals.size());
+                    for (const auto& s : header_vals) vals.push_back(j.NewStringUtf(s));
+                    return JniVal::Obj(j.NewObjectInstance("java/util/List", std::move(vals)));
                 }
             }
             return JniVal::Obj(0);
         };
         d.methods["size"] = [](FakeJvm& j, uint64_t self, const auto&) {
             auto o = j.GetJniObject(self);
-            if (o && o->native_state.has_value()) {
-                auto mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(o->native_state);
-                if (mp) return JniVal::Int(static_cast<int32_t>(mp->entries.size()));
+            if (o) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (const auto* mp = std::any_cast<std::shared_ptr<JavaHeaderMapState>>(&o->native_state)) {
+                    if (*mp) return JniVal::Int(static_cast<int32_t>((*mp)->entries.size()));
+                } else if (const auto* hm = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state)) {
+                    return JniVal::Int(static_cast<int32_t>(hm->size()));
+                }
             }
             return JniVal::Int(0);
         };
@@ -665,26 +714,33 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         auto get_req = [](FakeJvm& j, uint64_t self) -> std::shared_ptr<CloudcellHttpReqState> {
             auto o = j.GetJniObject(self);
             if (!o) return nullptr;
-            if (!o->native_state.has_value()) {
-                o->native_state = std::make_shared<CloudcellHttpReqState>();
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            if (auto* p = std::any_cast<std::shared_ptr<CloudcellHttpReqState>>(&o->native_state)) {
+                if (*p) return *p;
             }
-            return std::any_cast<std::shared_ptr<CloudcellHttpReqState>>(o->native_state);
+            auto st = std::make_shared<CloudcellHttpReqState>();
+            o->native_state = st;
+            return st;
         };
 
         // HttpRequest.init(String ua, String method, String url, byte[] data, int readCap,
         //                  long cbPtr, boolean failOnErr, double serverTime, boolean sslCheck,
         //                  boolean addDefaultHeaders, int timeoutSec)
         const std::string http_app_ver = DetectInstalledGameVersion(cfg);
-        d.methods["init"] = [online, get_req, http_app_ver](FakeJvm& j, uint64_t self, const auto& a) {
-            auto st = get_req(j, self);
-            if (!st) return JniVal::Void();
+        d.methods["init"] = [online, http_app_ver](FakeJvm& j, uint64_t self, const auto& a) {
+            auto o = j.GetJniObject(self);
+            if (!o) return JniVal::Void();
+            auto st = std::make_shared<CloudcellHttpReqState>();
             st->default_app_version = http_app_ver;
             st->user_agent = a.size() > 0 ? j.GetStringUtf(a[0].AsObj()) : "";
             st->method = a.size() > 1 ? j.GetStringUtf(a[1].AsObj()) : "GET";
             st->url = a.size() > 2 ? j.GetStringUtf(a[2].AsObj()) : "";
             st->body.clear();
             if (a.size() > 3 && a[3].AsObj()) {
-                if (auto bo = j.GetJniObject(a[3].AsObj())) st->body = bo->bytes;
+                if (auto bo = j.GetJniObject(a[3].AsObj())) {
+                    std::lock_guard<std::mutex> blk(bo->obj_mtx);
+                    st->body = bo->bytes;
+                }
             }
             st->read_capacity = (a.size() > 4 && a[4].AsInt() > 0) ? a[4].AsInt() : 65536;
             st->native_ptr = a.size() > 5 ? a[5].AsLong() : 0;
@@ -694,9 +750,13 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
             st->add_default_headers = a.size() > 9 ? a[9].AsBool() : false;
             int to_sec = a.size() > 10 ? a[10].AsInt() : 30;
             st->timeout_ms = (to_sec > 0) ? to_sec * 1000 : 30000;
-            st->headers.clear();
-            st->closed.store(false, std::memory_order_release);
-            st->posted.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (auto* prev = std::any_cast<std::shared_ptr<CloudcellHttpReqState>>(&o->native_state)) {
+                    if (*prev) (*prev)->closed.store(true, std::memory_order_release);
+                }
+                o->native_state = st;
+            }
             if (IsVerboseLogging()) {
                 std::fprintf(stdout, "[%s] HttpRequest.init %s %s (body=%zuB)\n",
                              online ? "ONLINE" : "OFFLINE",
@@ -706,7 +766,7 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         };
         d.methods["addHeader"] = [get_req](FakeJvm& j, uint64_t self, const auto& a) {
             auto st = get_req(j, self);
-            if (st && a.size() >= 2) {
+            if (st && a.size() >= 2 && !st->posted.load(std::memory_order_acquire)) {
                 st->headers.emplace_back(j.GetStringUtf(a[0].AsObj()), j.GetStringUtf(a[1].AsObj()));
             }
             return JniVal::Void();
@@ -731,13 +791,16 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                 if (err_cb) {
                     j.PinHandle(self);
                     firemint.PostGlCallback([&j, err_cb, self, st]() {
+                        struct UnpinGuard { FakeJvm& jvm; uint64_t h; ~UnpinGuard() { jvm.UnpinHandle(h); } } guard{j, self};
                         if (!st->closed.load(std::memory_order_acquire)) {
+                            j.PushLocalFrame();
                             j.Cpu().CallGuestTyped(err_cb, {
                                 GuestCallArg::Ptr(j.GetJniEnvGuestPtr()),
                                 GuestCallArg::Ptr(self),
                                 GuestCallArg::U64(static_cast<uint64_t>(st->native_ptr)),
                                 GuestCallArg::I32(-1)
                             });
+                            j.PopLocalFrame();
                         }
                     });
                 }
@@ -753,19 +816,23 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                                  result->resp_body.size(), result->network_ok ? 1 : 0);
                 }
                 firemint.PostGlCallback([&j, self, st, result, err_cb, hdr_cb, data_cb, done_cb]() {
+                    struct UnpinGuard { FakeJvm& jvm; uint64_t h; ~UnpinGuard() { jvm.UnpinHandle(h); } } guard{j, self};
                     if (st->closed.load(std::memory_order_acquire)) return;
                     const uint64_t env = j.GetJniEnvGuestPtr();
                     const uint64_t nptr = static_cast<uint64_t>(st->native_ptr);
                     if (!result->network_ok) {
                         if (err_cb) {
+                            j.PushLocalFrame();
                             j.Cpu().CallGuestTyped(err_cb, {
                                 GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
                                 GuestCallArg::U64(nptr), GuestCallArg::I32(-1)
                             });
+                            j.PopLocalFrame();
                         }
                         return;
                     }
                     if (hdr_cb) {
+                        j.PushLocalFrame();
                         auto hmap = std::make_shared<JavaHeaderMapState>();
                         hmap->entries = result->resp_headers;
                         uint64_t map_obj = j.NewObjectInstance("java/util/Map", hmap);
@@ -775,14 +842,17 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                             GuestCallArg::I32(static_cast<int32_t>(result->content_length)),
                             GuestCallArg::Ptr(map_obj)
                         });
+                        j.PopLocalFrame();
                     }
                     if (st->closed.load(std::memory_order_acquire)) return;
                     if (st->fail_on_error_status && result->http_status >= 400) {
                         if (err_cb) {
+                            j.PushLocalFrame();
                             j.Cpu().CallGuestTyped(err_cb, {
                                 GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
                                 GuestCallArg::U64(nptr), GuestCallArg::I32(result->http_status)
                             });
+                            j.PopLocalFrame();
                         }
                         return;
                     }
@@ -791,20 +861,24 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                         for (size_t off = 0; off < result->resp_body.size(); off += cap) {
                             if (st->closed.load(std::memory_order_acquire)) return;
                             const size_t n = std::min(cap, result->resp_body.size() - off);
+                            j.PushLocalFrame();
                             uint64_t jba = j.NewByteArray(result->resp_body.data() + off, n);
                             j.Cpu().CallGuestTyped(data_cb, {
                                 GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
                                 GuestCallArg::U64(nptr), GuestCallArg::Ptr(jba),
                                 GuestCallArg::I32(static_cast<int32_t>(n))
                             });
+                            j.PopLocalFrame();
                         }
                     }
                     if (st->closed.load(std::memory_order_acquire)) return;
                     if (done_cb) {
+                        j.PushLocalFrame();
                         j.Cpu().CallGuestTyped(done_cb, {
                             GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
                             GuestCallArg::U64(nptr), GuestCallArg::I32(result->http_status)
                         });
+                        j.PopLocalFrame();
                     }
                 });
             }).detach();

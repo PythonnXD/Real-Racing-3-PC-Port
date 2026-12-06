@@ -32,6 +32,7 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo vsync=true
     echo fps_cap=0
     echo unlock_menu_fps=true
+    echo show_fps_overlay=false
     echo.
     echo [graphics]
     echo # quality_preset: low ^| medium ^| high ^| ultra
@@ -39,6 +40,20 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo render_scale=1.0
     echo anisotropy=16
     echo msaa_samples=0
+    echo extended_draw_distance=false
+    echo camera_fov=90
+    echo # aa_mode: off ^| fxaa ^| smaa
+    echo aa_mode=off
+    echo # scaling_filter: bilinear ^| bicubic ^| lanczos ^| fsr ^| nearest
+    echo scaling_filter=bilinear
+    echo # texture_upscale: off ^| sharpen ^| 2x_crisp ^| 2x_smooth ^| 2x_xbr
+    echo texture_upscale=off
+    echo sharpen=0
+    echo gamma=1.0
+    echo contrast=1.0
+    echo vibrance=0
+    echo # tonemap: off ^| aces ^| filmic
+    echo tonemap=off
     echo.
     echo [logging]
     echo # verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs
@@ -48,6 +63,25 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo android_tv_mode=false
     echo steer_ramp_rate=4.5
     echo steer_return_rate=7.0
+    echo smooth_pedals=false
+    echo show_input_telemetry=false
+    echo pad_throttle=RT
+    echo pad_throttle_2=A
+    echo pad_brake=LT
+    echo pad_brake_2=X
+    echo pad_camera=Y
+    echo pad_camera_2=LB
+    echo pad_rear_view=B
+    echo pad_rear_view_2=RB
+    echo pad_pause=Start
+    echo wheel_enabled=false
+    echo wheel_steer_axis=0
+    echo wheel_throttle_axis=1
+    echo wheel_brake_axis=2
+    echo wheel_invert_pedals=true
+    echo wheel_combined_pedals=false
+    echo wheel_deadzone=0.03
+    echo wheel_linearity=1.0
     echo key_throttle=W
     echo key_throttle_2=Up
     echo key_brake=S

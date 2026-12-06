@@ -1,5 +1,6 @@
 #include "cpu_dynarmic.h"
 #include "elf_loader.h"
+#include "rr3_patches.h"
 
 #include <windows.h>
 
@@ -137,6 +138,54 @@ void TestElfLoadRealLibs() {
 
     std::printf("  [PASS] test_elf_load_real_libs (rr3_sha256=%s, init_array=%zu, remaining_external=%zu)\n",
                 rr3->sha256_hex.c_str(), rr3->init_array.size(), unresolved.size());
+
+    // Check that the scanner finds all 13 known v14.0.1 sites.
+    const Rr3PatchSites sites = DiscoverRr3PatchSites(*rr3);
+    const uint64_t b = rr3->load_bias;
+    std::printf("  [INFO] v14.0.1 universal patches: %s\n", sites.FormatSummary(b).c_str());
+    CHECK(!sites.is_arm32);
+    CHECK(sites.menu_usleep_lo != 0 && sites.menu_usleep_hi != 0);
+    CHECK(b + 0x12af104ULL >= sites.menu_usleep_lo && b + 0x12af104ULL <= sites.menu_usleep_hi);
+    CHECK(b + 0x1340fecULL >= sites.race_fov_tanf_lo && b + 0x1340fecULL <= sites.race_fov_tanf_hi);
+    CHECK(b + 0x1199890ULL >= sites.render_fov_tanf_lo && b + 0x1199890ULL <= sites.render_fov_tanf_hi);
+    CHECK(sites.fn_game_draw_hud == b + 0xb19cb8ULL);
+    CHECK(sites.fn_hud_layout_render == b + 0xf682a0ULL);
+    CHECK(sites.fn_hud_setup_opponents == b + 0xf690b8ULL);
+    CHECK(sites.fn_in_game_show_ui == b + 0xdf5d50ULL);
+    CHECK(sites.fn_in_game_hide_ui == b + 0xdf5f3cULL);
+    CHECK(sites.resize_skip_insn == b + 0x12ae40cULL);
+    CHECK(sites.quality_tier_insns.size() == 2);
+    CHECK((sites.quality_tier_insns[0] == b + 0x12ad664ULL && sites.quality_tier_insns[1] == b + 0x12adbd4ULL) ||
+          (sites.quality_tier_insns[0] == b + 0x12adbd4ULL && sites.quality_tier_insns[1] == b + 0x12ad664ULL));
+    CHECK(sites.skip_2048_insn == b + 0x10f8edcULL);
+    CHECK(sites.optimized_logic_flag == b + 0x1f894f8ULL);
+    CHECK(sites.dev_cfg_got == b + 0x1f6df48ULL);
+    CHECK(sites.dev_cfg_member_off == 0u);
+    CHECK(sites.dev_scene_scale_off == 0x74u);
+    CHECK(sites.dev_pix_thresh_off == 0x3cu);
+    CHECK(sites.dev_prop_cov_off == 0x78u);
+    CHECK(sites.dev_opp_lod_off == 0x98u);
+    CHECK(sites.dev_wheels_lod_off == 0xc8u);
+    CHECK(sites.dev_driver_lod_off == 0x128u);
+    CHECK(sites.dev_mipmap_lod_off == 0x158u);
+    CHECK(sites.dev_lemans_hack_off == 0x1e8u);
+    CHECK(sites.g_screen_got == b + 0x1f6df40ULL);
+    CHECK(sites.g_gfx_got == b + 0x1f6df50ULL);
+    CHECK(sites.gfx_fbo_cache_off == 0x5a0u);
+    CHECK(sites.g_gui_layout_got == b + 0x1f6df18ULL);
+    CHECK(sites.fn_gui_set_dims == b + 0x11c07a4ULL);
+    CHECK(sites.fn_screen_set_vp == b + 0x11c3260ULL);
+    CHECK(sites.fn_screen_set_clip == b + 0x11c32f4ULL);
+
+    // Check that the patch helpers write the expected AArch64 instructions.
+    CHECK(sites.ApplyResizeSkipPatch());
+    CHECK(*reinterpret_cast<const uint32_t*>(sites.resize_skip_insn) == 0xd503201fu);
+    CHECK(sites.ApplyQualityTierPatch(3u) == 2);
+    CHECK(*reinterpret_cast<const uint32_t*>(b + 0x12ad664ULL) == (0x52800001u | (3u << 5)));
+    CHECK(*reinterpret_cast<const uint32_t*>(b + 0x12adbd4ULL) == (0x52800001u | (3u << 5)));
+    CHECK(sites.ApplySkip2048Patch());
+    CHECK(*reinterpret_cast<const uint32_t*>(sites.skip_2048_insn) == 0xd503201fu);
+    std::printf("  [PASS] test_universal_patch_discovery_14_0_1 (all 13 sites exact)\n");
 }
 
 void TestArm32JitThumbCp15AndReentrancy() {
@@ -203,6 +252,32 @@ void TestArm32JitThumbCp15AndReentrancy() {
     cpu.FreeVirtual(arm_mem);
     std::printf("  [PASS] test_arm32_jit_thumb_cp15_and_reentrancy (canary=0x%08x)\n", expected);
 }
+void TestArm64AlignedAllocAndNonFatalFault() {
+    CpuRuntime cpu(GuestArch::Arm64);
+    void* p = cpu.AllocGuestMem(64, 64);
+    CHECK(p != nullptr && (reinterpret_cast<uintptr_t>(p) % 64) == 0);
+    std::memset(p, 0x5A, 64);
+    void* p2 = cpu.ReallocGuestMem(p, 256);
+    CHECK(p2 != nullptr && (reinterpret_cast<uintptr_t>(p2) % 64) == 0);
+    for (int i = 0; i < 64; ++i) CHECK(static_cast<uint8_t*>(p2)[i] == 0x5A);
+    cpu.FreeGuestMem(p2);
+
+    // Non-fatal null read halts cleanly without host AV.
+    cpu.SetFaultFatal(false);
+    void* code = cpu.AllocVirtual(4096);
+    CHECK(code != nullptr);
+    const uint32_t null_read_code[] = {
+        0xD2800200u, // mov x0, #0x10
+        0xF9400000u, // ldr x0, [x0]
+        0xD65F03C0u, // ret
+    };
+    std::memcpy(code, null_read_code, sizeof(null_read_code));
+    (void)cpu.CallGuest(reinterpret_cast<uint64_t>(code));
+    cpu.FreeVirtual(code);
+    cpu.SetFaultFatal(true);
+
+    std::printf("  [PASS] test_arm64_aligned_alloc_and_non_fatal_fault\n");
+}
 } // namespace
 
 int main() {
@@ -210,6 +285,7 @@ int main() {
     TestSvcThunkAndReentrancy();
     TestElfLoadRealLibs();
     TestArm32JitThumbCp15AndReentrancy();
+    TestArm64AlignedAllocAndNonFatalFault();
     std::printf("test_elf_cpu ALL PASSED\n");
     return 0;
 }

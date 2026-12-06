@@ -77,6 +77,34 @@ struct KeyBindings {
     SDL_Keycode select_btn = SDLK_TAB;
 };
 
+enum class PadInput : int {
+    None = -1,
+    A = 0,
+    B,
+    X,
+    Y,
+    LB,
+    RB,
+    LT,
+    RT,
+    L3,
+    R3,
+    Start,
+    Back,
+};
+
+struct PadBindings {
+    PadInput throttle = PadInput::RT;
+    PadInput throttle_alt = PadInput::A;
+    PadInput brake = PadInput::LT;
+    PadInput brake_alt = PadInput::X;
+    PadInput camera = PadInput::Y;
+    PadInput camera_alt = PadInput::LB;
+    PadInput rear_view = PadInput::B;
+    PadInput rear_view_alt = PadInput::RB;
+    PadInput pause = PadInput::Start;
+};
+
 enum class TouchSynthKind : uint8_t {
     Begin = 0,
     Move = 1,
@@ -116,6 +144,8 @@ public:
 
     void SetBindings(const KeyBindings& bindings) { keys_ = bindings; }
     const KeyBindings& Bindings() const { return keys_; }
+    void SetPadBindings(const PadBindings& bindings) { pad_keys_ = bindings; }
+    const PadBindings& GetPadBindings() const { return pad_keys_; }
     bool IsKeyBound(SDL_Keycode key) const;
 
     // Process SDL keyboard/controller events (call from SDL_PollEvent loop).
@@ -170,12 +200,21 @@ public:
     float EffectiveSteer() const;
     float KeyboardThrottle() const { return kb_throttle_; }
     float KeyboardBrake() const { return kb_brake_; }
-    size_t ConnectedGamepadCount() const { return pads_.size(); }
-    bool HasAnyControllerAnnounced() const { return !pads_.empty() || kb_announced_; }
+    bool IsPrecisionHeld() const { return key_precision_left_ || key_precision_right_; }
+    void CurrentTelemetry(float& out_steer, float& out_throttle, float& out_brake) const;
+    size_t ConnectedGamepadCount() const { return pads_.size() + wheels_.size(); }
+    size_t ConnectedWheelCount() const { return wheels_.size(); }
+    bool HasAnyControllerAnnounced() const { return !pads_.empty() || !wheels_.empty() || kb_announced_; }
     bool HasAnyKeyboardDriveInput() const;
     std::vector<std::string> ConnectedGamepadNames() const;
+    std::vector<std::string> ConnectedWheelNames() const;
 
     static std::string DetectControllerFamily(const std::string& name, SDL_GameControllerType type);
+    static bool IsWheelDeviceName(const std::string& name);
+    static float NormalizeWheelPedal(float raw, bool invert, float deadzone);
+    static void MapWheelCombinedPedal(float raw, bool invert, float deadzone,
+                                      float& out_throttle, float& out_brake);
+    static PadInput ParsePadInputName(const std::string& name);
     static float ApplyStickCurve(float v, float deadzone, float sensitivity);
     static RumbleSoundKind ClassifyAudioAsset(const std::string& path);
 
@@ -193,6 +232,24 @@ private:
         uint16_t sent_low = 0;
         uint16_t sent_high = 0;
         double last_rumble_send = -10.0;
+        std::array<float, static_cast<size_t>(Rr3Axis::Count)> axes{};
+        std::array<float, static_cast<size_t>(Rr3Axis::Count)> prev_axes{};
+        std::array<bool, static_cast<size_t>(Rr3Button::Count)> buttons{};
+        std::array<bool, static_cast<size_t>(Rr3Button::Count)> prev_buttons{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> raw_buttons{};
+        float raw_lt = 0.0f;
+        float raw_rt = 0.0f;
+    };
+
+    struct WheelState {
+        SDL_Joystick* joy = nullptr;
+        SDL_JoystickID instance_id = -1;
+        int32_t device_id = 0;
+        std::string name;
+        std::string guid;
+        bool announced = false;
+        std::vector<float> raw_axes;
+        std::vector<bool> axis_seen;
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> axes{};
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> prev_axes{};
         std::array<bool, static_cast<size_t>(Rr3Button::Count)> buttons{};
@@ -229,8 +286,13 @@ private:
         float total = 0.0f;
     };
 
+    bool ShouldOpenAsWheel(int joystick_index) const;
     void OpenGamepad(int joystick_index);
     void CloseGamepad(SDL_JoystickID instance_id);
+    void OpenWheel(int joystick_index);
+    void CloseWheel(SDL_JoystickID instance_id);
+    void ApplyPadBindings(PadState& p) const;
+    void ApplyWheelAxes(WheelState& w) const;
     void UpdateGamepadRumble(float dt);
     void StopAllPadRumble();
     void FireOneShotLocked(RumbleSoundKind kind, float volume);
@@ -238,6 +300,7 @@ private:
 
     PcConfig cfg_{};
     KeyBindings keys_{};
+    PadBindings pad_keys_{};
     bool initialized_ = false;
     bool kb_announced_ = false;
     int32_t next_pad_dev_id_ = 2000;
@@ -257,6 +320,8 @@ private:
     bool key_rear_view_alt_ = false;
     bool key_pause_pri_ = false;
     bool key_pause_alt_ = false;
+    bool key_precision_left_ = false;
+    bool key_precision_right_ = false;
     float kb_steer_ = 0.0f;
     float kb_throttle_ = 0.0f;
     float kb_brake_ = 0.0f;
@@ -284,4 +349,5 @@ private:
     std::vector<int32_t> pending_disconnects_;
 
     std::unordered_map<SDL_JoystickID, PadState> pads_;
+    std::unordered_map<SDL_JoystickID, WheelState> wheels_;
 };

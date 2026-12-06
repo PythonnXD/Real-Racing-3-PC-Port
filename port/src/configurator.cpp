@@ -238,6 +238,30 @@ constexpr AnisoChoice kAnisoChoices[] = {
     {L"16x", 16},
 };
 
+struct ScalingFilterChoice {
+    const wchar_t* label;
+    ScalingFilter filter;
+};
+constexpr ScalingFilterChoice kScaleFilterChoices[] = {
+    {L"Bilinear", ScalingFilter::Bilinear},
+    {L"Bicubic",  ScalingFilter::Bicubic},
+    {L"Lanczos",  ScalingFilter::Lanczos},
+    {L"FSR 1.0",  ScalingFilter::Fsr},
+    {L"Nearest",  ScalingFilter::Nearest},
+};
+
+struct TextureUpscaleChoice {
+    const wchar_t* label;
+    TextureUpscaleMode mode;
+};
+constexpr TextureUpscaleChoice kTexUpscaleChoices[] = {
+    {L"Off",        TextureUpscaleMode::Off},
+    {L"Sharpen 1x", TextureUpscaleMode::Sharpen},
+    {L"2x Crisp",   TextureUpscaleMode::Crisp2x},
+    {L"2x Smooth",  TextureUpscaleMode::Smooth2x},
+    {L"2x xBR",     TextureUpscaleMode::Xbr2x},
+};
+
 struct KeyActionRow {
     const wchar_t* label;
     std::string PcConfig::* primary;
@@ -253,6 +277,56 @@ const KeyActionRow kKeyActions[] = {
     {L"Pause",       &PcConfig::key_pause,     &PcConfig::key_pause_2},
 };
 
+struct PadBindSlot {
+    const wchar_t* label;
+    std::string PcConfig::* field;
+};
+const PadBindSlot kPadSlots[] = {
+    {L"Throttle",    &PcConfig::pad_throttle},
+    {L"Throttle 2",  &PcConfig::pad_throttle_2},
+    {L"Brake",       &PcConfig::pad_brake},
+    {L"Brake 2",     &PcConfig::pad_brake_2},
+    {L"Camera",      &PcConfig::pad_camera},
+    {L"Camera 2",    &PcConfig::pad_camera_2},
+    {L"Look back",   &PcConfig::pad_rear_view},
+    {L"Look back 2", &PcConfig::pad_rear_view_2},
+    {L"Pause",       &PcConfig::pad_pause},
+};
+
+struct PadButtonChoice {
+    const char* token;
+    const wchar_t* label;
+};
+constexpr PadButtonChoice kPadButtonChoices[] = {
+    {"RT",    L"RT / R2"},
+    {"LT",    L"LT / L2"},
+    {"A",     L"A / Cross"},
+    {"B",     L"B / Circle"},
+    {"X",     L"X / Square"},
+    {"Y",     L"Y / Triangle"},
+    {"LB",    L"LB / L1"},
+    {"RB",    L"RB / R1"},
+    {"L3",    L"L3"},
+    {"R3",    L"R3"},
+    {"Start", L"Menu / Options"},
+    {"Back",  L"View / Share"},
+    {"",      L"Off"},
+};
+
+int FindPadChoiceIndex(const std::string& token) {
+    std::string low = token;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "none" || low == "off") low.clear();
+    for (int i = 0; i < static_cast<int>(std::size(kPadButtonChoices)); ++i) {
+        std::string ct = kPadButtonChoices[i].token;
+        std::transform(ct.begin(), ct.end(), ct.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ct == low) return i;
+    }
+    return static_cast<int>(std::size(kPadButtonChoices)) - 1;
+}
+
 enum class HitKind {
     None,
     Nav,
@@ -263,13 +337,30 @@ enum class HitKind {
     DropScale,
     DropAniso,
     DropVersion,
+    DropPadBind,
+    DropWheelAxis,
     ToggleVsync,
     ToggleMenuFps,
+    ToggleFpsOverlay,
     ToggleWinterTheme,
+    ToggleExtDraw,
+    GraphicsSubTab,
+    MsaaSeg,
+    AaModeSeg,
+    DropScaleFilter,
+    DropTexUpscale,
+    SliderSharpen,
+    SliderGamma,
+    SliderContrast,
+    SliderVibrance,
+    TonemapModeSeg,
+    BtnResetPostFx,
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
     ControlsSubTab,
+    ToggleSmoothPedals,
+    ToggleInputTelemetry,
     ToggleMouseScroll,
     ToggleMouseSteer,
     SliderMouseSens,
@@ -277,6 +368,12 @@ enum class HitKind {
     SliderGamepadSens,
     ToggleRumble,
     SliderRumbleStrength,
+    ToggleWheelEnabled,
+    ToggleWheelInvert,
+    ToggleWheelCombined,
+    SliderWheelDeadzone,
+    SliderWheelLinearity,
+    SliderCameraFov,
     KeyBind,
     BtnResetKeys,
     BtnNewVersion,
@@ -287,7 +384,9 @@ enum class HitKind {
     BtnBrowseData,
     BtnImportSave,
     BtnExportSave,
+    BtnRestoreBackup,
     BtnOpenSaveDir,
+    BtnOpenScreenshotsDir,
     ToggleAutoUpdate,
     BtnCheckUpdate,
     BtnOpenUpdate,
@@ -501,24 +600,39 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
 std::string VkToSdlKeyName(WPARAM vk, LPARAM lparam) {
     if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
     if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return "Keypad " + std::to_string(vk - VK_NUMPAD0);
+    }
     switch (vk) {
-        case VK_SPACE:   return "Space";
-        case VK_RETURN:  return "Return";
-        case VK_ESCAPE:  return "Escape";
-        case VK_TAB:     return "Tab";
-        case VK_BACK:    return "Backspace";
-        case VK_DELETE:  return "Delete";
-        case VK_UP:      return "Up";
-        case VK_DOWN:    return "Down";
-        case VK_LEFT:    return "Left";
-        case VK_RIGHT:   return "Right";
-        case VK_SHIFT:   return ((MapVirtualKeyW((lparam >> 16) & 0xFF, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT) ? "Right Shift" : "Left Shift");
-        case VK_CONTROL: return ((lparam & (1 << 24)) ? "Right Ctrl" : "Left Ctrl");
-        case VK_MENU:    return ((lparam & (1 << 24)) ? "Right Alt" : "Left Alt");
+        case VK_SPACE:    return "Space";
+        case VK_RETURN:   return (lparam & (1 << 24)) ? "Keypad Enter" : "Return";
+        case VK_ESCAPE:   return "Escape";
+        case VK_TAB:      return "Tab";
+        case VK_BACK:     return "Backspace";
+        case VK_DELETE:   return "Delete";
+        case VK_INSERT:   return "Insert";
+        case VK_HOME:     return "Home";
+        case VK_END:      return "End";
+        case VK_PRIOR:    return "PageUp";
+        case VK_NEXT:     return "PageDown";
+        case VK_CAPITAL:  return "CapsLock";
+        case VK_MULTIPLY: return "Keypad *";
+        case VK_ADD:      return "Keypad +";
+        case VK_SUBTRACT: return "Keypad -";
+        case VK_DECIMAL:  return "Keypad .";
+        case VK_DIVIDE:   return "Keypad /";
+        case VK_UP:       return "Up";
+        case VK_DOWN:     return "Down";
+        case VK_LEFT:     return "Left";
+        case VK_RIGHT:    return "Right";
+        case VK_SHIFT:    return ((MapVirtualKeyW((lparam >> 16) & 0xFF, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT) ? "Right Shift" : "Left Shift");
+        case VK_CONTROL:  return ((lparam & (1 << 24)) ? "Right Ctrl" : "Left Ctrl");
+        case VK_MENU:     return ((lparam & (1 << 24)) ? "Right Alt" : "Left Alt");
         case VK_OEM_COMMA:  return ",";
         case VK_OEM_PERIOD: return ".";
         case VK_OEM_MINUS:  return "-";
         case VK_OEM_PLUS:   return "=";
+        case VK_OEM_3:      return "`";
         case VK_OEM_4:      return "[";
         case VK_OEM_6:      return "]";
         case VK_OEM_1:      return ";";
@@ -582,6 +696,38 @@ bool PickSaveFilesDialog(HWND owner, const wchar_t* title, const wchar_t* filter
 
 bool SaveFileDialog(HWND owner, const wchar_t* title, const wchar_t* filter,
                     const wchar_t* default_name, std::filesystem::path& out_path) {
+    IFileSaveDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        if (title) dlg->SetTitle(title);
+        static const COMDLG_FILTERSPEC kSaveFilters[] = {
+            {L"RR3 Save File (*.dat)", L"*.dat"},
+            {L"Full Save Backup (*.zip)", L"*.zip"},
+        };
+        dlg->SetFileTypes(2, kSaveFilters);
+        dlg->SetFileTypeIndex(1);
+        dlg->SetDefaultExtension(L"dat");
+        if (default_name) dlg->SetFileName(default_name);
+        bool ok = false;
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out_path = path;
+                    CoTaskMemFree(path);
+                    ok = true;
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return ok;
+    }
+
     wchar_t buf[32768]{};
     if (default_name) wcscpy_s(buf, default_name);
     OPENFILENAMEW ofn{};
@@ -594,8 +740,10 @@ bool SaveFileDialog(HWND owner, const wchar_t* title, const wchar_t* filter,
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return false;
     out_path = buf;
-    if (!out_path.has_extension()) {
-        out_path += (ofn.nFilterIndex == 2) ? L".zip" : L".dat";
+    if (ofn.nFilterIndex == 2 && _wcsicmp(out_path.extension().c_str(), L".zip") != 0) {
+        out_path.replace_extension(L".zip");
+    } else if (!out_path.has_extension()) {
+        out_path += L".dat";
     }
     return true;
 }
@@ -709,50 +857,52 @@ struct PopupState {
                 HBITMAP mbm = CreateCompatibleBitmap(hdc, cw, ch);
                 HGDIOBJ old = SelectObject(mdc, mbm);
 
-                Gdiplus::Graphics g(mdc);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+                {
+                    Gdiplus::Graphics g(mdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::SolidBrush br_bg(ToGdip(st->pal.popup_bg));
-                g.FillRectangle(&br_bg, 0, 0, cw, ch);
-                Gdiplus::Pen pen_bd(ToGdip(st->pal.border_col, st->pal.alt ? 150 : 36), 1.0f);
-                g.DrawRectangle(&pen_bd, 0.5f, 0.5f, static_cast<float>(cw) - 1.0f, static_cast<float>(ch) - 1.0f);
+                    Gdiplus::SolidBrush br_bg(ToGdip(st->pal.popup_bg));
+                    g.FillRectangle(&br_bg, 0, 0, cw, ch);
+                    Gdiplus::Pen pen_bd(ToGdip(st->pal.border_col, st->pal.alt ? 150 : 36), 1.0f);
+                    g.DrawRectangle(&pen_bd, 0.5f, 0.5f, static_cast<float>(cw) - 1.0f, static_cast<float>(ch) - 1.0f);
 
-                Gdiplus::FontFamily ff(L"Segoe UI");
-                Gdiplus::Font font(&ff, st->Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                Gdiplus::StringFormat sf;
-                sf.SetAlignment(Gdiplus::StringAlignmentNear);
-                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    Gdiplus::FontFamily ff(L"Segoe UI");
+                    Gdiplus::Font font(&ff, st->Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::StringFormat sf;
+                    sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-                int pad = st->S(4);
-                int row_h = st->S(30);
-                for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
-                    int y = pad + i * row_h;
-                    if (i == st->hovered) {
-                        Gdiplus::SolidBrush br_h(ToGdip(st->pal.popup_hov));
-                        FillRoundRect(g, static_cast<float>(pad), static_cast<float>(y),
-                                      static_cast<float>(cw - pad * 2), static_cast<float>(row_h),
-                                      st->Sf(6.0f), br_h);
+                    int pad = st->S(4);
+                    int row_h = st->S(30);
+                    for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
+                        int y = pad + i * row_h;
+                        if (i == st->hovered) {
+                            Gdiplus::SolidBrush br_h(ToGdip(st->pal.popup_hov));
+                            FillRoundRect(g, static_cast<float>(pad), static_cast<float>(y),
+                                          static_cast<float>(cw - pad * 2), static_cast<float>(row_h),
+                                          st->Sf(6.0f), br_h);
+                        }
+                        if (i == st->selected) {
+                            COLORREF ck_col = (st->pal.alt && i == st->hovered) ? RGB(255, 255, 255) : st->pal.accent;
+                            Gdiplus::Pen ck(ToGdip(ck_col), 1.7f * st->dpi / 96.0f);
+                            ck.SetStartCap(Gdiplus::LineCapRound);
+                            ck.SetEndCap(Gdiplus::LineCapRound);
+                            ck.SetLineJoin(Gdiplus::LineJoinRound);
+                            float x0 = static_cast<float>(pad + st->S(10));
+                            float y0 = static_cast<float>(y + row_h / 2);
+                            float sc = static_cast<float>(st->dpi) / 96.0f;
+                            g.DrawLine(&ck, x0, y0, x0 + 3.0f * sc, y0 + 3.0f * sc);
+                            g.DrawLine(&ck, x0 + 3.0f * sc, y0 + 3.0f * sc, x0 + 8.5f * sc, y0 - 3.5f * sc);
+                        }
+                        COLORREF row_fg = (st->pal.alt && i == st->hovered)
+                                              ? RGB(255, 255, 255)
+                                              : (i == st->selected ? st->pal.popup_fg : st->pal.secondary);
+                        Gdiplus::SolidBrush br_t(ToGdip(row_fg));
+                        Gdiplus::RectF tr(static_cast<float>(pad + st->S(26)), static_cast<float>(y),
+                                          static_cast<float>(cw - pad * 2 - st->S(32)), static_cast<float>(row_h));
+                        g.DrawString(st->items[i].c_str(), -1, &font, tr, &sf, &br_t);
                     }
-                    if (i == st->selected) {
-                        COLORREF ck_col = (st->pal.alt && i == st->hovered) ? RGB(255, 255, 255) : st->pal.accent;
-                        Gdiplus::Pen ck(ToGdip(ck_col), 1.7f * st->dpi / 96.0f);
-                        ck.SetStartCap(Gdiplus::LineCapRound);
-                        ck.SetEndCap(Gdiplus::LineCapRound);
-                        ck.SetLineJoin(Gdiplus::LineJoinRound);
-                        float x0 = static_cast<float>(pad + st->S(10));
-                        float y0 = static_cast<float>(y + row_h / 2);
-                        float sc = static_cast<float>(st->dpi) / 96.0f;
-                        g.DrawLine(&ck, x0, y0, x0 + 3.0f * sc, y0 + 3.0f * sc);
-                        g.DrawLine(&ck, x0 + 3.0f * sc, y0 + 3.0f * sc, x0 + 8.5f * sc, y0 - 3.5f * sc);
-                    }
-                    COLORREF row_fg = (st->pal.alt && i == st->hovered)
-                                          ? RGB(255, 255, 255)
-                                          : (i == st->selected ? st->pal.popup_fg : st->pal.secondary);
-                    Gdiplus::SolidBrush br_t(ToGdip(row_fg));
-                    Gdiplus::RectF tr(static_cast<float>(pad + st->S(26)), static_cast<float>(y),
-                                      static_cast<float>(cw - pad * 2 - st->S(32)), static_cast<float>(row_h));
-                    g.DrawString(st->items[i].c_str(), -1, &font, tr, &sf, &br_t);
                 }
 
                 BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
@@ -763,9 +913,16 @@ struct PopupState {
                 return 0;
             }
             case WM_MOUSEMOVE: {
+                int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
-                int idx = (my - st->S(4)) / st->S(30);
-                if (idx < 0 || idx >= static_cast<int>(st->items.size())) idx = -1;
+                RECT rc{};
+                GetClientRect(h, &rc);
+                POINT pt{mx, my};
+                int idx = -1;
+                if (PtInRect(&rc, pt) && my >= st->S(4)) {
+                    idx = (my - st->S(4)) / st->S(30);
+                    if (idx < 0 || idx >= static_cast<int>(st->items.size())) idx = -1;
+                }
                 if (idx != st->hovered) {
                     st->hovered = idx;
                     InvalidateRect(h, nullptr, FALSE);
@@ -864,13 +1021,19 @@ int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client
     SetCapture(popup);
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (GetCapture() == popup) ReleaseCapture();
     DestroyWindow(popup);
-    return st.chosen;
+    return IsWindow(owner) ? st.chosen : -1;
 }
 
 // Modal GDI+ dialog for creating a named version folder under versions/<name>/
@@ -957,94 +1120,96 @@ struct NewVersionPopupState {
         HGDIOBJ old = SelectObject(mdc, mbm);
         zones.clear();
 
-        Gdiplus::Graphics g(mdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
-        g.FillRectangle(&br_bg, 0, 0, cw, ch);
-
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::FontFamily ff_mono(L"Consolas");
-        Gdiplus::Font f_title(&ff, Sf(17.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-        Gdiplus::SolidBrush br_txt(ToGdip(pal.text));
-        Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
-        Gdiplus::SolidBrush br_err(ToGdip(pal.alt ? kAltCrimson : kColRed));
-        Gdiplus::StringFormat sf_left;
-        sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-        Gdiplus::StringFormat sf_wrap;
-        sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-        Gdiplus::StringFormat sf_center;
-        sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        g.DrawString(L"New version", -1, &f_title,
-                     Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
-        g.DrawString(L"Makes a folder in versions/ so this build keeps its own saves and game files.",
-                     -1, &f_sub,
-                     Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
-
-        // Input box shell (y=80..112)
         {
-            Gdiplus::SolidBrush br_in(ToGdip(pal.raised));
-            Gdiplus::Pen bd_in(ToGdip(pal.accent, 220), 1.0f);
-            FillRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), br_in);
-            DrawRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), bd_in);
-        }
+            Gdiplus::Graphics g(mdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        // Folder preview or validation error (y=118..136)
-        if (!error_text.empty()) {
-            g.DrawString(error_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_err);
-        } else {
-            std::string cur = ReadInput();
-            bool has_alnum = false;
-            for (unsigned char c : cur) {
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                    has_alnum = true;
-                    break;
+            Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
+            g.FillRectangle(&br_bg, 0, 0, cw, ch);
+
+            Gdiplus::FontFamily ff(L"Segoe UI");
+            Gdiplus::FontFamily ff_mono(L"Consolas");
+            Gdiplus::Font f_title(&ff, Sf(17.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+            Gdiplus::SolidBrush br_txt(ToGdip(pal.text));
+            Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
+            Gdiplus::SolidBrush br_err(ToGdip(pal.alt ? kAltCrimson : kColRed));
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            Gdiplus::StringFormat sf_wrap;
+            sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+            g.DrawString(L"New version", -1, &f_title,
+                         Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
+            g.DrawString(L"Makes a folder in versions/ so this build keeps its own saves and game files.",
+                         -1, &f_sub,
+                         Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
+
+            // Input box shell (y=80..112)
+            {
+                Gdiplus::SolidBrush br_in(ToGdip(pal.raised));
+                Gdiplus::Pen bd_in(ToGdip(pal.accent, 220), 1.0f);
+                FillRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), br_in);
+                DrawRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), bd_in);
+            }
+
+            // Folder preview or validation error (y=118..136)
+            if (!error_text.empty()) {
+                g.DrawString(error_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_err);
+            } else {
+                std::string cur = ReadInput();
+                bool has_alnum = false;
+                for (unsigned char c : cur) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                        has_alnum = true;
+                        break;
+                    }
                 }
+                std::wstring prev = has_alnum
+                                        ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
+                                        : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
+                g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
+                             Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
             }
-            std::wstring prev = has_alnum
-                                    ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
-                                    : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
-            g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
-                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
-        }
 
-        // Buttons (y=144..176)
-        auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
-            zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
-            bool hov = (hovered == b);
-            bool prs = (pressed == b);
-            COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
-                                  : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised));
-            COLORREF fg = primary ? pal.primary_fg : pal.ctrl_text;
-            Gdiplus::SolidBrush br(ToGdip(bg));
-            FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                          Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
-            if (!primary) {
-                Gdiplus::Pen bd(ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha), 1.0f);
-                DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
-            }
-            Gdiplus::SolidBrush tb(ToGdip(fg));
-            g.DrawString(txt, -1, primary ? &f_semi : &f_body,
-                         Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                                        Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
-                         &sf_center, &tb);
-        };
-        draw_btn(184, 144, 82, 32, L"Cancel", Btn::Cancel, false);
-        draw_btn(274, 144, 86, 32, L"Create", Btn::Create, true);
+            // Buttons (y=144..176)
+            auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
+                zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
+                bool hov = (hovered == b);
+                bool prs = (pressed == b);
+                COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
+                                      : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised));
+                COLORREF fg = primary ? pal.primary_fg : pal.ctrl_text;
+                Gdiplus::SolidBrush br(ToGdip(bg));
+                FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
+                if (!primary) {
+                    Gdiplus::Pen bd(ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha), 1.0f);
+                    DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                  Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+                }
+                Gdiplus::SolidBrush tb(ToGdip(fg));
+                g.DrawString(txt, -1, primary ? &f_semi : &f_body,
+                             Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                            Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
+                             &sf_center, &tb);
+            };
+            draw_btn(184, 144, 82, 32, L"Cancel", Btn::Cancel, false);
+            draw_btn(274, 144, 86, 32, L"Create", Btn::Create, true);
+        }
 
         BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
         SelectObject(mdc, old);
@@ -1200,7 +1365,13 @@ bool ShowNewVersionPopup(HWND owner, HINSTANCE hinst, UINT dpi, const ThemePalet
     if (st.ed_name) SetFocus(st.ed_name);
 
     MSG msg{};
-    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.closed) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_RETURN) {
                 st.TryAccept();
@@ -1249,6 +1420,7 @@ struct UpdatePopupState {
     bool closed = false;
 
     std::atomic<bool> cancel_flag{false};
+    std::atomic<bool> helper_launched{false};
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::thread worker;
 
@@ -1324,8 +1496,10 @@ struct UpdatePopupState {
                     }
                 },
                 &cancel_flag, err);
-            if (!ok) {
-                post_done(false, Utf8ToWide(err));
+            if (!ok || cancel_flag.load(std::memory_order_acquire)) {
+                std::error_code ec;
+                std::filesystem::remove(zip_path, ec);
+                post_done(false, Utf8ToWide(ok ? "Update cancelled." : err));
                 return;
             }
 
@@ -1333,7 +1507,16 @@ struct UpdatePopupState {
             if (!ExtractUpdateZipToStaging(zip_path, staging_dir, install_dir, err)) {
                 std::error_code ec;
                 std::filesystem::remove(zip_path, ec);
+                std::filesystem::remove_all(staging_dir, ec);
                 post_done(false, Utf8ToWide(err));
+                return;
+            }
+
+            if (cancel_flag.load(std::memory_order_acquire)) {
+                std::error_code ec;
+                std::filesystem::remove(zip_path, ec);
+                std::filesystem::remove_all(staging_dir, ec);
+                post_done(false, L"Update cancelled.");
                 return;
             }
 
@@ -1342,6 +1525,7 @@ struct UpdatePopupState {
                 post_done(false, Utf8ToWide(err));
                 return;
             }
+            helper_launched.store(true, std::memory_order_release);
             post_done(true, L"Installing update...");
         });
     }
@@ -1366,119 +1550,121 @@ struct UpdatePopupState {
         HGDIOBJ old = SelectObject(mdc, mbm);
         zones.clear();
 
-        Gdiplus::Graphics g(mdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        Gdiplus::SolidBrush br_bg(ToGdip(kColBg));
-        g.FillRectangle(&br_bg, 0, 0, cw, ch);
-
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::FontFamily ff_mono(L"Consolas");
-        Gdiplus::Font f_title(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
-        Gdiplus::SolidBrush br_txt(ToGdip(kColText));
-        Gdiplus::SolidBrush br_sec(ToGdip(kColSecondary));
-        Gdiplus::SolidBrush br_mut(ToGdip(kColMuted));
-        Gdiplus::StringFormat sf_left;
-        sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
-        sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::StringFormat sf_center;
-        sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        // Header + Version Pill
-        g.DrawString(L"Update available", -1, &f_title,
-                     Gdiplus::RectF(Sf(22.0f), Sf(16.0f), Sf(240.0f), Sf(28.0f)), &sf_left, &br_txt);
-
-        std::wstring pill_txt = L"v" + Utf8ToWide(rel.current_version) + L"  ->  v" + Utf8ToWide(rel.latest_version);
         {
-            float px = Sf(290.0f), py = Sf(18.0f), pw = Sf(148.0f), ph = Sf(24.0f);
-            Gdiplus::SolidBrush pbg(Gdiplus::Color(44, 47, 129, 247));
-            Gdiplus::Pen pbd(Gdiplus::Color(110, 47, 129, 247), 1.0f);
-            FillRoundRect(g, px, py, pw, ph, Sf(12.0f), pbg);
-            DrawRoundRect(g, px, py, pw, ph, Sf(12.0f), pbd);
-            Gdiplus::SolidBrush ptxt(ToGdip(RGB(130, 184, 255)));
-            g.DrawString(pill_txt.c_str(), -1, &f_mono, Gdiplus::RectF(px, py, pw, ph), &sf_center, &ptxt);
-        }
+            Gdiplus::Graphics g(mdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        std::wstring sub = Utf8ToWide(rel.release_name);
-        if (rel.asset_size > 0) sub += L"  ·  " + FormatBytes(rel.asset_size);
-        g.DrawString(sub.c_str(), -1, &f_sub,
-                     Gdiplus::RectF(Sf(22.0f), Sf(46.0f), Sf(416.0f), Sf(20.0f)), &sf_left, &br_sec);
+            Gdiplus::SolidBrush br_bg(ToGdip(kColBg));
+            g.FillRectangle(&br_bg, 0, 0, cw, ch);
 
-        // Release notes card (y=76..252)
-        {
-            Gdiplus::SolidBrush cbg(ToGdip(kColCard));
-            Gdiplus::Pen cbd(Gdiplus::Color(22, 255, 255, 255), 1.0f);
-            FillRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbg);
-            DrawRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbd);
+            Gdiplus::FontFamily ff(L"Segoe UI");
+            Gdiplus::FontFamily ff_mono(L"Consolas");
+            Gdiplus::Font f_title(&ff, Sf(18.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-            std::wstring notes = rel.release_notes.empty()
-                                     ? L"A new update is ready to install.\nYour saves, settings, and Android files won't be touched."
-                                     : Utf8ToWide(rel.release_notes);
-            Gdiplus::StringFormat sf_wrap;
-            sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
-            sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            sf_wrap.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
-            sf_wrap.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
-            g.DrawString(notes.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(36.0f), Sf(88.0f), Sf(388.0f), Sf(150.0f)), &sf_wrap, &br_sec);
-        }
+            Gdiplus::SolidBrush br_txt(ToGdip(kColText));
+            Gdiplus::SolidBrush br_sec(ToGdip(kColSecondary));
+            Gdiplus::SolidBrush br_mut(ToGdip(kColMuted));
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-        // Progress / Status row (y=262..294)
-        if (phase == Phase::Downloading || phase == Phase::Extracting) {
-            g.DrawString(status_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(260.0f), Sf(416.0f), Sf(18.0f)), &sf_left, &br_txt);
-            Gdiplus::SolidBrush trk(ToGdip(kColRaised));
-            FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f), Sf(6.0f), Sf(3.0f), trk);
-            float frac = (phase == Phase::Extracting) ? 1.0f : std::clamp(progress_pct / 100.0f, 0.04f, 1.0f);
-            Gdiplus::SolidBrush fill(ToGdip(phase == Phase::Extracting ? kColGreen : kColAccent));
-            FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f * frac), Sf(6.0f), Sf(3.0f), fill);
-        } else if (phase == Phase::Error) {
-            Gdiplus::SolidBrush br_err(ToGdip(kColRed));
-            g.DrawString(status_text.c_str(), -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(416.0f), Sf(24.0f)), &sf_left, &br_err);
-        } else if (!rel.html_url.empty()) {
-            zones.push_back({{S(22), S(264), S(220), S(288)}, Btn::ReleaseLink});
-            Gdiplus::SolidBrush br_lnk(ToGdip(hovered == Btn::ReleaseLink ? kColAccentHov : kColAccent));
-            g.DrawString(L"Open release on GitHub", -1, &f_sub,
-                         Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(220.0f), Sf(24.0f)), &sf_left, &br_lnk);
-        }
+            // Header + Version Pill
+            g.DrawString(L"Update available", -1, &f_title,
+                         Gdiplus::RectF(Sf(22.0f), Sf(16.0f), Sf(240.0f), Sf(28.0f)), &sf_left, &br_txt);
 
-        // Bottom action buttons (y=304..338)
-        auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
-            zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
-            bool hov = (hovered == b);
-            bool prs = (pressed == b);
-            COLORREF bg = primary ? (prs ? RGB(214, 214, 218) : (hov ? RGB(252, 252, 253) : RGB(237, 237, 239)))
-                                  : (prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised));
-            COLORREF fg = primary ? RGB(17, 17, 19) : kColText;
-            Gdiplus::SolidBrush br(ToGdip(bg));
-            FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                          Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
-            if (!primary) {
-                Gdiplus::Pen bd(Gdiplus::Color(hov ? 38 : 22, 255, 255, 255), 1.0f);
-                DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+            std::wstring pill_txt = L"v" + Utf8ToWide(rel.current_version) + L"  ->  v" + Utf8ToWide(rel.latest_version);
+            {
+                float px = Sf(290.0f), py = Sf(18.0f), pw = Sf(148.0f), ph = Sf(24.0f);
+                Gdiplus::SolidBrush pbg(Gdiplus::Color(44, 47, 129, 247));
+                Gdiplus::Pen pbd(Gdiplus::Color(110, 47, 129, 247), 1.0f);
+                FillRoundRect(g, px, py, pw, ph, Sf(12.0f), pbg);
+                DrawRoundRect(g, px, py, pw, ph, Sf(12.0f), pbd);
+                Gdiplus::SolidBrush ptxt(ToGdip(RGB(130, 184, 255)));
+                g.DrawString(pill_txt.c_str(), -1, &f_mono, Gdiplus::RectF(px, py, pw, ph), &sf_center, &ptxt);
             }
-            Gdiplus::SolidBrush tb(ToGdip(fg));
-            g.DrawString(txt, -1, primary ? &f_semi : &f_body,
-                         Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
-                                        Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
-                         &sf_center, &tb);
-        };
 
-        if (phase == Phase::Downloading || phase == Phase::Extracting) {
-            draw_btn(342, 304, 96, 34, L"Cancel", Btn::Cancel, false);
-        } else {
-            draw_btn(22, 304, 106, 34, L"Skip version", Btn::Skip, false);
-            draw_btn(232, 304, 78, 34, L"Later", Btn::Later, false);
-            draw_btn(318, 304, 120, 34, phase == Phase::Error ? L"Retry" : L"Update now", Btn::UpdateNow, true);
+            std::wstring sub = Utf8ToWide(rel.release_name);
+            if (rel.asset_size > 0) sub += L"  ·  " + FormatBytes(rel.asset_size);
+            g.DrawString(sub.c_str(), -1, &f_sub,
+                         Gdiplus::RectF(Sf(22.0f), Sf(46.0f), Sf(416.0f), Sf(20.0f)), &sf_left, &br_sec);
+
+            // Release notes card (y=76..252)
+            {
+                Gdiplus::SolidBrush cbg(ToGdip(kColCard));
+                Gdiplus::Pen cbd(Gdiplus::Color(22, 255, 255, 255), 1.0f);
+                FillRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbg);
+                DrawRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbd);
+
+                std::wstring notes = rel.release_notes.empty()
+                                         ? L"A new update is ready to install.\nYour saves, settings, and Android files won't be touched."
+                                         : Utf8ToWide(rel.release_notes);
+                Gdiplus::StringFormat sf_wrap;
+                sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
+                sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
+                sf_wrap.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+                sf_wrap.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
+                g.DrawString(notes.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(36.0f), Sf(88.0f), Sf(388.0f), Sf(150.0f)), &sf_wrap, &br_sec);
+            }
+
+            // Progress / Status row (y=262..294)
+            if (phase == Phase::Downloading || phase == Phase::Extracting) {
+                g.DrawString(status_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(260.0f), Sf(416.0f), Sf(18.0f)), &sf_left, &br_txt);
+                Gdiplus::SolidBrush trk(ToGdip(kColRaised));
+                FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f), Sf(6.0f), Sf(3.0f), trk);
+                float frac = (phase == Phase::Extracting) ? 1.0f : std::clamp(progress_pct / 100.0f, 0.04f, 1.0f);
+                Gdiplus::SolidBrush fill(ToGdip(phase == Phase::Extracting ? kColGreen : kColAccent));
+                FillRoundRect(g, Sf(22.0f), Sf(284.0f), Sf(416.0f * frac), Sf(6.0f), Sf(3.0f), fill);
+            } else if (phase == Phase::Error) {
+                Gdiplus::SolidBrush br_err(ToGdip(kColRed));
+                g.DrawString(status_text.c_str(), -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(416.0f), Sf(24.0f)), &sf_left, &br_err);
+            } else if (!rel.html_url.empty()) {
+                zones.push_back({{S(22), S(264), S(220), S(288)}, Btn::ReleaseLink});
+                Gdiplus::SolidBrush br_lnk(ToGdip(hovered == Btn::ReleaseLink ? kColAccentHov : kColAccent));
+                g.DrawString(L"Open release on GitHub", -1, &f_sub,
+                             Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(220.0f), Sf(24.0f)), &sf_left, &br_lnk);
+            }
+
+            // Bottom action buttons (y=304..338)
+            auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
+                zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
+                bool hov = (hovered == b);
+                bool prs = (pressed == b);
+                COLORREF bg = primary ? (prs ? RGB(214, 214, 218) : (hov ? RGB(252, 252, 253) : RGB(237, 237, 239)))
+                                      : (prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised));
+                COLORREF fg = primary ? RGB(17, 17, 19) : kColText;
+                Gdiplus::SolidBrush br(ToGdip(bg));
+                FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
+                if (!primary) {
+                    Gdiplus::Pen bd(Gdiplus::Color(hov ? 38 : 22, 255, 255, 255), 1.0f);
+                    DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                  Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+                }
+                Gdiplus::SolidBrush tb(ToGdip(fg));
+                g.DrawString(txt, -1, primary ? &f_semi : &f_body,
+                             Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                            Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
+                             &sf_center, &tb);
+            };
+
+            if (phase == Phase::Downloading || phase == Phase::Extracting) {
+                draw_btn(342, 304, 96, 34, L"Cancel", Btn::Cancel, false);
+            } else {
+                draw_btn(22, 304, 106, 34, L"Skip version", Btn::Skip, false);
+                draw_btn(232, 304, 78, 34, L"Later", Btn::Later, false);
+                draw_btn(318, 304, 120, 34, phase == Phase::Error ? L"Retry" : L"Update now", Btn::UpdateNow, true);
+            }
         }
 
         BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
@@ -1606,8 +1792,8 @@ struct UpdatePopupState {
                 }
                 return 0;
             case WM_CLOSE:
-                if (st->phase == Phase::Downloading) {
-                    st->cancel_flag.store(true, std::memory_order_relaxed);
+                if (st->phase == Phase::Downloading || st->phase == Phase::Extracting) {
+                    st->cancel_flag.store(true, std::memory_order_release);
                 }
                 st->closed = true;
                 return 0;
@@ -1662,14 +1848,23 @@ UpdatePopupResult ShowUpdatePopup(HWND owner, HINSTANCE hinst, UINT dpi,
     UpdateWindow(dlg);
 
     MSG msg{};
-    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.closed) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     st.alive->store(false, std::memory_order_release);
-    st.cancel_flag.store(true, std::memory_order_relaxed);
+    st.cancel_flag.store(true, std::memory_order_release);
     if (st.worker.joinable()) st.worker.join();
+    if (st.helper_launched.load(std::memory_order_acquire)) {
+        st.result = UpdatePopupResult::ApplyingUpdate;
+    }
     DestroyWindow(dlg);
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
@@ -1688,6 +1883,7 @@ public:
     GameDataStatus data_status;
 
     int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
+    int graphics_subtab = 0; // 0=Rendering, 1=Post-processing
     int controls_subtab = 0; // 0=Keyboard, 1=Mouse & Gamepad
     int res_idx = 0;
     int fps_idx = 0;
@@ -1718,14 +1914,25 @@ public:
     SpringState sp_quality;
     SpringState sp_vsync;
     SpringState sp_menu_fps;
+    SpringState sp_fps_overlay;
     SpringState sp_winter;
+    SpringState sp_ext_draw;
+    SpringState sp_gfx_subtab;
+    SpringState sp_msaa;
+    SpringState sp_aa_mode;
+    SpringState sp_tonemap;
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
     SpringState sp_ctrl_subtab;
+    SpringState sp_smooth_pedals;
+    SpringState sp_input_tel;
     SpringState sp_mouse_scroll;
     SpringState sp_mouse_steer;
     SpringState sp_rumble;
+    SpringState sp_wheel_enabled;
+    SpringState sp_wheel_invert;
+    SpringState sp_wheel_combined;
     SpringState sp_auto_update;
     SpringState sp_press;
     SpringState sp_mascot_bounce;
@@ -1976,7 +2183,13 @@ public:
                 RECT cur{};
                 GetWindowRect(hwnd, &cur);
                 RECT work{};
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(mon, &mi)) {
+                    work = mi.rcWork;
+                } else {
+                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                }
                 int nx = std::clamp<int>(cur.left, work.left, std::max<int>(work.left, work.right - nw));
                 int ny = std::clamp<int>(cur.top, work.top, std::max<int>(work.top, work.bottom - nh));
                 SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2005,14 +2218,31 @@ public:
         sp_quality.Snap(static_cast<float>(static_cast<int>(cfg.quality_preset)));
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
+        sp_fps_overlay.Snap(cfg.show_fps_overlay ? 1.0f : 0.0f);
         sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
+        sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
+        auto msaa_to_seg = [](int s) -> int {
+            if (s >= 8) return 3;
+            if (s >= 4) return 2;
+            if (s >= 2) return 1;
+            return 0;
+        };
+        sp_gfx_subtab.Snap(static_cast<float>(graphics_subtab));
+        sp_msaa.Snap(static_cast<float>(msaa_to_seg(cfg.msaa_samples)));
+        sp_aa_mode.Snap(static_cast<float>(static_cast<int>(cfg.aa_mode)));
+        sp_tonemap.Snap(static_cast<float>(static_cast<int>(cfg.tonemap)));
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
         sp_ctrl_subtab.Snap(static_cast<float>(controls_subtab));
+        sp_smooth_pedals.Snap(cfg.smooth_pedals ? 1.0f : 0.0f);
+        sp_input_tel.Snap(cfg.show_input_telemetry ? 1.0f : 0.0f);
         sp_mouse_scroll.Snap(cfg.mouse_wheel_scroll ? 1.0f : 0.0f);
         sp_mouse_steer.Snap(cfg.mouse_steering ? 1.0f : 0.0f);
         sp_rumble.Snap(cfg.gamepad_rumble ? 1.0f : 0.0f);
+        sp_wheel_enabled.Snap(cfg.wheel_enabled ? 1.0f : 0.0f);
+        sp_wheel_invert.Snap(cfg.wheel_invert_pedals ? 1.0f : 0.0f);
+        sp_wheel_combined.Snap(cfg.wheel_combined_pedals ? 1.0f : 0.0f);
         sp_auto_update.Snap(cfg.auto_install_updates ? 1.0f : 0.0f);
         sp_press.Snap(1.0f);
         sp_mascot_bounce.Snap(1.0f);
@@ -2031,14 +2261,25 @@ public:
         moving |= sp_quality.Step(dt, 0.22f);
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
+        moving |= sp_fps_overlay.Step(dt, 0.18f);
         moving |= sp_winter.Step(dt, 0.18f);
+        moving |= sp_ext_draw.Step(dt, 0.18f);
+        moving |= sp_gfx_subtab.Step(dt, 0.22f);
+        moving |= sp_msaa.Step(dt, 0.22f);
+        moving |= sp_aa_mode.Step(dt, 0.22f);
+        moving |= sp_tonemap.Step(dt, 0.22f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
         moving |= sp_ctrl_subtab.Step(dt, 0.22f);
+        moving |= sp_smooth_pedals.Step(dt, 0.18f);
+        moving |= sp_input_tel.Step(dt, 0.18f);
         moving |= sp_mouse_scroll.Step(dt, 0.18f);
         moving |= sp_mouse_steer.Step(dt, 0.18f);
         moving |= sp_rumble.Step(dt, 0.18f);
+        moving |= sp_wheel_enabled.Step(dt, 0.18f);
+        moving |= sp_wheel_invert.Step(dt, 0.18f);
+        moving |= sp_wheel_combined.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
         moving |= sp_mascot_bounce.Step(dt, 0.18f);
@@ -2151,11 +2392,13 @@ public:
             if (cfg.active_version.empty()) {
                 const auto leg_ud = base / "userdata";
                 const auto leg_meta = leg_ud / "profile.ini";
-                if (std::filesystem::is_directory(leg_ud, ec) && !std::filesystem::exists(leg_meta, ec)) {
+                if ((std::filesystem::is_directory(leg_ud, ec) ||
+                     std::filesystem::is_directory(base / "work_bins", ec)) &&
+                    !std::filesystem::exists(leg_meta, ec)) {
                     SaveVersionProfileMeta(base, "", cfg);
                 }
             } else {
-                const auto ver_meta = base / "versions" / cfg.active_version / "profile.ini";
+                const auto ver_meta = base / "versions" / Utf8ToPath(cfg.active_version) / "profile.ini";
                 if (std::filesystem::is_regular_file(ver_meta, ec)) {
                     LoadVersionProfileMeta(base, cfg.active_version, cfg);
                 }
@@ -2167,6 +2410,7 @@ public:
         PopulateEditsFromConfig();
         SnapSprings();
         UpdateTabVisibility();
+        DragAcceptFiles(hwnd, TRUE);
     }
 
     void RefreshVersionProfiles() {
@@ -2175,8 +2419,8 @@ public:
             VersionProfileInfo cur;
             cur.id = cfg.active_version;
             cur.display_name = cfg.active_version.empty() ? "Default" : cfg.active_version;
-            cur.userdata_dir = cfg.userdata_dir;
-            cur.work_bins_dir = cfg.work_bins_dir;
+            cur.userdata_dir = Utf8ToPath(cfg.userdata_dir);
+            cur.work_bins_dir = Utf8ToPath(cfg.work_bins_dir);
             cur.is_legacy = cfg.active_version.empty();
             version_profiles.push_back(std::move(cur));
         }
@@ -2192,9 +2436,9 @@ public:
             VersionProfileInfo cur;
             cur.id = cfg.active_version;
             cur.display_name = cfg.active_version;
-            cur.root_dir = GetPortBaseDir() / "versions" / cfg.active_version;
-            cur.userdata_dir = cfg.userdata_dir;
-            cur.work_bins_dir = cfg.work_bins_dir;
+            cur.root_dir = GetPortBaseDir() / "versions" / Utf8ToPath(cfg.active_version);
+            cur.userdata_dir = Utf8ToPath(cfg.userdata_dir);
+            cur.work_bins_dir = Utf8ToPath(cfg.work_bins_dir);
             version_profiles.insert(version_profiles.begin(), std::move(cur));
             version_idx = 0;
         }
@@ -2263,9 +2507,8 @@ public:
                 cfg.height = (h <= 0) ? 0 : std::max(360, h);
             } catch (...) {}
         }
-        cfg.fps_cap = kFpsChoices[fps_idx].fps;
-        cfg.render_scale = kScaleChoices[scale_idx].scale;
-        cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
+        // Leave cfg.fps_cap, cfg.render_scale, and cfg.anisotropy alone here so custom INI values
+        // are preserved until the user explicitly picks a preset from their dropdowns.
 
         try { cfg.steer_ramp_rate = std::clamp(std::stof(ReadEditText(ed_ramp)), 0.5f, 20.0f); } catch (...) {}
         try { cfg.steer_return_rate = std::clamp(std::stof(ReadEditText(ed_return)), 0.5f, 30.0f); } catch (...) {}
@@ -2413,10 +2656,10 @@ public:
     }
 
     void DrawDropdownButton(Gdiplus::Graphics& g, const Gdiplus::Font& font,
-                            int x, int y, int w, int h, const wchar_t* text, HitKind kind) {
-        AddZone(x, y, w, h, kind, 0);
-        bool hov = IsHovered(kind, 0);
-        bool prs = IsPressed(kind, 0);
+                            int x, int y, int w, int h, const wchar_t* text, HitKind kind, int index = 0) {
+        AddZone(x, y, w, h, kind, index);
+        bool hov = IsHovered(kind, index);
+        bool prs = IsPressed(kind, index);
 
         float fx = Sf(static_cast<float>(x));
         float fy = Sf(static_cast<float>(y));
@@ -2525,7 +2768,11 @@ public:
 
     static bool IsSliderKind(HitKind k) {
         return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
-               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength;
+               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength ||
+               k == HitKind::SliderWheelDeadzone || k == HitKind::SliderWheelLinearity ||
+               k == HitKind::SliderCameraFov || k == HitKind::SliderSharpen ||
+               k == HitKind::SliderGamma || k == HitKind::SliderContrast ||
+               k == HitKind::SliderVibrance;
     }
 
     void ApplySliderAtX(HitKind k, int mx) {
@@ -2552,6 +2799,40 @@ public:
             }
             case HitKind::SliderRumbleStrength: {
                 cfg.gamepad_rumble_strength = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            case HitKind::SliderWheelDeadzone: {
+                float v = t * 0.25f;
+                cfg.wheel_deadzone = std::clamp(std::round(v * 100.0f) / 100.0f, 0.0f, 0.25f);
+                break;
+            }
+            case HitKind::SliderWheelLinearity: {
+                float v = 0.5f + t * (2.0f - 0.5f);
+                cfg.wheel_linearity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.5f, 2.0f);
+                break;
+            }
+            case HitKind::SliderCameraFov: {
+                const int v = static_cast<int>(std::lround(70.0f + t * (150.0f - 70.0f)));
+                cfg.camera_fov = std::clamp(v, 70, 150);
+                break;
+            }
+            case HitKind::SliderSharpen: {
+                cfg.sharpen = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            case HitKind::SliderGamma: {
+                const float g = 0.50f + t * (1.80f - 0.50f);
+                cfg.gamma = std::clamp(std::round(g * 20.0f) / 20.0f, 0.50f, 1.80f);
+                break;
+            }
+            case HitKind::SliderContrast: {
+                const float c = 0.50f + t * (1.50f - 0.50f);
+                cfg.contrast = std::clamp(std::round(c * 20.0f) / 20.0f, 0.50f, 1.50f);
+                break;
+            }
+            case HitKind::SliderVibrance: {
+                const float v = -0.50f + t * (1.00f - (-0.50f));
+                cfg.vibrance = std::clamp(std::round(v * 20.0f) / 20.0f, -0.50f, 1.00f);
                 break;
             }
             default:
@@ -2649,6 +2930,7 @@ public:
 
         hit_zones.clear();
 
+        {
         Gdiplus::Graphics g(mem_dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
@@ -2697,7 +2979,9 @@ public:
 
         // Sidebar title and version
         if (h_icon_large) {
-            DrawIconEx(mem_dc, S(20), S(18), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            HDC gdc = g.GetHDC();
+            DrawIconEx(gdc, S(20), S(18), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            g.ReleaseHDC(gdc);
         }
         draw_txt(72, 18, 132, 22, L"Real Racing 3", f_brand, br_text);
         std::wstring ver_sub = L"v" + Utf8ToWide(effective_version);
@@ -2805,10 +3089,49 @@ public:
 
         // Page header
         draw_txt(kContentX, 22, 260, 28, nav_labels[active_tab], f_page_title, br_text);
+        if (active_tab == 1) {
+            const ResourceUsageLevel usage = EstimateGraphicsResourceUsage(cfg);
+            const std::wstring lvl_txt = Utf8ToWide(ResourceUsageLevelToDisplayName(usage));
+            COLORREF lvl_col = kColAmber;
+            switch (usage) {
+                case ResourceUsageLevel::Low:
+                    lvl_col = pal.alt ? RGB(20, 135, 80) : kColGreen;
+                    break;
+                case ResourceUsageLevel::Medium:
+                    lvl_col = pal.alt ? RGB(178, 112, 8) : kColAmber;
+                    break;
+                case ResourceUsageLevel::High:
+                    lvl_col = pal.alt ? RGB(204, 82, 16) : RGB(242, 122, 54);
+                    break;
+                case ResourceUsageLevel::VeryHigh:
+                    lvl_col = pal.alt ? RGB(202, 32, 46) : kColRed;
+                    break;
+            }
+            const wchar_t* prefix = L"Resource usage: ";
+            Gdiplus::StringFormat sf_meas(Gdiplus::StringFormat::GenericTypographic());
+            sf_meas.SetFormatFlags(sf_meas.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            Gdiplus::RectF r_pref{}, r_lvl{};
+            g.MeasureString(prefix, -1, &f_sub, Gdiplus::PointF(0.0f, 0.0f), &sf_meas, &r_pref);
+            g.MeasureString(lvl_txt.c_str(), -1, &f_sub_semi, Gdiplus::PointF(0.0f, 0.0f), &sf_meas, &r_lvl);
+
+            const float tx = Sf(static_cast<float>(kContentX + 100));
+            const float ty = Sf(25.0f);
+            const float th = Sf(24.0f);
+            Gdiplus::StringFormat sf_inline(Gdiplus::StringFormat::GenericTypographic());
+            sf_inline.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_inline.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::SolidBrush br_pref(ToGdip(pal.alt ? pal.card_text : pal.secondary));
+            Gdiplus::SolidBrush br_lvl(ToGdip(lvl_col));
+            g.DrawString(prefix, -1, &f_sub,
+                         Gdiplus::RectF(tx, ty, r_pref.Width + Sf(4.0f), th), &sf_inline, &br_pref);
+            g.DrawString(lvl_txt.c_str(), -1, &f_sub_semi,
+                         Gdiplus::RectF(tx + r_pref.Width, ty, r_lvl.Width + Sf(6.0f), th), &sf_inline, &br_lvl);
+        }
         if (!status_toast.empty()) {
             COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson : status_toast_col;
             Gdiplus::SolidBrush br_toast(ToGdip(tcol));
-            draw_txt(kContentX + 240, 24, kContentW - 240, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
+            const int toast_off = (active_tab == 1) ? 286 : 240;
+            draw_txt(kContentX + toast_off, 24, kContentW - toast_off, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
         }
 
         // Active tab body
@@ -2831,82 +3154,212 @@ public:
                 DrawDropdownButton(g, f_body, kContentX + 296, 130, 216, 32, kResChoices[res_idx].label, HitKind::DropRes);
             }
 
-            // Group 2: Frame pacing (3 rows x 52px = 156px, y=188..344)
-            DrawGroupedContainer(g, kContentX, 188, kContentW, 156, {240, 292});
+            // Group 2: Frame pacing (4 rows x 52px = 208px, y=188..396)
+            DrawGroupedContainer(g, kContentX, 188, kContentW, 208, {240, 292, 344});
             draw_txt(kContentX + 16, 188, 200, 52, L"V-Sync", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 202, sp_vsync.val, HitKind::ToggleVsync);
 
             draw_txt(kContentX + 16, 240, 200, 52, L"FPS limit", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, kFpsChoices[fps_idx].label, HitKind::DropFps);
+            std::wstring fps_lbl = (cfg.fps_cap == kFpsChoices[fps_idx].fps)
+                                       ? std::wstring(kFpsChoices[fps_idx].label)
+                                       : (std::to_wstring(cfg.fps_cap) + L" FPS");
+            DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, fps_lbl.c_str(), HitKind::DropFps);
 
             draw_txt(kContentX + 16, 298, 240, 20, L"Unlock menu FPS", pal.alt ? f_body_semi : f_body, br_card_txt);
             draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
-            // Group 3: Appearance (y=360..412)
-            DrawGroupedContainer(g, kContentX, 360, kContentW, 52);
-            draw_txt(kContentX + 16, 360, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 374, sp_winter.val, HitKind::ToggleWinterTheme);
+            draw_txt(kContentX + 16, 350, 240, 20, L"Show FPS overlay", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 370, 340, 18, L"Show live FPS and frame time in the corner (F3)", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 358, sp_fps_overlay.val, HitKind::ToggleFpsOverlay);
+
+            // Group 3: Appearance (y=412..464)
+            DrawGroupedContainer(g, kContentX, 412, kContentW, 52);
+            draw_txt(kContentX + 16, 412, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 426, sp_winter.val, HitKind::ToggleWinterTheme);
 
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 432, 34, L"F10");
-            draw_txt(kContentX + 42, 432, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 206, 432, 34, L"F11");
-            draw_txt(kContentX + 248, 432, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 484, 26, L"F3");
+            draw_txt(kContentX + 32, 484, 34, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 74, 484, 26, L"F9");
+            draw_txt(kContentX + 106, 484, 40, 22, L"HUD", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 154, 484, 34, L"F10");
+            draw_txt(kContentX + 194, 484, 48, 22, L"Mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 250, 484, 34, L"F11");
+            draw_txt(kContentX + 290, 484, 72, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 370, 484, 34, L"F12");
+            draw_txt(kContentX + 410, 484, 86, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
-            // Group 1: Rendering (3 rows x 52px = 156px, y=68..224)
-            DrawGroupedContainer(g, kContentX, 68, kContentW, 156, {120, 172});
-            draw_txt(kContentX + 16, 68, 150, 52, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawSegmented(g, f_sub_semi, kContentX + 196, 78, 316, 32,
-                          {L"Low", L"Medium", L"High", L"Ultra"},
-                          static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
+            // Graphics sub-tab switcher (y=54..84)
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
+                          {L"Rendering", L"Post-processing"},
+                          graphics_subtab, sp_gfx_subtab.val, HitKind::GraphicsSubTab);
+            if (graphics_subtab == 1) {
+                DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
+                           L"Reset defaults", HitKind::BtnResetPostFx);
+            }
 
-            draw_txt(kContentX + 16, 120, 240, 52, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 130, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
+            if (graphics_subtab == 0) {
+                // Group 1: Rendering (y=96..348)
+                DrawGroupedContainer(g, kContentX, 96, kContentW, 252, {146, 196, 246, 296});
+                draw_txt(kContentX + 16, 96, 150, 50, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 196, 105, 316, 32,
+                              {L"Low", L"Medium", L"High", L"Ultra"},
+                              static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
 
-            draw_txt(kContentX + 16, 172, 240, 52, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawDropdownButton(g, f_body, kContentX + 372, 182, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
+                draw_txt(kContentX + 16, 146, 240, 50, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
+                std::wstring scale_lbl = (std::fabs(cfg.render_scale - kScaleChoices[scale_idx].scale) < 0.01f)
+                                             ? std::wstring(kScaleChoices[scale_idx].label)
+                                             : (std::to_wstring(static_cast<int>(std::lround(cfg.render_scale * 100.0f))) + L"%");
+                DrawDropdownButton(g, f_body, kContentX + 372, 155, 140, 32, scale_lbl.c_str(), HitKind::DropScale);
 
-            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=240..412)
-            DrawGroupedContainer(g, kContentX, 240, kContentW, 172, {292, 352});
-            draw_txt(kContentX + 16, 240, 240, 52, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 254, sp_verbose.val, HitKind::ToggleVerbose);
+                draw_txt(kContentX + 16, 196, 240, 50, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                std::wstring aniso_lbl = (cfg.anisotropy == kAnisoChoices[aniso_idx].aniso)
+                                             ? std::wstring(kAnisoChoices[aniso_idx].label)
+                                             : (cfg.anisotropy <= 1 ? L"Off" : (std::to_wstring(cfg.anisotropy) + L"x"));
+                DrawDropdownButton(g, f_body, kContentX + 372, 205, 140, 32, aniso_lbl.c_str(), HitKind::DropAniso);
 
-            draw_txt(kContentX + 16, 300, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 322, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 310, sp_online_mode.val, HitKind::ToggleOnlineMode);
+                draw_txt(kContentX + 16, 246, 220, 50, L"Race camera FOV", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t fov_buf[16];
+                    std::swprintf(fov_buf, std::size(fov_buf), L"%d", cfg.camera_fov);
+                    const float fov_norm = static_cast<float>(cfg.camera_fov - 70) / (150.0f - 70.0f);
+                    DrawSlider(g, f_mono, kContentX + 250, 247, kContentW - 266, 48, fov_norm, fov_buf, HitKind::SliderCameraFov);
+                }
 
-            draw_txt(kContentX + 16, 360, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 382, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+                draw_txt(kContentX + 16, 302, 260, 20, L"Extended draw distance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 323, 430, 18, L"(uses more resources)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 311, sp_ext_draw.val, HitKind::ToggleExtDraw);
+
+                // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=360..526)
+                DrawGroupedContainer(g, kContentX, 360, kContentW, 166, {410, 468});
+                draw_txt(kContentX + 16, 360, 240, 50, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 373, sp_verbose.val, HitKind::ToggleVerbose);
+
+                draw_txt(kContentX + 16, 418, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 440, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 428, sp_online_mode.val, HitKind::ToggleOnlineMode);
+
+                draw_txt(kContentX + 16, 476, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 498, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 486, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
+            } else {
+                // Sub-tab 1: Anti-aliasing, scaling & textures (y=92..322, 5 rows x 46px)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 230, {138, 184, 230, 276});
+
+                const int msaa_seg = (cfg.msaa_samples >= 8) ? 3 : ((cfg.msaa_samples >= 4) ? 2 : ((cfg.msaa_samples >= 2) ? 1 : 0));
+                draw_txt(kContentX + 16, 92, 180, 46, L"MSAA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 99, kContentW - 266, 32,
+                              {L"Off", L"2x", L"4x", L"8x"},
+                              msaa_seg, sp_msaa.val, HitKind::MsaaSeg);
+
+                draw_txt(kContentX + 16, 138, 180, 46, L"Post AA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 145, kContentW - 266, 32,
+                              {L"Off", L"FXAA", L"SMAA"},
+                              static_cast<int>(cfg.aa_mode), sp_aa_mode.val, HitKind::AaModeSeg);
+
+                draw_txt(kContentX + 16, 184, 220, 46, L"Scaling filter", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    const int sf_idx = std::clamp(static_cast<int>(cfg.scaling_filter), 0,
+                                                  static_cast<int>(std::size(kScaleFilterChoices)) - 1);
+                    DrawDropdownButton(g, f_body, kContentX + 356, 191, 156, 32,
+                                       kScaleFilterChoices[sf_idx].label, HitKind::DropScaleFilter);
+                }
+
+                draw_txt(kContentX + 16, 230, 220, 46, L"Texture upscale", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    const int tu_idx = std::clamp(static_cast<int>(cfg.texture_upscale), 0,
+                                                  static_cast<int>(std::size(kTexUpscaleChoices)) - 1);
+                    DrawDropdownButton(g, f_body, kContentX + 356, 237, 156, 32,
+                                       kTexUpscaleChoices[tu_idx].label, HitKind::DropTexUpscale);
+                }
+
+                draw_txt(kContentX + 16, 276, 220, 46, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t shp_buf[16];
+                    const int shp_pct = static_cast<int>(std::lround(cfg.sharpen * 100.0f));
+                    if (shp_pct <= 0) {
+                        wcscpy_s(shp_buf, L"Off");
+                    } else {
+                        std::swprintf(shp_buf, std::size(shp_buf), L"%d%%", shp_pct);
+                    }
+                    DrawSlider(g, f_mono, kContentX + 250, 277, kContentW - 266, 44,
+                               cfg.sharpen, shp_buf, HitKind::SliderSharpen);
+                }
+
+                // Group 2: Color & tone (y=332..516, 4 rows x 46px)
+                DrawGroupedContainer(g, kContentX, 332, kContentW, 184, {378, 424, 470});
+
+                draw_txt(kContentX + 16, 332, 220, 46, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t gam_buf[16];
+                    std::swprintf(gam_buf, std::size(gam_buf), L"%.2f", cfg.gamma);
+                    const float gam_norm = (cfg.gamma - 0.50f) / (1.80f - 0.50f);
+                    DrawSlider(g, f_mono, kContentX + 250, 333, kContentW - 266, 44,
+                               gam_norm, gam_buf, HitKind::SliderGamma);
+                }
+
+                draw_txt(kContentX + 16, 378, 220, 46, L"Contrast", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t con_buf[16];
+                    std::swprintf(con_buf, std::size(con_buf), L"%.2f", cfg.contrast);
+                    const float con_norm = (cfg.contrast - 0.50f) / (1.50f - 0.50f);
+                    DrawSlider(g, f_mono, kContentX + 250, 379, kContentW - 266, 44,
+                               con_norm, con_buf, HitKind::SliderContrast);
+                }
+
+                draw_txt(kContentX + 16, 424, 220, 46, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t vib_buf[16];
+                    const int vib_pct = static_cast<int>(std::lround(cfg.vibrance * 100.0f));
+                    if (vib_pct > 0) {
+                        std::swprintf(vib_buf, std::size(vib_buf), L"+%d%%", vib_pct);
+                    } else {
+                        std::swprintf(vib_buf, std::size(vib_buf), L"%d%%", vib_pct);
+                    }
+                    const float vib_norm = (cfg.vibrance - (-0.50f)) / (1.00f - (-0.50f));
+                    DrawSlider(g, f_mono, kContentX + 250, 425, kContentW - 266, 44,
+                               vib_norm, vib_buf, HitKind::SliderVibrance);
+                }
+
+                draw_txt(kContentX + 16, 470, 180, 46, L"Tonemap", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 477, kContentW - 266, 32,
+                              {L"Off", L"ACES", L"Filmic"},
+                              static_cast<int>(cfg.tonemap), sp_tonemap.val, HitKind::TonemapModeSeg);
+            }
         } else if (active_tab == 2) {
             // Controls sub-tab switcher + Reset button (y=54..84)
-            DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
-                          {L"Keyboard", L"Mouse & Gamepad"},
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 336, 30,
+                          {L"Keyboard", L"Gamepad", L"Mouse & Wheel"},
                           controls_subtab, sp_ctrl_subtab.val, HitKind::ControlsSubTab);
             DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
                        controls_subtab == 0 ? L"Reset keys" : L"Reset defaults", HitKind::BtnResetKeys);
 
             if (controls_subtab == 0) {
-                // Steering tuning row (y=92..136)
-                DrawGroupedContainer(g, kContentX, 92, kContentW, 44);
+                // Steering tuning + smooth pedals / input telemetry card (y=92..176)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 84, {136});
                 draw_txt(kContentX + 16, 92, 168, 44, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
                 DrawInputShell(g, 434, 99, 62, 30);
                 draw_txt(kContentX + 276, 92, 168, 44, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
                 DrawInputShell(g, 694, 99, 62, 30);
 
-                // Keybind table: Action | Primary | Secondary (y=146..406: 28px header + 7 rows x 33px)
-                std::vector<int> key_divs = {174, 207, 240, 273, 306, 339, 372};
-                DrawGroupedContainer(g, kContentX, 146, kContentW, 260, key_divs);
+                draw_txt(kContentX + 16, 136, 176, 40, L"Smooth pedals", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + 206, 144, sp_smooth_pedals.val, HitKind::ToggleSmoothPedals);
+                draw_txt(kContentX + 276, 136, 180, 40, L"Input bar (F4)", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 144, sp_input_tel.val, HitKind::ToggleInputTelemetry);
+
+                // Keybind table: Action | Primary | Secondary (y=186..446: 28px header + 7 rows x 33px)
+                std::vector<int> key_divs = {214, 247, 280, 313, 346, 379, 412};
+                DrawGroupedContainer(g, kContentX, 186, kContentW, 260, key_divs);
                 Gdiplus::StringFormat sf_center;
                 sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
                 sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                draw_txt(kContentX + 16,  146, 136, 28, L"Action",    f_sub_semi, br_card_sub);
-                draw_txt(kContentX + 164, 146, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
-                draw_txt(kContentX + 344, 146, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 16,  186, 136, 28, L"Action",    f_sub_semi, br_card_sub);
+                draw_txt(kContentX + 164, 186, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 344, 186, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
 
                 for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
-                    int ry = 174 + r * 33;
+                    int ry = 214 + r * 33;
                     draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
 
                     const int pri_slot = r * 2;
@@ -2924,76 +3377,119 @@ public:
                                      sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
                 }
 
-                // Gamepad layout quick reference (y=416..534)
-                draw_txt(kContentX, 416, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-                draw_txt(kContentX + 180, 416, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                draw_txt(kContentX, 458, kContentW, 20,
+                         L"Hold Shift while driving for half-lock steering and smooth pedal feathering.",
+                         f_sub, pal.alt ? br_sec : br_mut);
+            } else if (controls_subtab == 1) {
+                // Sub-tab 1: Gamepad button & trigger remapping + tuning
+                draw_txt(kContentX, 92, 180, 18, L"Buttons & triggers", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 180, 92, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
 
-                DrawGroupedContainer(g, kContentX, 438, kContentW, 96, {470, 502});
-                auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                    draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
-                    draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
+                DrawGroupedContainer(g, kContentX, 112, kContentW, 170, {146, 180, 214, 248});
+                auto draw_pad_drop = [&](int x, int y, int slot_idx) {
+                    const auto& slot = kPadSlots[slot_idx];
+                    const int ci = FindPadChoiceIndex(cfg.*(slot.field));
+                    draw_txt(x, y, 94, 34, slot.label, f_sub_semi, br_card_txt);
+                    DrawDropdownButton(g, f_sub, x + 96, y + 4, 142, 26,
+                                       kPadButtonChoices[ci].label, HitKind::DropPadBind, slot_idx);
                 };
-                draw_pad_cell(kContentX + 16,  438, L"Throttle",  L"A / Cross, RT / R2");
-                draw_pad_cell(kContentX + 276, 438, L"Camera",    L"LB / L1, Y / Triangle");
-                draw_pad_cell(kContentX + 16,  470, L"Brake",     L"X / Square, LT / L2");
-                draw_pad_cell(kContentX + 276, 470, L"Look back", L"RB / R1, B / Circle");
-                draw_pad_cell(kContentX + 16,  502, L"Steer",     L"Left stick, D-Pad");
-                draw_pad_cell(kContentX + 276, 502, L"Pause",     L"Menu / Options");
-            } else {
-                // Sub-tab 1: Mouse & Gamepad tuning
-                draw_txt(kContentX, 94, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
-                DrawGroupedContainer(g, kContentX, 116, kContentW, 152, {168, 220});
+                draw_pad_drop(kContentX + 16,  112, 0); // Throttle
+                draw_pad_drop(kContentX + 274, 112, 1); // Throttle 2
+                draw_pad_drop(kContentX + 16,  146, 2); // Brake
+                draw_pad_drop(kContentX + 274, 146, 3); // Brake 2
+                draw_pad_drop(kContentX + 16,  180, 4); // Camera
+                draw_pad_drop(kContentX + 274, 180, 5); // Camera 2
+                draw_pad_drop(kContentX + 16,  214, 6); // Look back
+                draw_pad_drop(kContentX + 274, 214, 7); // Look back 2
+                draw_pad_drop(kContentX + 16,  248, 8); // Pause
 
-                draw_txt(kContentX + 16, 123, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
-                draw_txt(kContentX + 16, 143, 380, 18, L"Use the mouse wheel to scroll menus and the garage", f_sub, br_card_sub);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 130, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
-
-                draw_txt(kContentX + 16, 175, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
-                draw_txt(kContentX + 16, 195, 390, 18, L"Press M or middle-click in a race to steer with your mouse", f_sub, br_card_sub);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 182, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
+                draw_txt(kContentX, 292, 140, 18, L"Tuning", f_sub_semi, pal.alt ? br_text : br_sec);
+                DrawGroupedContainer(g, kContentX, 312, kContentW, 198, {360, 408, 460});
 
                 wchar_t val_buf[32]{};
-                swprintf_s(val_buf, L"%.2fx", cfg.mouse_steer_sensitivity);
-                draw_txt(kContentX + 16, 220, 200, 48, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
-                         cfg.mouse_steering ? br_card_txt : br_card_sub);
-                DrawSlider(g, f_mono, kContentX + 240, 220, kContentW - 256, 48,
-                           (cfg.mouse_steer_sensitivity - 0.2f) / (3.0f - 0.2f),
-                           val_buf, HitKind::SliderMouseSens, !cfg.mouse_steering);
-
-                draw_txt(kContentX, 280, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-                draw_txt(kContentX + 180, 280, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
-                DrawGroupedContainer(g, kContentX, 302, kContentW, 198, {350, 398, 450});
-
                 swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_deadzone * 100.0f)));
-                draw_txt(kContentX + 16, 302, 200, 48, L"Stick deadzone", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSlider(g, f_mono, kContentX + 240, 302, kContentW - 256, 48,
+                draw_txt(kContentX + 16, 312, 200, 48, L"Stick deadzone", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 312, kContentW - 256, 48,
                            cfg.gamepad_deadzone / 0.40f, val_buf, HitKind::SliderDeadzone, false);
 
                 swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_sensitivity * 100.0f)));
-                draw_txt(kContentX + 16, 350, 200, 48, L"Stick sensitivity", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSlider(g, f_mono, kContentX + 240, 350, kContentW - 256, 48,
+                draw_txt(kContentX + 16, 360, 200, 48, L"Stick sensitivity", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 360, kContentW - 256, 48,
                            (cfg.gamepad_sensitivity - 0.5f) / (2.5f - 0.5f), val_buf, HitKind::SliderGamepadSens, false);
 
-                draw_txt(kContentX + 16, 405, 300, 20, L"Controller vibration", pal.alt ? f_body_semi : f_body, br_card_txt);
-                draw_txt(kContentX + 16, 425, 390, 18, L"Vibrate on curbs, crashes, and off-track driving", f_sub, br_card_sub);
-                DrawToggleSwitch(g, kContentX + kContentW - 60, 412, sp_rumble.val, HitKind::ToggleRumble);
+                draw_txt(kContentX + 16, 415, 300, 20, L"Controller vibration", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 435, 390, 18, L"Vibrate on curbs, crashes, and off-track driving", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 422, sp_rumble.val, HitKind::ToggleRumble);
 
                 swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_rumble_strength * 100.0f)));
-                draw_txt(kContentX + 16, 450, 200, 50, L"Vibration strength", pal.alt ? f_body_semi : f_body,
+                draw_txt(kContentX + 16, 460, 200, 50, L"Vibration strength", pal.alt ? f_body_semi : f_body,
                          cfg.gamepad_rumble ? br_card_txt : br_card_sub);
-                DrawSlider(g, f_mono, kContentX + 240, 450, kContentW - 256, 50,
+                DrawSlider(g, f_mono, kContentX + 240, 460, kContentW - 256, 50,
                            cfg.gamepad_rumble_strength, val_buf, HitKind::SliderRumbleStrength, !cfg.gamepad_rumble);
+            } else {
+                // Sub-tab 2: Mouse & Steering wheel
+                draw_txt(kContentX, 92, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
+                DrawGroupedContainer(g, kContentX, 112, kContentW, 142, {160, 208});
 
-                draw_txt(kContentX, 510, kContentW, 20,
-                         L"Hold Shift while scrolling to go sideways. Esc unlocks the mouse.",
-                         f_sub, pal.alt ? br_sec : br_mut);
+                draw_txt(kContentX + 16, 117, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 137, 380, 18, L"Scroll menus and the garage (Shift for sideways)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 124, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
+
+                draw_txt(kContentX + 16, 165, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 185, 390, 18, L"Press M or middle-click in a race (Esc unlocks)", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 172, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
+
+                wchar_t val_buf[32]{};
+                swprintf_s(val_buf, L"%.2fx", cfg.mouse_steer_sensitivity);
+                draw_txt(kContentX + 16, 208, 200, 46, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
+                         cfg.mouse_steering ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 208, kContentW - 256, 46,
+                           (cfg.mouse_steer_sensitivity - 0.2f) / (3.0f - 0.2f),
+                           val_buf, HitKind::SliderMouseSens, !cfg.mouse_steering);
+
+                draw_txt(kContentX, 264, 200, 18, L"Steering wheel & pedals", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 220, 264, kContentW - 220, 18, L"DirectInput · G29 · T300 · Moza", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                DrawGroupedContainer(g, kContentX, 284, kContentW, 234, {328, 376, 422, 470});
+
+                draw_txt(kContentX + 16, 284, 260, 44, L"Wheel support", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 294, sp_wheel_enabled.val, HitKind::ToggleWheelEnabled);
+
+                wchar_t ax_lbl[16]{};
+                auto draw_ax_drop = [&](int x, int lbl_w, int drop_w, const wchar_t* name, int ax_num, int slot, bool dim, bool combined_brake = false) {
+                    swprintf_s(ax_lbl, L"Axis %d", ax_num);
+                    draw_txt(x, 328, lbl_w, 48, name, f_sub_semi, dim ? br_card_sub : br_card_txt);
+                    DrawDropdownButton(g, f_sub, x + lbl_w + 2, 338, drop_w, 28,
+                                       combined_brake ? L"Combined" : ax_lbl, HitKind::DropWheelAxis, slot);
+                };
+                draw_ax_drop(kContentX + 16,  42, 110, L"Steer", cfg.wheel_steer_axis,    0, !cfg.wheel_enabled);
+                draw_ax_drop(kContentX + 190, 30, 110, L"Gas",   cfg.wheel_throttle_axis, 1, !cfg.wheel_enabled);
+                draw_ax_drop(kContentX + 354, 44, 112, L"Brake", cfg.wheel_brake_axis,    2, !cfg.wheel_enabled || cfg.wheel_combined_pedals, cfg.wheel_combined_pedals);
+
+                draw_txt(kContentX + 16, 376, 170, 46, L"Invert pedals", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawToggleSwitch(g, kContentX + 206, 387, sp_wheel_invert.val, HitKind::ToggleWheelInvert);
+                draw_txt(kContentX + 276, 376, 180, 46, L"Combined pedals", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 387, sp_wheel_combined.val, HitKind::ToggleWheelCombined);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.wheel_deadzone * 100.0f)));
+                draw_txt(kContentX + 16, 422, 200, 48, L"Wheel deadzone", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 422, kContentW - 256, 48,
+                           cfg.wheel_deadzone / 0.25f, val_buf, HitKind::SliderWheelDeadzone, !cfg.wheel_enabled);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.wheel_linearity * 100.0f)));
+                draw_txt(kContentX + 16, 470, 200, 48, L"Steering linearity", pal.alt ? f_body_semi : f_body,
+                         cfg.wheel_enabled ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 470, kContentW - 256, 48,
+                           (cfg.wheel_linearity - 0.5f) / (2.0f - 0.5f), val_buf, HitKind::SliderWheelLinearity, !cfg.wheel_enabled);
             }
         } else if (active_tab == 3) {
             // Pane 3: Files & saves
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            g.DrawString(L"Each version gets its own folder in versions/ so saves and binaries don't mix. Your original files stay untouched.",
+            g.DrawString(L"Drop an APK, data folder, or save file here. Each version stays in its own versions/ folder.",
                          -1, &f_sub,
                          Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(56.0f),
                                         Sf(static_cast<float>(kContentW)), Sf(34.0f)),
@@ -3034,19 +3530,21 @@ public:
             draw_txt(kContentX + 200, 306, kContentW - 200, 20, cnt.c_str(), f_mono, pal.alt ? br_sec : br_mut, &sf_right);
 
             DrawGroupedContainer(g, kContentX, 330, kContentW, 124, {392});
-            std::wstring save_path = Utf8ToWide((std::filesystem::path(cfg.userdata_dir) / "doc").string());
+            std::wstring save_path = (Utf8ToPath(cfg.userdata_dir) / "doc").wstring();
             Gdiplus::StringFormat sf_path;
             sf_path.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_path.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sf_path.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             sf_path.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
-            draw_txt(kContentX + 16, 338, kContentW - 32, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
-            draw_txt(kContentX + 16, 360, kContentW - 32, 20,
-                     L"Import character.2.dat or a .zip backup. Your current save gets backed up first.", f_sub, br_card_sub);
+            draw_txt(kContentX + 16, 338, kContentW - 154, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
+            draw_txt(kContentX + 16, 360, kContentW - 154, 20,
+                     L"Import .dat or .zip. Auto-backups run on launch.", f_sub, br_card_sub);
+            DrawButton(g, f_sub, kContentX + 394, 346, 118, 30, L"Restore...", HitKind::BtnRestoreBackup);
 
-            DrawButton(g, f_sub_semi, kContentX + 16,  406, 160, 34, L"Import save", HitKind::BtnImportSave);
-            DrawButton(g, f_sub_semi, kContentX + 184, 406, 160, 34, L"Export save", HitKind::BtnExportSave);
-            DrawButton(g, f_sub,      kContentX + 352, 406, 160, 34, L"Open folder", HitKind::BtnOpenSaveDir);
+            DrawButton(g, f_sub_semi, kContentX + 16,  406, 118, 34, L"Import save", HitKind::BtnImportSave);
+            DrawButton(g, f_sub_semi, kContentX + 142, 406, 118, 34, L"Export save", HitKind::BtnExportSave);
+            DrawButton(g, f_sub,      kContentX + 268, 406, 118, 34, L"Save folder", HitKind::BtnOpenSaveDir);
+            DrawButton(g, f_sub,      kContentX + 394, 406, 118, 34, L"Screenshots", HitKind::BtnOpenScreenshotsDir);
 
             // Section: Port updates (y=468..530)
             DrawGroupedContainer(g, kContentX, 468, kContentW, 62);
@@ -3069,7 +3567,9 @@ public:
             // Card 1: Project info + GitHub & Buy Me a Coffee links (y=68..194)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 126, {136});
             if (h_icon_large) {
-                DrawIconEx(mem_dc, S(kContentX + 16), S(82), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+                HDC gdc = g.GetHDC();
+                DrawIconEx(gdc, S(kContentX + 16), S(82), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+                g.ReleaseHDC(gdc);
             }
             std::wstring app_hdr = L"Real Racing 3 PC Port  v" + Utf8ToWide(effective_version);
             draw_txt(kContentX + 68, 80, kContentW - 84, 22, app_hdr.c_str(), f_brand, br_card_txt);
@@ -3133,6 +3633,7 @@ public:
             PaintSnowpile(g, cw, ch);
             PaintSnowflakes(g);
         }
+        }
 
         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bm);
@@ -3180,8 +3681,13 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& r : kResChoices) items.emplace_back(r.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, res_idx, pal);
+                if (!IsWindow(hwnd)) break;
                 if (pick >= 0 && pick != res_idx) {
                     res_idx = pick;
+                    if (!IsCustomRes()) {
+                        cfg.width = kResChoices[res_idx].w;
+                        cfg.height = kResChoices[res_idx].h;
+                    }
                     dirty = true;
                     UpdateTabVisibility();
                     SetToast(L"Unsaved changes");
@@ -3192,7 +3698,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& f : kFpsChoices) items.emplace_back(f.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, fps_idx, pal);
-                if (pick >= 0 && pick != fps_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != fps_idx || cfg.fps_cap != kFpsChoices[pick].fps)) {
                     fps_idx = pick;
                     cfg.fps_cap = kFpsChoices[fps_idx].fps;
                     dirty = true;
@@ -3204,7 +3711,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& s : kScaleChoices) items.emplace_back(s.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, scale_idx, pal);
-                if (pick >= 0 && pick != scale_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != scale_idx || std::fabs(cfg.render_scale - kScaleChoices[pick].scale) >= 0.01f)) {
                     scale_idx = pick;
                     cfg.render_scale = kScaleChoices[scale_idx].scale;
                     dirty = true;
@@ -3216,7 +3724,8 @@ public:
                 std::vector<std::wstring> items;
                 for (const auto& a : kAnisoChoices) items.emplace_back(a.label);
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, aniso_idx, pal);
-                if (pick >= 0 && pick != aniso_idx) {
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && (pick != aniso_idx || cfg.anisotropy != kAnisoChoices[pick].aniso)) {
                     aniso_idx = pick;
                     cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
                     dirty = true;
@@ -3231,11 +3740,15 @@ public:
                     items.push_back(Utf8ToWide(vp.display_name));
                 }
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, version_idx, pal);
+                if (!IsWindow(hwnd)) break;
                 if (pick >= 0 && pick < static_cast<int>(version_profiles.size()) && pick != version_idx) {
+                    ReadEditsToConfig();
                     const auto base = GetPortBaseDir();
                     std::error_code ec;
                     // Persist current profile settings without reading unextracted text from ed_apk.
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    if (!cfg.active_version.empty() ||
+                        std::filesystem::is_directory(base / "userdata", ec) ||
+                        std::filesystem::is_directory(base / "work_bins", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
                     LoadVersionProfileMeta(base, version_profiles[pick].id, cfg);
@@ -3251,9 +3764,13 @@ public:
             case HitKind::BtnNewVersion: {
                 std::string raw_name;
                 if (ShowNewVersionPopup(hwnd, hinst, dpi, pal, raw_name)) {
+                    if (!IsWindow(hwnd)) break;
+                    ReadEditsToConfig();
                     const auto base = GetPortBaseDir();
                     std::error_code ec;
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    if (!cfg.active_version.empty() ||
+                        std::filesystem::is_directory(base / "userdata", ec) ||
+                        std::filesystem::is_directory(base / "work_bins", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
                     std::string created_id;
@@ -3286,14 +3803,122 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::ToggleFpsOverlay:
+                cfg.show_fps_overlay = !cfg.show_fps_overlay;
+                sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ToggleWinterTheme:
+                ReadEditsToConfig();
                 cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 ApplyThemeChrome(true);
                 SaveConfig(config_path, cfg);
+                dirty = false;
                 SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
                 StartAnimTimer();
                 break;
+            case HitKind::ToggleExtDraw:
+                cfg.extended_draw_distance = !cfg.extended_draw_distance;
+                sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::GraphicsSubTab:
+                if (graphics_subtab != idx) {
+                    graphics_subtab = std::clamp(idx, 0, 1);
+                    sp_gfx_subtab.target = static_cast<float>(graphics_subtab);
+                    StartAnimTimer();
+                }
+                break;
+            case HitKind::MsaaSeg: {
+                static constexpr int kMsaaVals[4] = {0, 2, 4, 8};
+                const int clamped = std::clamp(idx, 0, 3);
+                if (cfg.msaa_samples != kMsaaVals[clamped]) {
+                    cfg.msaa_samples = kMsaaVals[clamped];
+                    sp_msaa.target = static_cast<float>(clamped);
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                    StartAnimTimer();
+                }
+                break;
+            }
+            case HitKind::AaModeSeg: {
+                const int clamped = std::clamp(idx, 0, 2);
+                const auto next_aa = static_cast<AntiAliasingMode>(clamped);
+                if (cfg.aa_mode != next_aa) {
+                    cfg.aa_mode = next_aa;
+                    cfg.fxaa = (next_aa == AntiAliasingMode::Fxaa);
+                    sp_aa_mode.target = static_cast<float>(clamped);
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                    StartAnimTimer();
+                }
+                break;
+            }
+            case HitKind::DropScaleFilter: {
+                std::vector<std::wstring> items;
+                for (const auto& f : kScaleFilterChoices) items.emplace_back(f.label);
+                const int cur = std::clamp(static_cast<int>(cfg.scaling_filter), 0,
+                                           static_cast<int>(std::size(kScaleFilterChoices)) - 1);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, cur, pal);
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && pick != cur) {
+                    cfg.scaling_filter = kScaleFilterChoices[pick].filter;
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                }
+                break;
+            }
+            case HitKind::DropTexUpscale: {
+                std::vector<std::wstring> items;
+                for (const auto& t : kTexUpscaleChoices) items.emplace_back(t.label);
+                const int cur = std::clamp(static_cast<int>(cfg.texture_upscale), 0,
+                                           static_cast<int>(std::size(kTexUpscaleChoices)) - 1);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, cur, pal);
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && pick != cur) {
+                    cfg.texture_upscale = kTexUpscaleChoices[pick].mode;
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                }
+                break;
+            }
+            case HitKind::TonemapModeSeg: {
+                const int clamped = std::clamp(idx, 0, 2);
+                const auto next_tm = static_cast<TonemapMode>(clamped);
+                if (cfg.tonemap != next_tm) {
+                    cfg.tonemap = next_tm;
+                    sp_tonemap.target = static_cast<float>(clamped);
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                    StartAnimTimer();
+                }
+                break;
+            }
+            case HitKind::BtnResetPostFx: {
+                PcConfig def;
+                cfg.msaa_samples = def.msaa_samples;
+                cfg.aa_mode = def.aa_mode;
+                cfg.fxaa = def.fxaa;
+                cfg.scaling_filter = def.scaling_filter;
+                cfg.texture_upscale = def.texture_upscale;
+                cfg.sharpen = def.sharpen;
+                cfg.gamma = def.gamma;
+                cfg.contrast = def.contrast;
+                cfg.vibrance = def.vibrance;
+                cfg.tonemap = def.tonemap;
+                sp_msaa.target = 0.0f;
+                sp_aa_mode.target = static_cast<float>(static_cast<int>(cfg.aa_mode));
+                sp_tonemap.target = static_cast<float>(static_cast<int>(cfg.tonemap));
+                dirty = true;
+                SetToast(L"Post-processing reset", kColGreen);
+                StartAnimTimer();
+                break;
+            }
             case HitKind::ToggleVerbose:
                 cfg.verbose_logs = !cfg.verbose_logs;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
@@ -3315,14 +3940,91 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::DropPadBind: {
+                if (idx >= 0 && idx < static_cast<int>(std::size(kPadSlots))) {
+                    std::vector<std::wstring> items;
+                    items.reserve(std::size(kPadButtonChoices));
+                    for (const auto& c : kPadButtonChoices) items.push_back(c.label);
+                    const int cur = FindPadChoiceIndex(cfg.*(kPadSlots[idx].field));
+                    int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind, idx), items, cur, pal);
+                    if (!IsWindow(hwnd)) break;
+                    if (pick >= 0 && pick < static_cast<int>(std::size(kPadButtonChoices)) && pick != cur) {
+                        const std::string chosen = kPadButtonChoices[pick].token;
+                        const std::string prev = cfg.*(kPadSlots[idx].field);
+                        if (!chosen.empty()) {
+                            for (int j = 0; j < static_cast<int>(std::size(kPadSlots)); ++j) {
+                                if (j != idx && cfg.*(kPadSlots[j].field) == chosen) {
+                                    cfg.*(kPadSlots[j].field) = prev;
+                                }
+                            }
+                        }
+                        cfg.*(kPadSlots[idx].field) = chosen;
+                        dirty = true;
+                        SetToast(std::wstring(kPadSlots[idx].label) + L" -> " + kPadButtonChoices[pick].label, kColGreen);
+                    }
+                }
+                break;
+            }
+            case HitKind::DropWheelAxis: {
+                if (idx >= 0 && idx <= 2) {
+                    if (idx == 2 && cfg.wheel_combined_pedals) break;
+                    std::vector<std::wstring> items;
+                    for (int a = 0; a < 8; ++a) items.push_back(L"Axis " + std::to_wstring(a));
+                    int* field = (idx == 0) ? &cfg.wheel_steer_axis
+                                            : ((idx == 1) ? &cfg.wheel_throttle_axis : &cfg.wheel_brake_axis);
+                    int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind, idx), items, *field, pal);
+                    if (!IsWindow(hwnd)) break;
+                    if (pick >= 0 && pick < 8 && pick != *field) {
+                        *field = pick;
+                        dirty = true;
+                        SetToast(L"Unsaved changes");
+                    }
+                }
+                break;
+            }
+            case HitKind::ToggleWheelEnabled:
+                cfg.wheel_enabled = !cfg.wheel_enabled;
+                sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleWheelInvert:
+                cfg.wheel_invert_pedals = !cfg.wheel_invert_pedals;
+                sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleWheelCombined:
+                cfg.wheel_combined_pedals = !cfg.wheel_combined_pedals;
+                sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
             case HitKind::ControlsSubTab:
                 if (controls_subtab != idx) {
                     ReadEditsToConfig();
-                    controls_subtab = std::clamp(idx, 0, 1);
+                    controls_subtab = std::clamp(idx, 0, 2);
                     sp_ctrl_subtab.target = static_cast<float>(controls_subtab);
                     UpdateTabVisibility();
                     StartAnimTimer();
                 }
+                break;
+            case HitKind::ToggleSmoothPedals:
+                cfg.smooth_pedals = !cfg.smooth_pedals;
+                sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleInputTelemetry:
+                cfg.show_input_telemetry = !cfg.show_input_telemetry;
+                sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
                 break;
             case HitKind::ToggleMouseScroll:
                 cfg.mouse_wheel_scroll = !cfg.mouse_wheel_scroll;
@@ -3373,6 +4075,10 @@ public:
                 if (controls_subtab == 0) {
                     cfg.steer_ramp_rate = def.steer_ramp_rate;
                     cfg.steer_return_rate = def.steer_return_rate;
+                    cfg.smooth_pedals = def.smooth_pedals;
+                    cfg.show_input_telemetry = def.show_input_telemetry;
+                    sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                    sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
                     cfg.key_throttle = def.key_throttle;
                     cfg.key_throttle_2 = def.key_throttle_2;
                     cfg.key_brake = def.key_brake;
@@ -3391,18 +4097,42 @@ public:
                     cfg.key_pause_2 = def.key_pause_2;
                     PopulateEditsFromConfig();
                     SetToast(L"Keys reset", kColGreen);
-                } else {
-                    cfg.mouse_wheel_scroll = def.mouse_wheel_scroll;
-                    cfg.mouse_steering = def.mouse_steering;
-                    cfg.mouse_steer_sensitivity = def.mouse_steer_sensitivity;
+                    StartAnimTimer();
+                } else if (controls_subtab == 1) {
+                    cfg.pad_throttle = def.pad_throttle;
+                    cfg.pad_throttle_2 = def.pad_throttle_2;
+                    cfg.pad_brake = def.pad_brake;
+                    cfg.pad_brake_2 = def.pad_brake_2;
+                    cfg.pad_camera = def.pad_camera;
+                    cfg.pad_camera_2 = def.pad_camera_2;
+                    cfg.pad_rear_view = def.pad_rear_view;
+                    cfg.pad_rear_view_2 = def.pad_rear_view_2;
+                    cfg.pad_pause = def.pad_pause;
                     cfg.gamepad_deadzone = def.gamepad_deadzone;
                     cfg.gamepad_sensitivity = def.gamepad_sensitivity;
                     cfg.gamepad_rumble = def.gamepad_rumble;
                     cfg.gamepad_rumble_strength = def.gamepad_rumble_strength;
+                    sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                    SetToast(L"Gamepad reset", kColGreen);
+                    StartAnimTimer();
+                } else {
+                    cfg.mouse_wheel_scroll = def.mouse_wheel_scroll;
+                    cfg.mouse_steering = def.mouse_steering;
+                    cfg.mouse_steer_sensitivity = def.mouse_steer_sensitivity;
+                    cfg.wheel_enabled = def.wheel_enabled;
+                    cfg.wheel_steer_axis = def.wheel_steer_axis;
+                    cfg.wheel_throttle_axis = def.wheel_throttle_axis;
+                    cfg.wheel_brake_axis = def.wheel_brake_axis;
+                    cfg.wheel_invert_pedals = def.wheel_invert_pedals;
+                    cfg.wheel_combined_pedals = def.wheel_combined_pedals;
+                    cfg.wheel_deadzone = def.wheel_deadzone;
+                    cfg.wheel_linearity = def.wheel_linearity;
                     sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
                     sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
-                    sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
-                    SetToast(L"Mouse & gamepad reset", kColGreen);
+                    sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                    sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                    sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
+                    SetToast(L"Mouse & wheel reset", kColGreen);
                     StartAnimTimer();
                 }
                 dirty = true;
@@ -3419,38 +4149,7 @@ public:
                 break;
             }
             case HitKind::BtnExtractApk: {
-                const std::string chosen_apk = ReadEditText(ed_apk);
-                const std::string chosen_data = ReadEditText(ed_data);
-                if (chosen_apk.empty()) {
-                    SetToast(L"Pick an APK file first", kColRed);
-                    break;
-                }
-                const std::string saved_apk = cfg.apk_path;
-                const std::string saved_ro = cfg.readonly_files_dir;
-                cfg.readonly_files_dir = chosen_data;
-
-                SetToast(L"Unpacking APK...");
-                UpdateWindow(hwnd);
-                std::string profile_id;
-                std::string st;
-                bool ok = ExtractApkToVersionProfile(chosen_apk, GetPortBaseDir(), cfg, profile_id, st);
-                if (!ok) {
-                    cfg.apk_path = saved_apk;
-                    cfg.readonly_files_dir = saved_ro;
-                }
-                RefreshVersionProfiles();
-                sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
-                PopulateEditsFromConfig();
-                if (ok) {
-                    SaveConfig(config_path, cfg);
-                    SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
-                } else {
-                    SetToast(L"Couldn't unpack APK", kColRed);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
-                }
-                StartAnimTimer();
-                InvalidateRect(hwnd, nullptr, FALSE);
+                ExtractApkFromPath(ReadEditText(ed_apk));
                 break;
             }
             case HitKind::BtnBrowseData: {
@@ -3459,7 +4158,7 @@ public:
                     std::filesystem::path norm;
                     std::string st;
                     if (NormalizeGameDataDir(dir, norm, st)) {
-                        cfg.readonly_files_dir = norm.string();
+                        cfg.readonly_files_dir = PathToUtf8(norm);
                         SetWindowTextW(ed_data, norm.c_str());
                         SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                         data_status = CheckGameDataStatus(cfg);
@@ -3475,7 +4174,7 @@ public:
             case HitKind::BtnOpenVersionDir: {
                 std::filesystem::path dir = cfg.active_version.empty()
                                                 ? GetPortBaseDir()
-                                                : (GetPortBaseDir() / "versions" / cfg.active_version);
+                                                : (GetPortBaseDir() / "versions" / Utf8ToPath(cfg.active_version));
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
                 ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3486,7 +4185,7 @@ public:
                 const std::wstring target_disp = target_id.empty() ? L"Default (legacy)" : Utf8ToWide(target_id);
                 const std::filesystem::path target_root = target_id.empty()
                                                               ? GetPortBaseDir()
-                                                              : (GetPortBaseDir() / "versions" / target_id);
+                                                              : (GetPortBaseDir() / "versions" / Utf8ToPath(target_id));
                 std::wstring msg =
                     L"Delete \"" + target_disp + L"\"?\n\n" +
                     (target_id.empty()
@@ -3498,7 +4197,7 @@ public:
                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if (ans == IDYES) {
                     std::string st;
-                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, cfg.readonly_files_dir, st);
+                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, Utf8ToPath(cfg.readonly_files_dir), st);
                     if (ok) {
                         auto remaining = ListVersionProfiles(GetPortBaseDir());
                         if (!remaining.empty()) {
@@ -3509,6 +4208,7 @@ public:
                             cfg.readonly_files_dir.clear();
                             cfg.userdata_dir.clear();
                             cfg.work_bins_dir.clear();
+                            cfg.online_mode = false;
                             ApplyPortableDefaultPaths(cfg);
                         }
                         SaveConfig(config_path, cfg);
@@ -3540,7 +4240,7 @@ public:
                 if (PickSaveFilesDialog(hwnd, L"Import save file",
                                         L"RR3 Save Files (*.dat;*.zip)\0*.dat;*.zip\0All Files (*.*)\0*.*\0", files)) {
                     std::string st;
-                    bool ok = ImportSaveFiles(files, cfg.userdata_dir, st);
+                    bool ok = ImportSaveFiles(files, Utf8ToPath(cfg.userdata_dir), st);
                     data_status = CheckGameDataStatus(cfg);
                     SetToast(ok ? L"Save imported" : L"Import failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Import complete" : L"Import failed",
@@ -3555,26 +4255,67 @@ public:
                                    L"RR3 Save File (*.dat)\0*.dat\0Full Save Backup (*.zip)\0*.zip\0",
                                    L"character.2.dat", dst)) {
                     std::string st;
-                    bool ok = ExportSaveFile(cfg.userdata_dir, dst, st);
+                    bool ok = ExportSaveFile(Utf8ToPath(cfg.userdata_dir), dst, st);
                     SetToast(ok ? L"Save exported" : L"Export failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Export complete" : L"Export failed",
                                 MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
                 }
                 break;
             }
+            case HitKind::BtnRestoreBackup: {
+                ReadEditsToConfig();
+                const auto ud_p = Utf8ToPath(cfg.userdata_dir);
+                const auto backups = ListSaveBackups(ud_p);
+                if (backups.empty()) {
+                    SetToast(L"No backups yet", kColAmber);
+                    break;
+                }
+                std::vector<std::wstring> items;
+                items.reserve(backups.size());
+                for (const auto& b : backups) {
+                    items.push_back(Utf8ToWide(b.display_label));
+                }
+                RECT anchor = FindZoneRect(kind);
+                anchor.left = anchor.right - S(280);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, anchor, items, 0, pal);
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && pick < static_cast<int>(backups.size())) {
+                    const auto& sel = backups[pick];
+                    std::wstring msg = L"Restore save backup?\n\n" + Utf8ToWide(sel.display_label) +
+                                       L"\n\nYour current save will be backed up first.";
+                    if (MessageBoxW(hwnd, msg.c_str(), L"Restore save backup",
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                        std::string st;
+                        bool ok = RestoreSaveBackup(sel.path, ud_p, st);
+                        data_status = CheckGameDataStatus(cfg);
+                        SetToast(ok ? L"Save restored" : L"Restore failed", ok ? kColGreen : kColRed);
+                        MessageBoxW(hwnd, Utf8ToWide(st).c_str(),
+                                    ok ? L"Restore complete" : L"Restore failed",
+                                    MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+                    }
+                }
+                break;
+            }
             case HitKind::BtnOpenSaveDir: {
                 ReadEditsToConfig();
-                auto doc = std::filesystem::path(cfg.userdata_dir) / "doc";
+                auto doc = Utf8ToPath(cfg.userdata_dir) / "doc";
                 std::error_code ec;
                 std::filesystem::create_directories(doc, ec);
                 ShellExecuteW(hwnd, L"open", doc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             }
+            case HitKind::BtnOpenScreenshotsDir: {
+                auto shots = GetPortBaseDir() / "screenshots";
+                std::error_code ec;
+                std::filesystem::create_directories(shots, ec);
+                ShellExecuteW(hwnd, L"open", shots.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
             case HitKind::ToggleAutoUpdate:
+                ReadEditsToConfig();
                 cfg.auto_install_updates = !cfg.auto_install_updates;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
-                dirty = true;
-                SaveConfig(config_path, cfg);
+                dirty = !SaveConfig(config_path, cfg);
                 SetToast(cfg.auto_install_updates ? L"Auto-update on" : L"Auto-update off", kColGreen);
                 StartAnimTimer();
                 break;
@@ -3609,13 +4350,23 @@ public:
                 sp_quality.target = static_cast<float>(static_cast<int>(cfg.quality_preset));
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
+                sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
                 sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
+                sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
+                sp_msaa.target = 0.0f;
+                sp_aa_mode.target = static_cast<float>(static_cast<int>(cfg.aa_mode));
+                sp_tonemap.target = static_cast<float>(static_cast<int>(cfg.tonemap));
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                sp_smooth_pedals.target = cfg.smooth_pedals ? 1.0f : 0.0f;
+                sp_input_tel.target = cfg.show_input_telemetry ? 1.0f : 0.0f;
                 sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
                 sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
                 sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                sp_wheel_enabled.target = cfg.wheel_enabled ? 1.0f : 0.0f;
+                sp_wheel_invert.target = cfg.wheel_invert_pedals ? 1.0f : 0.0f;
+                sp_wheel_combined.target = cfg.wheel_combined_pedals ? 1.0f : 0.0f;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();
@@ -3627,11 +4378,13 @@ public:
                 ReadEditsToConfig();
                 const auto base = GetPortBaseDir();
                 std::error_code ec;
-                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                if (!cfg.active_version.empty() ||
+                    std::filesystem::is_directory(base / "userdata", ec) ||
+                    std::filesystem::is_directory(base / "work_bins", ec)) {
                     SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 bool ok = SaveConfig(config_path, cfg);
-                data_status = CheckGameDataStatus(cfg);
+                PopulateEditsFromConfig();
                 dirty = !ok;
                 SetToast(ok ? L"Settings saved" : L"Couldn't save settings", ok ? kColGreen : kColRed);
                 break;
@@ -3640,7 +4393,9 @@ public:
                 ReadEditsToConfig();
                 const auto base = GetPortBaseDir();
                 std::error_code ec;
-                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                if (!cfg.active_version.empty() ||
+                    std::filesystem::is_directory(base / "userdata", ec) ||
+                    std::filesystem::is_directory(base / "work_bins", ec)) {
                     SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 SaveConfig(config_path, cfg);
@@ -3652,13 +4407,6 @@ public:
                     StartAnimTimer();
                     SetToast(L"Set up your Android game files first", kColAmber);
                     break;
-                }
-                if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
-                    cfg.online_mode = true;
-                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
-                        SaveVersionProfileMeta(base, cfg.active_version, cfg);
-                    }
-                    SaveConfig(config_path, cfg);
                 }
                 StopWinterMusic(true);
                 launch_requested = true;
@@ -3679,6 +4427,99 @@ public:
             app = reinterpret_cast<ConfiguratorApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         return app ? app->WndProc(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void ExtractApkFromPath(const std::string& chosen_apk) {
+        const std::string chosen_data = ReadEditText(ed_data);
+        if (chosen_apk.empty()) {
+            SetToast(L"Pick an APK file first", kColRed);
+            return;
+        }
+        const std::string saved_apk = cfg.apk_path;
+        const std::string saved_ro = cfg.readonly_files_dir;
+        cfg.readonly_files_dir = chosen_data;
+
+        SetToast(L"Unpacking APK...");
+        UpdateWindow(hwnd);
+        std::string profile_id;
+        std::string st;
+        bool ok = ExtractApkToVersionProfile(Utf8ToPath(chosen_apk), GetPortBaseDir(), cfg, profile_id, st);
+        if (!ok) {
+            cfg.apk_path = saved_apk;
+            cfg.readonly_files_dir = saved_ro;
+        }
+        RefreshVersionProfiles();
+        sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+        PopulateEditsFromConfig();
+        if (ok) {
+            SaveConfig(config_path, cfg);
+            SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
+        } else {
+            SetToast(L"Couldn't unpack APK", kColRed);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
+        }
+        StartAnimTimer();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void HandleDroppedFiles(HDROP hdrop) {
+        const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::filesystem::path> dropped;
+        dropped.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring buf(len + 1, L'\0');
+            if (DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+                buf.resize(len);
+                dropped.emplace_back(buf);
+            }
+        }
+        DragFinish(hdrop);
+
+        const DropClassification cls = ClassifyDroppedPaths(dropped);
+        if (cls.kind == DroppedItemKind::None) {
+            SetToast(L"Drop an APK, save file, or data folder", kColAmber);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+
+        ReadEditsToConfig();
+        if (active_tab != 3) {
+            active_tab = 3;
+            sp_nav_y.target = 3.0f;
+            UpdateTabVisibility();
+            StartAnimTimer();
+        }
+
+        if (cls.kind == DroppedItemKind::Apk) {
+            SetWindowTextW(ed_apk, cls.single_path.c_str());
+            ExtractApkFromPath(PathToUtf8(cls.single_path));
+        } else if (cls.kind == DroppedItemKind::SaveFiles) {
+            std::string st;
+            bool ok = ImportSaveFiles(cls.save_files, Utf8ToPath(cfg.userdata_dir), st);
+            data_status = CheckGameDataStatus(cfg);
+            SetToast(ok ? L"Save imported" : L"Import failed", ok ? kColGreen : kColRed);
+            MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Import complete" : L"Import failed",
+                        MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (cls.kind == DroppedItemKind::DataFolder) {
+            std::filesystem::path norm;
+            std::string st;
+            if (NormalizeGameDataDir(cls.single_path, norm, st)) {
+                cfg.readonly_files_dir = PathToUtf8(norm);
+                SetWindowTextW(ed_data, norm.c_str());
+                SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                data_status = CheckGameDataStatus(cfg);
+                SaveConfig(config_path, cfg);
+                SetToast(L"Data folder set", kColGreen);
+            } else {
+                SetToast(L"No .depot folder found", kColRed);
+                MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Data folder", MB_OK | MB_ICONWARNING);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
     }
 
     LRESULT WndProc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -3819,7 +4660,23 @@ public:
                         HandleAction(pk, pi);
                     }
                 }
-                StartAnimTimer();
+                if (IsWindow(hwnd)) {
+                    StartAnimTimer();
+                }
+                return 0;
+            }
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE: {
+                if (dragging_slider != HitKind::None || pressed_kind != HitKind::None) {
+                    dragging_slider = HitKind::None;
+                    pressed_kind = HitKind::None;
+                    pressed_index = -1;
+                    sp_press.target = 1.0f;
+                    if (IsWindow(hwnd)) {
+                        StartAnimTimer();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
                 return 0;
             }
             case WM_KEYDOWN:
@@ -3853,6 +4710,9 @@ public:
                 }
                 break;
             }
+            case WM_DROPFILES:
+                HandleDroppedFiles(reinterpret_cast<HDROP>(wp));
+                return 0;
             case WM_DESTROY:
                 alive_flag->store(false, std::memory_order_release);
                 StopWinterMusic(true);
@@ -3885,7 +4745,8 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
     app.active_tab = std::clamp(opts.initial_tab, 0, 4);
-    app.controls_subtab = std::clamp(opts.initial_controls_subtab, 0, 1);
+    app.graphics_subtab = (app.active_tab == 1) ? std::clamp(opts.initial_controls_subtab, 0, 1) : 0;
+    app.controls_subtab = (app.active_tab == 2) ? std::clamp(opts.initial_controls_subtab, 0, 2) : 0;
     app.screenshot_out = opts.screenshot_out;
     app.update_popup_screenshot = opts.update_popup_screenshot;
     app.disable_update_check = opts.disable_update_check;

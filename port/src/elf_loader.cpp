@@ -204,6 +204,38 @@ bool ElfLoader::DetectElfArch(const std::filesystem::path& path, GuestArch& out_
     return false;
 }
 
+std::string ElfLoader::ComputeBufferSha256(const uint8_t* data, size_t size) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return {};
+    if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return {};
+    }
+
+    size_t offset = 0;
+    constexpr size_t kChunk = 16u * 1024u * 1024u;
+    while (offset < size) {
+        const size_t step = std::min(kChunk, size - offset);
+        BCryptHashData(hash, const_cast<PUCHAR>(data + offset), static_cast<ULONG>(step), 0);
+        offset += step;
+    }
+
+    uint8_t digest[32]{};
+    BCryptFinishHash(hash, digest, sizeof(digest), 0);
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xFu]);
+    }
+    return out;
+}
+
 std::string ElfLoader::ComputeFileSha256(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return {};
@@ -258,9 +290,13 @@ void ElfLoader::RegisterHostData(const std::string& name, void* host_ptr) {
 }
 
 LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
+    auto p_utf8 = [](const std::filesystem::path& p) {
+        const auto u8 = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    };
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in.is_open()) {
-        std::fprintf(stderr, "[ELF] Failed to open %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Failed to open %s\n", p_utf8(path).c_str());
         return nullptr;
     }
     const auto file_size = static_cast<size_t>(in.tellg());
@@ -270,7 +306,7 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     in.close();
 
     if (file_size < sizeof(Elf32Ehdr) || std::memcmp(file_data.data(), "\x7f""ELF", 4) != 0) {
-        std::fprintf(stderr, "[ELF] Invalid ELF header: %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Invalid ELF header: %s\n", p_utf8(path).c_str());
         return nullptr;
     }
 
@@ -278,21 +314,21 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     if (ei_class == 1) {
         // ---- ARMv7 ELF32 ----
         if (!cpu_.IsArm32()) {
-            std::fprintf(stderr, "[ELF] ELF32 module %s loaded into Arm64 CpuRuntime\n", path.string().c_str());
+            std::fprintf(stderr, "[ELF] ELF32 module %s loaded into Arm64 CpuRuntime\n", p_utf8(path).c_str());
             return nullptr;
         }
         Elf32Ehdr ehdr{};
         std::memcpy(&ehdr, file_data.data(), sizeof(ehdr));
         if (ehdr.e_machine != EM_ARM) {
-            std::fprintf(stderr, "[ELF] Not an ARM32 ELF32 (e_machine=%u): %s\n", ehdr.e_machine, path.string().c_str());
+            std::fprintf(stderr, "[ELF] Not an ARM32 ELF32 (e_machine=%u): %s\n", ehdr.e_machine, p_utf8(path).c_str());
             return nullptr;
         }
 
         LoadedModule mod;
         mod.is_elf32 = true;
         mod.path = path;
-        mod.name = path.filename().string();
-        mod.sha256_hex = ComputeFileSha256(path);
+        mod.name = p_utf8(path.filename());
+        mod.sha256_hex = ComputeBufferSha256(file_data.data(), file_data.size());
         mod.phnum = ehdr.e_phnum;
         mod.phentsize = ehdr.e_phentsize;
 
@@ -347,6 +383,11 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
         std::vector<Elf32Shdr> shdrs(ehdr.e_shnum);
         for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
             std::memcpy(&shdrs[i], file_data.data() + ehdr.e_shoff + static_cast<size_t>(i) * ehdr.e_shentsize, sizeof(Elf32Shdr));
+            // Register immutable allocated non-writable, non-executable sections (e.g. .rodata) for JIT constant folding.
+            if ((shdrs[i].sh_flags & 0x7u) == 0x2u && shdrs[i].sh_addr != 0 && shdrs[i].sh_size > 0) {
+                cpu_.AddReadOnlyRange(mod.load_bias + shdrs[i].sh_addr,
+                                      mod.load_bias + shdrs[i].sh_addr + shdrs[i].sh_size);
+            }
         }
         const char* shstr = (ehdr.e_shstrndx < ehdr.e_shnum)
                                 ? reinterpret_cast<const char*>(file_data.data() + shdrs[ehdr.e_shstrndx].sh_offset)
@@ -461,19 +502,19 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     Elf64Ehdr ehdr{};
     std::memcpy(&ehdr, file_data.data(), sizeof(ehdr));
     if (ehdr.e_ident[4] != 2 || ehdr.e_machine != EM_AARCH64) {
-        std::fprintf(stderr, "[ELF] Not an AArch64 ELF64: %s\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] Not an AArch64 ELF64: %s\n", p_utf8(path).c_str());
         return nullptr;
     }
     if (cpu_.IsArm32()) {
-        std::fprintf(stderr, "[ELF] ELF64 module %s loaded into Arm32 CpuRuntime\n", path.string().c_str());
+        std::fprintf(stderr, "[ELF] ELF64 module %s loaded into Arm32 CpuRuntime\n", p_utf8(path).c_str());
         return nullptr;
     }
 
     LoadedModule mod;
     mod.is_elf32 = false;
     mod.path = path;
-    mod.name = path.filename().string();
-    mod.sha256_hex = ComputeFileSha256(path);
+    mod.name = p_utf8(path.filename());
+    mod.sha256_hex = ComputeBufferSha256(file_data.data(), file_data.size());
     mod.phnum = ehdr.e_phnum;
     mod.phentsize = ehdr.e_phentsize;
 
@@ -526,6 +567,11 @@ LoadedModule* ElfLoader::LoadModule(const std::filesystem::path& path) {
     std::vector<Elf64Shdr> shdrs(ehdr.e_shnum);
     for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
         std::memcpy(&shdrs[i], file_data.data() + ehdr.e_shoff + static_cast<size_t>(i) * ehdr.e_shentsize, sizeof(Elf64Shdr));
+        // Register immutable allocated non-writable, non-executable sections (e.g. .rodata) for JIT constant folding.
+        if ((shdrs[i].sh_flags & 0x7ULL) == 0x2ULL && shdrs[i].sh_addr != 0 && shdrs[i].sh_size > 0) {
+            cpu_.AddReadOnlyRange(mod.load_bias + shdrs[i].sh_addr,
+                                  mod.load_bias + shdrs[i].sh_addr + shdrs[i].sh_size);
+        }
     }
     const auto& shstr_hdr = shdrs[ehdr.e_shstrndx];
     const char* shstr = reinterpret_cast<const char*>(file_data.data() + shstr_hdr.sh_offset);
