@@ -75,7 +75,9 @@ struct JniObject {
     std::string class_name;
     uint32_t local_refs = 1;
     uint32_t global_refs = 0;
-    bool pinned = false;
+    uint32_t pin_count = 0;
+
+    mutable std::mutex obj_mtx;
 
     // Instance fields & arbitrary C++ payload (e.g. DirectWrite font handle, bitmap, etc.)
     std::unordered_map<std::string, JniVal> fields;
@@ -101,6 +103,7 @@ struct JniObject {
 
     ~JniObject();
     void* DirectDataPtr() {
+        std::lock_guard<std::mutex> lk(obj_mtx);
         if (external_direct_ptr) return external_direct_ptr;
         if (guest_bytes) return guest_bytes;
         return static_cast<void*>(bytes.data());
@@ -135,6 +138,9 @@ public:
 
     std::shared_ptr<JniObject> GetJniObject(uint64_t handle);
     void PinHandle(uint64_t handle);
+    void UnpinHandle(uint64_t handle);
+    void PushLocalFrame();
+    uint64_t PopLocalFrame(uint64_t keep = 0);
 
     // Field helpers for C++ shims.
     JniVal GetInstanceField(uint64_t obj, const std::string& field_name);
@@ -188,7 +194,8 @@ private:
     std::vector<JniVal> ExtractArgsVaList(CpuContext& c, const std::vector<char>& types, uint64_t valist_addr);
     std::vector<JniVal> ExtractArgsArray(const std::vector<char>& types, uint64_t jvalues_addr);
     void DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
-                            const std::vector<JniVal>& args, char expected_ret);
+                            const std::vector<JniVal>& args, char expected_ret,
+                            bool is_nonvirtual = false);
     void WriteReturnValue(CpuContext& c, const JniVal& v, char ret_type);
 
     CpuRuntime& cpu_;

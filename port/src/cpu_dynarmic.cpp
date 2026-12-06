@@ -475,7 +475,7 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     Dynarmic::A64::Jit* jit = nullptr;
     uint64_t* tpidr_ptr = nullptr;
 
-    void CheckAddr(Dynarmic::A64::VAddr vaddr, const char* op) {
+    bool CheckAddr(Dynarmic::A64::VAddr vaddr, const char* op) {
         if (vaddr < 0x10000) {
             std::fprintf(stderr,
                          "[CPU FAULT] %s invalid addr=0x%016llx PC=0x%016llx LR=0x%016llx SP=0x%016llx\n"
@@ -494,93 +494,92 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
                 std::abort();
             }
             jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            return false;
         }
+        return true;
     }
 
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
-        if (vaddr < 0x10000) {
-            CheckAddr(vaddr, "ReadCode");
-            return std::nullopt;
-        }
+        if (!CheckAddr(vaddr, "ReadCode")) return std::nullopt;
         uint32_t val = 0;
         std::memcpy(&val, reinterpret_cast<const void*>(vaddr), sizeof(val));
         return val;
     }
 
     uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read8");
+        if (!CheckAddr(vaddr, "Read8")) return 0;
         uint8_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(vaddr), sizeof(v));
         return v;
     }
     uint16_t MemoryRead16(Dynarmic::A64::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read16");
+        if (!CheckAddr(vaddr, "Read16")) return 0;
         uint16_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(vaddr), sizeof(v));
         return v;
     }
     uint32_t MemoryRead32(Dynarmic::A64::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read32");
+        if (!CheckAddr(vaddr, "Read32")) return 0;
         uint32_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(vaddr), sizeof(v));
         return v;
     }
     uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read64");
+        if (!CheckAddr(vaddr, "Read64")) return 0;
         uint64_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(vaddr), sizeof(v));
         return v;
     }
     Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read128");
+        if (!CheckAddr(vaddr, "Read128")) return {0, 0};
         Dynarmic::A64::Vector v{0, 0};
         std::memcpy(&v, reinterpret_cast<const void*>(vaddr), sizeof(v));
         return v;
     }
 
     void MemoryWrite8(Dynarmic::A64::VAddr vaddr, uint8_t value) override {
-        CheckAddr(vaddr, "Write8");
+        if (!CheckAddr(vaddr, "Write8")) return;
         std::memcpy(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
     }
     void MemoryWrite16(Dynarmic::A64::VAddr vaddr, uint16_t value) override {
-        CheckAddr(vaddr, "Write16");
+        if (!CheckAddr(vaddr, "Write16")) return;
         std::memcpy(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
     }
     void MemoryWrite32(Dynarmic::A64::VAddr vaddr, uint32_t value) override {
-        CheckAddr(vaddr, "Write32");
+        if (!CheckAddr(vaddr, "Write32")) return;
         std::memcpy(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
     }
     void MemoryWrite64(Dynarmic::A64::VAddr vaddr, uint64_t value) override {
-        CheckAddr(vaddr, "Write64");
+        if (!CheckAddr(vaddr, "Write64")) return;
         std::memcpy(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
     }
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
-        CheckAddr(vaddr, "Write128");
+        if (!CheckAddr(vaddr, "Write128")) return;
         std::memcpy(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
     }
 
     bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, uint8_t value, uint8_t expected) override {
-        CheckAddr(vaddr, "WriteExcl8");
+        if (!CheckAddr(vaddr, "WriteExcl8")) return false;
         auto* p = reinterpret_cast<volatile char*>(vaddr);
         return _InterlockedCompareExchange8(p, static_cast<char>(value), static_cast<char>(expected)) == static_cast<char>(expected);
     }
     bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, uint16_t value, uint16_t expected) override {
-        CheckAddr(vaddr, "WriteExcl16");
+        if (!CheckAddr(vaddr, "WriteExcl16")) return false;
         auto* p = reinterpret_cast<volatile short*>(vaddr);
         return _InterlockedCompareExchange16(p, static_cast<short>(value), static_cast<short>(expected)) == static_cast<short>(expected);
     }
     bool MemoryWriteExclusive32(Dynarmic::A64::VAddr vaddr, uint32_t value, uint32_t expected) override {
-        CheckAddr(vaddr, "WriteExcl32");
+        if (!CheckAddr(vaddr, "WriteExcl32")) return false;
         auto* p = reinterpret_cast<volatile long*>(vaddr);
         return _InterlockedCompareExchange(p, static_cast<long>(value), static_cast<long>(expected)) == static_cast<long>(expected);
     }
     bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, uint64_t value, uint64_t expected) override {
-        CheckAddr(vaddr, "WriteExcl64");
+        if (!CheckAddr(vaddr, "WriteExcl64")) return false;
         auto* p = reinterpret_cast<volatile long long*>(vaddr);
         return _InterlockedCompareExchange64(p, static_cast<long long>(value), static_cast<long long>(expected)) == static_cast<long long>(expected);
     }
     bool MemoryWriteExclusive128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override {
-        CheckAddr(vaddr, "WriteExcl128");
+        if (!CheckAddr(vaddr, "WriteExcl128")) return false;
         long long comparand[2] = {static_cast<long long>(expected[0]), static_cast<long long>(expected[1])};
         return _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(vaddr),
                                               static_cast<long long>(value[1]),
@@ -684,7 +683,7 @@ struct GuestCallbacks32 final : Dynarmic::A32::UserCallbacks {
     Dynarmic::A32::Jit* jit = nullptr;
     uint32_t* tpidr_ptr = nullptr;
 
-    void CheckAddr(Dynarmic::A32::VAddr vaddr, const char* op) {
+    bool CheckAddr(Dynarmic::A32::VAddr vaddr, const char* op) {
         if (vaddr < 0x10000u) {
             const auto& r = jit->Regs();
             std::fprintf(stderr,
@@ -697,78 +696,77 @@ struct GuestCallbacks32 final : Dynarmic::A32::UserCallbacks {
                 std::abort();
             }
             jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            return false;
         }
+        return true;
     }
 
     std::optional<uint32_t> MemoryReadCode(Dynarmic::A32::VAddr vaddr) override {
-        if (vaddr < 0x10000u) {
-            CheckAddr(vaddr, "ReadCode");
-            return std::nullopt;
-        }
+        if (!CheckAddr(vaddr, "ReadCode")) return std::nullopt;
         uint32_t val = 0;
         std::memcpy(&val, reinterpret_cast<const void*>(static_cast<uintptr_t>(vaddr)), sizeof(val));
         return val;
     }
 
     uint8_t MemoryRead8(Dynarmic::A32::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read8");
+        if (!CheckAddr(vaddr, "Read8")) return 0;
         uint8_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(vaddr)), sizeof(v));
         return v;
     }
     uint16_t MemoryRead16(Dynarmic::A32::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read16");
+        if (!CheckAddr(vaddr, "Read16")) return 0;
         uint16_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(vaddr)), sizeof(v));
         return v;
     }
     uint32_t MemoryRead32(Dynarmic::A32::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read32");
+        if (!CheckAddr(vaddr, "Read32")) return 0;
         uint32_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(vaddr)), sizeof(v));
         return v;
     }
     uint64_t MemoryRead64(Dynarmic::A32::VAddr vaddr) override {
-        CheckAddr(vaddr, "Read64");
+        if (!CheckAddr(vaddr, "Read64")) return 0;
         uint64_t v = 0;
         std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(vaddr)), sizeof(v));
         return v;
     }
 
     void MemoryWrite8(Dynarmic::A32::VAddr vaddr, uint8_t value) override {
-        CheckAddr(vaddr, "Write8");
+        if (!CheckAddr(vaddr, "Write8")) return;
         std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), &value, sizeof(value));
     }
     void MemoryWrite16(Dynarmic::A32::VAddr vaddr, uint16_t value) override {
-        CheckAddr(vaddr, "Write16");
+        if (!CheckAddr(vaddr, "Write16")) return;
         std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), &value, sizeof(value));
     }
     void MemoryWrite32(Dynarmic::A32::VAddr vaddr, uint32_t value) override {
-        CheckAddr(vaddr, "Write32");
+        if (!CheckAddr(vaddr, "Write32")) return;
         std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), &value, sizeof(value));
     }
     void MemoryWrite64(Dynarmic::A32::VAddr vaddr, uint64_t value) override {
-        CheckAddr(vaddr, "Write64");
+        if (!CheckAddr(vaddr, "Write64")) return;
         std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), &value, sizeof(value));
     }
 
     bool MemoryWriteExclusive8(Dynarmic::A32::VAddr vaddr, uint8_t value, uint8_t expected) override {
-        CheckAddr(vaddr, "WriteExcl8");
+        if (!CheckAddr(vaddr, "WriteExcl8")) return false;
         auto* p = reinterpret_cast<volatile char*>(static_cast<uintptr_t>(vaddr));
         return _InterlockedCompareExchange8(p, static_cast<char>(value), static_cast<char>(expected)) == static_cast<char>(expected);
     }
     bool MemoryWriteExclusive16(Dynarmic::A32::VAddr vaddr, uint16_t value, uint16_t expected) override {
-        CheckAddr(vaddr, "WriteExcl16");
+        if (!CheckAddr(vaddr, "WriteExcl16")) return false;
         auto* p = reinterpret_cast<volatile short*>(static_cast<uintptr_t>(vaddr));
         return _InterlockedCompareExchange16(p, static_cast<short>(value), static_cast<short>(expected)) == static_cast<short>(expected);
     }
     bool MemoryWriteExclusive32(Dynarmic::A32::VAddr vaddr, uint32_t value, uint32_t expected) override {
-        CheckAddr(vaddr, "WriteExcl32");
+        if (!CheckAddr(vaddr, "WriteExcl32")) return false;
         auto* p = reinterpret_cast<volatile long*>(static_cast<uintptr_t>(vaddr));
         return _InterlockedCompareExchange(p, static_cast<long>(value), static_cast<long>(expected)) == static_cast<long>(expected);
     }
     bool MemoryWriteExclusive64(Dynarmic::A32::VAddr vaddr, uint64_t value, uint64_t expected) override {
-        CheckAddr(vaddr, "WriteExcl64");
+        if (!CheckAddr(vaddr, "WriteExcl64")) return false;
         auto* p = reinterpret_cast<volatile long long*>(static_cast<uintptr_t>(vaddr));
         return _InterlockedCompareExchange64(p, static_cast<long long>(value), static_cast<long long>(expected)) == static_cast<long long>(expected);
     }
@@ -805,16 +803,55 @@ struct GuestCallbacks32 final : Dynarmic::A32::UserCallbacks {
     uint64_t GetTicksRemaining() override { return 1000000000ULL; }
 };
 
+} // namespace
+
+struct CpuRuntime::ProcIdPool {
+    std::mutex mtx;
+    std::array<bool, kMaxProcessorIds> in_use{};
+    size_t next_hint = 0;
+
+    size_t Acquire() {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (size_t i = 0; i < in_use.size(); ++i) {
+            size_t idx = (next_hint + i) % in_use.size();
+            if (!in_use[idx]) {
+                in_use[idx] = true;
+                next_hint = (idx + 1) % in_use.size();
+                return idx;
+            }
+        }
+        size_t idx = next_hint % in_use.size();
+        next_hint = (idx + 1) % in_use.size();
+        return idx;
+    }
+
+    void Release(size_t id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (id < in_use.size()) in_use[id] = false;
+    }
+};
+
+namespace {
+
 struct JitSlot {
+    std::shared_ptr<CpuRuntime::ProcIdPool> proc_pool;
+    size_t proc_id = kMaxProcessorIds;
     std::unique_ptr<GuestCallbacks> cb;
     std::unique_ptr<Dynarmic::A64::Jit> jit;
     std::unique_ptr<GuestCallbacks32> cb32;
     std::shared_ptr<Arm32Cp15> cp15;
     std::unique_ptr<Dynarmic::A32::Jit> jit32;
+
+    ~JitSlot() {
+        jit.reset();
+        jit32.reset();
+        if (proc_pool && proc_id < kMaxProcessorIds) {
+            proc_pool->Release(proc_id);
+        }
+    }
 };
 
 std::mutex g_svc_mutex;
-std::atomic<size_t> g_next_proc_id{0};
 
 } // namespace
 
@@ -1037,6 +1074,8 @@ double CpuContext::ArgCursor::NextF64() {
 // ---- ThreadState ----
 struct CpuRuntime::ThreadState {
     CpuRuntime* owner = nullptr;
+    std::shared_ptr<std::atomic<bool>> owner_alive;
+    bool owner_arm32 = false;
     uint8_t* stack_base = nullptr;
     uint64_t initial_sp = 0;
     uint8_t* tls_block = nullptr;
@@ -1047,9 +1086,12 @@ struct CpuRuntime::ThreadState {
 
     ~ThreadState() {
         slots.clear();
-        if (owner) {
+        if (owner && owner_alive && owner_alive->load(std::memory_order_acquire)) {
             if (stack_base) owner->FreeVirtual(stack_base);
             if (tls_block) owner->FreeVirtual(tls_block);
+        } else if (!owner_arm32) {
+            if (stack_base) VirtualFree(stack_base, 0, MEM_RELEASE);
+            if (tls_block) VirtualFree(tls_block, 0, MEM_RELEASE);
         }
         stack_base = nullptr;
         tls_block = nullptr;
@@ -1060,7 +1102,10 @@ namespace {
 thread_local std::unique_ptr<CpuRuntime::ThreadState> tls_thread_state;
 } // namespace
 
-CpuRuntime::CpuRuntime(GuestArch arch) : arch_(arch) {
+CpuRuntime::CpuRuntime(GuestArch arch)
+    : arch_(arch),
+      proc_ids_(std::make_shared<ProcIdPool>()),
+      alive_(std::make_shared<std::atomic<bool>>(true)) {
     if (arch_ == GuestArch::Arm32) {
         arena32_ = std::make_unique<Arena32>();
     }
@@ -1094,6 +1139,7 @@ CpuRuntime::~CpuRuntime() {
     if (tls_thread_state && tls_thread_state->owner == this) {
         tls_thread_state.reset();
     }
+    if (alive_) alive_->store(false, std::memory_order_release);
     if (trampoline_page_) {
         FreeVirtual(trampoline_page_);
         trampoline_page_ = nullptr;
@@ -1129,12 +1175,38 @@ void* CpuRuntime::AllocGuestMem(size_t bytes, size_t align) {
     if (align <= 16) return std::malloc(req);
     size_t a = 16;
     while (a < align && a < (1ULL << 24)) a <<= 1;
-    return _aligned_malloc(req, a);
+    void* p = _aligned_malloc(req, a);
+    if (p) {
+        std::lock_guard<std::mutex> lk(aligned_mtx64_);
+        aligned_allocs64_[p] = a;
+        aligned_count64_.store(aligned_allocs64_.size(), std::memory_order_release);
+    }
+    return p;
 }
 
 void* CpuRuntime::ReallocGuestMem(void* ptr, size_t new_bytes) {
     if (arena32_) {
         return arena32_->impl.ReallocMem(ptr, new_bytes);
+    }
+    if (!ptr) return std::malloc(new_bytes ? new_bytes : 1);
+    if (aligned_count64_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(aligned_mtx64_);
+        auto it = aligned_allocs64_.find(ptr);
+        if (it != aligned_allocs64_.end()) {
+            size_t a = it->second;
+            if (new_bytes == 0) {
+                aligned_allocs64_.erase(it);
+                aligned_count64_.store(aligned_allocs64_.size(), std::memory_order_release);
+                _aligned_free(ptr);
+                return nullptr;
+            }
+            void* np = _aligned_realloc(ptr, new_bytes, a);
+            if (np && np != ptr) {
+                aligned_allocs64_.erase(it);
+                aligned_allocs64_[np] = a;
+            }
+            return np;
+        }
     }
     return std::realloc(ptr, new_bytes);
 }
@@ -1144,6 +1216,16 @@ void CpuRuntime::FreeGuestMem(void* ptr) {
     if (arena32_) {
         arena32_->impl.FreeMem(ptr);
         return;
+    }
+    if (aligned_count64_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(aligned_mtx64_);
+        auto it = aligned_allocs64_.find(ptr);
+        if (it != aligned_allocs64_.end()) {
+            aligned_allocs64_.erase(it);
+            aligned_count64_.store(aligned_allocs64_.size(), std::memory_order_release);
+            _aligned_free(ptr);
+            return;
+        }
     }
     std::free(ptr);
 }
@@ -1220,6 +1302,8 @@ CpuRuntime::ThreadState& CpuRuntime::GetOrCreateThreadState() {
     if (!tls_thread_state || tls_thread_state->owner != this) {
         auto st = std::make_unique<ThreadState>();
         st->owner = this;
+        st->owner_alive = alive_;
+        st->owner_arm32 = (arch_ == GuestArch::Arm32);
         const size_t stack_sz = (arch_ == GuestArch::Arm32) ? kGuestStackSize32 : kGuestStackSize64;
         st->stack_base = static_cast<uint8_t*>(AllocVirtual(stack_sz));
         st->initial_sp = (reinterpret_cast<uint64_t>(st->stack_base) + stack_sz - 0x100) & ~15ULL;
@@ -1283,13 +1367,15 @@ uint64_t CpuRuntime::CallGuestA64(uint64_t addr,
 
     if (depth >= st.slots.size()) {
         auto slot = std::make_unique<JitSlot>();
+        slot->proc_pool = proc_ids_;
+        slot->proc_id = proc_ids_->Acquire();
         slot->cb = std::make_unique<GuestCallbacks>();
         slot->cb->runtime = this;
         slot->cb->tpidr_ptr = &st.tls_addr;
 
         Dynarmic::A64::UserConfig cfg;
         cfg.callbacks = slot->cb.get();
-        cfg.processor_id = g_next_proc_id.fetch_add(1) % kMaxProcessorIds;
+        cfg.processor_id = slot->proc_id;
         cfg.global_monitor = exclusive_monitor_.get();
         cfg.tpidr_el0 = &st.tls_addr;
         cfg.tpidrro_el0 = &st.tls_addr;
@@ -1352,6 +1438,8 @@ uint64_t CpuRuntime::CallGuestA32(uint64_t addr, const uint32_t* words, size_t n
 
     if (depth >= st.slots.size()) {
         auto slot = std::make_unique<JitSlot>();
+        slot->proc_pool = proc_ids_;
+        slot->proc_id = proc_ids_->Acquire();
         slot->cb32 = std::make_unique<GuestCallbacks32>();
         slot->cb32->runtime = this;
         slot->cb32->tpidr_ptr = &st.tls_addr32;
@@ -1359,7 +1447,7 @@ uint64_t CpuRuntime::CallGuestA32(uint64_t addr, const uint32_t* words, size_t n
 
         Dynarmic::A32::UserConfig cfg;
         cfg.callbacks = slot->cb32.get();
-        cfg.processor_id = g_next_proc_id.fetch_add(1) % kMaxProcessorIds;
+        cfg.processor_id = slot->proc_id;
         cfg.global_monitor = exclusive_monitor_.get();
         cfg.arch_version = Dynarmic::A32::ArchVersion::v8;
         cfg.enable_cycle_counting = false;

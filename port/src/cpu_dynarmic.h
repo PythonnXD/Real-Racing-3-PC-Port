@@ -1,11 +1,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Dynarmic {
@@ -179,6 +182,7 @@ public:
     // Memory diagnostics hook.
     void SetFaultFatal(bool fatal) { fault_fatal_ = fatal; }
     bool IsFaultFatal() const { return fault_fatal_; }
+    std::shared_ptr<std::atomic<bool>> AliveToken() const { return alive_; }
     void SetSvcProfileEnabled(bool enabled) { profile_svc_enabled_ = enabled; }
     void ResetSvcProfile();
     void DumpTopSvcs(int frame_num, double frame_ms, int top_n = 8) const;
@@ -188,6 +192,7 @@ public:
 
     struct ThreadState;
     struct Arena32;
+    struct ProcIdPool;
 
 private:
     ThreadState& GetOrCreateThreadState();
@@ -216,6 +221,11 @@ private:
     };
     std::vector<SvcEntry> svc_table_;
     std::unique_ptr<Dynarmic::ExclusiveMonitor> exclusive_monitor_;
+    std::shared_ptr<ProcIdPool> proc_ids_;
+    std::shared_ptr<std::atomic<bool>> alive_;
+    std::mutex aligned_mtx64_;
+    std::unordered_map<void*, size_t> aligned_allocs64_;
+    std::atomic<size_t> aligned_count64_{0};
     bool fault_fatal_ = true;
     bool profile_svc_enabled_ = false;
 };

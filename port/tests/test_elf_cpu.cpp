@@ -247,6 +247,32 @@ void TestArm32JitThumbCp15AndReentrancy() {
     cpu.FreeVirtual(arm_mem);
     std::printf("  [PASS] test_arm32_jit_thumb_cp15_and_reentrancy (canary=0x%08x)\n", expected);
 }
+void TestArm64AlignedAllocAndNonFatalFault() {
+    CpuRuntime cpu(GuestArch::Arm64);
+    void* p = cpu.AllocGuestMem(64, 64);
+    CHECK(p != nullptr && (reinterpret_cast<uintptr_t>(p) % 64) == 0);
+    std::memset(p, 0x5A, 64);
+    void* p2 = cpu.ReallocGuestMem(p, 256);
+    CHECK(p2 != nullptr && (reinterpret_cast<uintptr_t>(p2) % 64) == 0);
+    for (int i = 0; i < 64; ++i) CHECK(static_cast<uint8_t*>(p2)[i] == 0x5A);
+    cpu.FreeGuestMem(p2);
+
+    // Non-fatal null read halts cleanly without host AV.
+    cpu.SetFaultFatal(false);
+    void* code = cpu.AllocVirtual(4096);
+    CHECK(code != nullptr);
+    const uint32_t null_read_code[] = {
+        0xD2800200u, // mov x0, #0x10
+        0xF9400000u, // ldr x0, [x0]
+        0xD65F03C0u, // ret
+    };
+    std::memcpy(code, null_read_code, sizeof(null_read_code));
+    (void)cpu.CallGuest(reinterpret_cast<uint64_t>(code));
+    cpu.FreeVirtual(code);
+    cpu.SetFaultFatal(true);
+
+    std::printf("  [PASS] test_arm64_aligned_alloc_and_non_fatal_fault\n");
+}
 } // namespace
 
 int main() {
@@ -254,6 +280,7 @@ int main() {
     TestSvcThunkAndReentrancy();
     TestElfLoadRealLibs();
     TestArm32JitThumbCp15AndReentrancy();
+    TestArm64AlignedAllocAndNonFatalFault();
     std::printf("test_elf_cpu ALL PASSED\n");
     return 0;
 }

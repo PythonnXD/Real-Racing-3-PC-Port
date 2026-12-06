@@ -630,6 +630,131 @@ void TestArm32ArenaStatAndFileStub() {
     std::printf("  [PASS] test_arm32_arena_stat_and_file_stub (fd=%d)\n", static_cast<int>(raw_fd));
 }
 
+void TestBatch3BionicRegressions() {
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_b3_ud";
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_b3_ro";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::filesystem::create_directories(tmp_ro, ec);
+    {
+        std::ofstream f(tmp_ro / "sample.bin", std::ios::binary);
+        f << "ABCD";
+    }
+
+    // 1. ARM32: getauxval(AT_HWCAP), localeconv(), strtol overflow clamping + ERANGE.
+    {
+        LayeredVfs vfs;
+        vfs.Initialize(tmp_ro, tmp_ud, /*is_arm32=*/true);
+        CpuRuntime cpu(GuestArch::Arm32);
+        cpu.EnsureThreadInit();
+        ElfLoader loader(cpu);
+        BionicRuntime bionic(cpu, loader, vfs);
+        bionic.RegisterAll();
+
+        uint64_t fn_getauxval = loader.FindHostSymbol("getauxval");
+        uint64_t fn_localeconv = loader.FindHostSymbol("localeconv");
+        uint64_t fn_strtol = loader.FindHostSymbol("strtol");
+        CHECK(fn_getauxval && fn_localeconv && fn_strtol);
+
+        uint64_t hwcap = cpu.CallGuest(fn_getauxval, {16});
+        CHECK(hwcap == 0x000FB0D6ULL);
+
+        uint64_t lc_ptr = cpu.CallGuest(fn_localeconv, {});
+        CHECK(lc_ptr != 0 && lc_ptr < 0x100000000ULL);
+        uint32_t dp_ptr = 0;
+        std::memcpy(&dp_ptr, reinterpret_cast<const void*>(static_cast<uintptr_t>(lc_ptr)), 4);
+        CHECK(dp_ptr != 0 && std::strcmp(reinterpret_cast<const char*>(static_cast<uintptr_t>(dp_ptr)), ".") == 0);
+        char frac_digits = 0;
+        std::memcpy(&frac_digits, reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(lc_ptr)) + 41, 1);
+        CHECK(frac_digits == 127);
+
+        uint64_t big_num = cpu.InternGuestString("999999999999");
+        *cpu.CurrentThreadErrnoPtr() = 0;
+        uint32_t parsed = static_cast<uint32_t>(cpu.CallGuest(fn_strtol, {big_num, 0, 10}));
+        CHECK(parsed == 0x7FFFFFFFu);
+        CHECK(*cpu.CurrentThreadErrnoPtr() == 34); // ERANGE
+    }
+
+    // 2. ARM64: inflateReset preserves guest pointers, dlerror clears on read, tolower(EOF), setvbuf Bionic _IONBF.
+    {
+        LayeredVfs vfs;
+        vfs.Initialize(tmp_ro, tmp_ud);
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        BionicRuntime bionic(cpu, loader, vfs);
+        bionic.RegisterAll();
+
+        uint64_t fn_comp2 = loader.FindHostSymbol("compress2");
+        uint64_t fn_inf_init = loader.FindHostSymbol("inflateInit_");
+        uint64_t fn_inf = loader.FindHostSymbol("inflate");
+        uint64_t fn_inf_reset = loader.FindHostSymbol("inflateReset");
+        uint64_t fn_inf_end = loader.FindHostSymbol("inflateEnd");
+        uint64_t fn_dlopen = loader.FindHostSymbol("dlopen");
+        uint64_t fn_dlerror = loader.FindHostSymbol("dlerror");
+        uint64_t fn_tolower = loader.FindHostSymbol("tolower");
+        uint64_t fn_fopen = loader.FindHostSymbol("fopen");
+        uint64_t fn_setvbuf = loader.FindHostSymbol("setvbuf");
+        uint64_t fn_fclose = loader.FindHostSymbol("fclose");
+        CHECK(fn_comp2 && fn_inf_init && fn_inf && fn_inf_reset && fn_inf_end);
+        CHECK(fn_dlopen && fn_dlerror && fn_tolower && fn_fopen && fn_setvbuf && fn_fclose);
+
+        const char zmsg[] = "BATCH3_INFLATE_RESET_OK";
+        uint8_t zcomp[128]{}, zout[128]{};
+        uint64_t zcomp_len = sizeof(zcomp);
+        CHECK(static_cast<int>(cpu.CallGuest(fn_comp2, {
+            reinterpret_cast<uint64_t>(zcomp), reinterpret_cast<uint64_t>(&zcomp_len),
+            reinterpret_cast<uint64_t>(zmsg), sizeof(zmsg), 6
+        })) == 0);
+
+        alignas(8) uint8_t zs[112]{};
+        auto set_zs = [&]() {
+            uint64_t pin = reinterpret_cast<uint64_t>(zcomp);
+            uint32_t ain = static_cast<uint32_t>(zcomp_len);
+            uint64_t pout = reinterpret_cast<uint64_t>(zout);
+            uint32_t aout = sizeof(zout);
+            std::memcpy(zs + 0, &pin, 8);
+            std::memcpy(zs + 8, &ain, 4);
+            std::memcpy(zs + 24, &pout, 8);
+            std::memcpy(zs + 32, &aout, 4);
+        };
+        set_zs();
+        CHECK(static_cast<int>(cpu.CallGuest(fn_inf_init, {reinterpret_cast<uint64_t>(zs), 0, 112})) == 0);
+        CHECK(static_cast<int>(cpu.CallGuest(fn_inf, {reinterpret_cast<uint64_t>(zs), 4})) == 1);
+        std::memset(zout, 0, sizeof(zout));
+        set_zs(); // guest sets new buffers BEFORE inflateReset
+        CHECK(static_cast<int>(cpu.CallGuest(fn_inf_reset, {reinterpret_cast<uint64_t>(zs)})) == 0);
+        uint32_t ain_after = 0;
+        std::memcpy(&ain_after, zs + 8, 4);
+        CHECK(ain_after == static_cast<uint32_t>(zcomp_len));
+        CHECK(static_cast<int>(cpu.CallGuest(fn_inf, {reinterpret_cast<uint64_t>(zs), 4})) == 1);
+        CHECK(std::memcmp(zout, zmsg, sizeof(zmsg)) == 0);
+        CHECK(static_cast<int>(cpu.CallGuest(fn_inf_end, {reinterpret_cast<uint64_t>(zs)})) == 0);
+
+        // dlerror clears on read.
+        const char* bad_lib = "libdefinitely_missing_xyz.so";
+        CHECK(cpu.CallGuest(fn_dlopen, {reinterpret_cast<uint64_t>(bad_lib), 1}) == 0);
+        CHECK(cpu.CallGuest(fn_dlerror, {}) != 0);
+        CHECK(cpu.CallGuest(fn_dlerror, {}) == 0);
+
+        // tolower(EOF) returns EOF (-1).
+        CHECK(static_cast<int32_t>(cpu.CallGuest(fn_tolower, {static_cast<uint64_t>(static_cast<uint32_t>(-1))})) == -1);
+
+        // setvbuf translates Bionic _IONBF (2) and guards NULL FILE*.
+        CHECK(static_cast<int32_t>(cpu.CallGuest(fn_setvbuf, {0, 0, 2, 0})) == -1);
+        const char* spath = "/storage/rr3/sample.bin";
+        const char* smode = "rb";
+        uint64_t fp = cpu.CallGuest(fn_fopen, {reinterpret_cast<uint64_t>(spath), reinterpret_cast<uint64_t>(smode)});
+        CHECK(fp != 0);
+        CHECK(static_cast<int32_t>(cpu.CallGuest(fn_setvbuf, {fp, 0, 2, 0})) == 0);
+        CHECK(static_cast<int32_t>(cpu.CallGuest(fn_fclose, {fp})) == 0);
+    }
+
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::printf("  [PASS] test_batch3_bionic_regressions\n");
+}
+
 } // namespace
 
 int main() {
@@ -640,6 +765,7 @@ int main() {
     TestVfsGuiTierFallbackAndMkdir();
     TestOnlineWinsockLoopbackAndOfflineBlock();
     TestArm32ArenaStatAndFileStub();
+    TestBatch3BionicRegressions();
     TestRr3InitArrays();
     std::printf("test_bionic_vfs ALL PASSED\n");
     return 0;

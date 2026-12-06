@@ -946,38 +946,56 @@ struct HostThread {
 };
 
 std::mutex g_sync_map_mtx;
-std::unordered_map<uint64_t, std::unique_ptr<HostMutex>> g_mutexes;
-std::unordered_map<uint64_t, std::unique_ptr<HostCond>> g_conds;
-std::unordered_map<uint64_t, std::unique_ptr<HostRwLock>> g_rwlocks;
-std::unordered_map<uint64_t, std::unique_ptr<HostSem>> g_sems;
-std::unordered_map<uint64_t, std::unique_ptr<HostThread>> g_threads;
+std::unordered_map<uint64_t, std::shared_ptr<HostMutex>> g_mutexes;
+std::unordered_map<uint64_t, std::shared_ptr<HostCond>> g_conds;
+std::unordered_map<uint64_t, std::shared_ptr<HostRwLock>> g_rwlocks;
+std::unordered_map<uint64_t, std::shared_ptr<HostSem>> g_sems;
+std::unordered_map<uint64_t, std::shared_ptr<HostThread>> g_threads;
 std::atomic<uint64_t> g_next_tid{100};
 std::atomic<uint32_t> g_next_key{1};
 
-HostMutex& GetMutex(uint64_t addr) {
+std::shared_ptr<HostMutex> GetMutex(uint64_t addr) {
     std::lock_guard<std::mutex> lk(g_sync_map_mtx);
     auto& ptr = g_mutexes[addr];
-    if (!ptr) ptr = std::make_unique<HostMutex>();
-    return *ptr;
+    if (!ptr) ptr = std::make_shared<HostMutex>();
+    return ptr;
 }
-HostCond& GetCond(uint64_t addr) {
+std::shared_ptr<HostCond> GetCond(uint64_t addr) {
     std::lock_guard<std::mutex> lk(g_sync_map_mtx);
     auto& ptr = g_conds[addr];
-    if (!ptr) ptr = std::make_unique<HostCond>();
-    return *ptr;
+    if (!ptr) ptr = std::make_shared<HostCond>();
+    return ptr;
 }
-HostRwLock& GetRwLock(uint64_t addr) {
+std::shared_ptr<HostRwLock> GetRwLock(uint64_t addr) {
     std::lock_guard<std::mutex> lk(g_sync_map_mtx);
     auto& ptr = g_rwlocks[addr];
-    if (!ptr) ptr = std::make_unique<HostRwLock>();
-    return *ptr;
+    if (!ptr) ptr = std::make_shared<HostRwLock>();
+    return ptr;
 }
-HostSem& GetSem(uint64_t addr) {
+std::shared_ptr<HostSem> GetSem(uint64_t addr) {
     std::lock_guard<std::mutex> lk(g_sync_map_mtx);
     auto& ptr = g_sems[addr];
-    if (!ptr) ptr = std::make_unique<HostSem>();
-    return *ptr;
+    if (!ptr) ptr = std::make_shared<HostSem>();
+    return ptr;
 }
+
+struct Emutls32Map {
+    CpuRuntime* cpu = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::unordered_map<uint64_t, void*> slots;
+
+    void Clear() {
+        if (cpu && alive && alive->load(std::memory_order_acquire)) {
+            for (auto& kv : slots) {
+                if (kv.second) cpu->FreeGuestMem(kv.second);
+            }
+        }
+        slots.clear();
+    }
+
+    ~Emutls32Map() { Clear(); }
+};
+thread_local Emutls32Map tls_emutls32_map;
 
 thread_local std::unordered_map<uint32_t, uint64_t> tls_pthread_keys;
 thread_local std::unordered_map<uint64_t, std::vector<uint8_t>> tls_emutls_slots;
@@ -1112,6 +1130,63 @@ struct LinuxDlPhdrInfo32 {
     uint16_t _pad;
 };
 
+// Guest-side Bionic struct lconv layouts (10 char* pointers + 14 char flags).
+struct LinuxLconv64 {
+    uint64_t decimal_point;
+    uint64_t thousands_sep;
+    uint64_t grouping;
+    uint64_t int_curr_symbol;
+    uint64_t currency_symbol;
+    uint64_t mon_decimal_point;
+    uint64_t mon_thousands_sep;
+    uint64_t mon_grouping;
+    uint64_t positive_sign;
+    uint64_t negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+    char int_p_cs_precedes;
+    char int_p_sep_by_space;
+    char int_n_cs_precedes;
+    char int_n_sep_by_space;
+    char int_p_sign_posn;
+    char int_n_sign_posn;
+    char _pad[2];
+};
+
+struct LinuxLconv32 {
+    uint32_t decimal_point;
+    uint32_t thousands_sep;
+    uint32_t grouping;
+    uint32_t int_curr_symbol;
+    uint32_t currency_symbol;
+    uint32_t mon_decimal_point;
+    uint32_t mon_thousands_sep;
+    uint32_t mon_grouping;
+    uint32_t positive_sign;
+    uint32_t negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+    char int_p_cs_precedes;
+    char int_p_sep_by_space;
+    char int_n_cs_precedes;
+    char int_n_sep_by_space;
+    char int_p_sign_posn;
+    char int_n_sign_posn;
+    char _pad[2];
+};
+
 // Static data page layout (4096 bytes allocated via cpu_.AllocVirtual so < 4GB in Arm32).
 struct BionicDataPage {
     alignas(16) uint8_t sF[3 * 152]; // +0
@@ -1138,6 +1213,10 @@ struct BionicDataPage {
     uint32_t hostent32_addr_ptrs[2];
     uint32_t hostent32_alias_ptrs[1];
     char ctime_buf[64];
+    char lconv_dot[2];
+    char lconv_empty[2];
+    LinuxLconv64 lconv64;
+    LinuxLconv32 lconv32;
 };
 static_assert(sizeof(BionicDataPage) <= 4096, "BionicDataPage must fit in one 4KB page");
 
@@ -1205,6 +1284,40 @@ BionicRuntime::BionicRuntime(CpuRuntime& cpu, ElfLoader& loader, LayeredVfs& vfs
     canary = (canary & ~0xFFULL) | 0x52523300ULL;
     dp->stack_chk_guard64 = canary;
     dp->stack_chk_guard32 = static_cast<uint32_t>(canary);
+
+    dp->lconv_dot[0] = '.';
+    dp->lconv_dot[1] = '\0';
+    dp->lconv_empty[0] = '\0';
+    const uint64_t dot_addr = reinterpret_cast<uint64_t>(dp->lconv_dot);
+    const uint64_t empty_addr = reinterpret_cast<uint64_t>(dp->lconv_empty);
+    auto init_lconv = [](auto& lc, auto dot_p, auto empty_p) {
+        lc.decimal_point = dot_p;
+        lc.thousands_sep = empty_p;
+        lc.grouping = empty_p;
+        lc.int_curr_symbol = empty_p;
+        lc.currency_symbol = empty_p;
+        lc.mon_decimal_point = empty_p;
+        lc.mon_thousands_sep = empty_p;
+        lc.mon_grouping = empty_p;
+        lc.positive_sign = empty_p;
+        lc.negative_sign = empty_p;
+        lc.int_frac_digits = 127;
+        lc.frac_digits = 127;
+        lc.p_cs_precedes = 127;
+        lc.p_sep_by_space = 127;
+        lc.n_cs_precedes = 127;
+        lc.n_sep_by_space = 127;
+        lc.p_sign_posn = 127;
+        lc.n_sign_posn = 127;
+        lc.int_p_cs_precedes = 127;
+        lc.int_p_sep_by_space = 127;
+        lc.int_n_cs_precedes = 127;
+        lc.int_n_sep_by_space = 127;
+        lc.int_p_sign_posn = 127;
+        lc.int_n_sign_posn = 127;
+    };
+    init_lconv(dp->lconv64, dot_addr, empty_addr);
+    init_lconv(dp->lconv32, static_cast<uint32_t>(dot_addr), static_cast<uint32_t>(empty_addr));
 }
 
 BionicRuntime::~BionicRuntime() {
@@ -1326,8 +1439,8 @@ void BionicRuntime::RegisterAll() {
     });
     fn("getauxval", [](CpuContext& c) {
         uint64_t type = c.GetX(0);
-        if (type == 16) { // AT_HWCAP: FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32
-            c.SetX(0, 0xFF);
+        if (type == 16) { // AT_HWCAP: ARMv7 NEON/VFPv3/TLS/VFPv4/IDIV vs AArch64 FP/ASIMD/crypto
+            c.SetX(0, c.IsArm32() ? 0x000FB0D6ULL : 0xFFULL);
         } else if (type == 6) { // AT_PAGESZ
             c.SetX(0, 4096);
         } else {
@@ -1338,7 +1451,7 @@ void BionicRuntime::RegisterAll() {
         void* buf = reinterpret_cast<void*>(c.GetX(0));
         size_t len = static_cast<size_t>(c.GetX(1));
         if (len > 256 || !buf) {
-            tls_bionic_errno = 5;
+            SetBionicErrno(5);
             c.SetX(0, static_cast<uint64_t>(-1));
             return;
         }
@@ -1823,19 +1936,36 @@ void BionicRuntime::RegisterAll() {
 
     // ---- Number parsing (pointer-width safe endptr + 64-bit return pairs on Arm32) ----
     fn("atoi", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::atoi(reinterpret_cast<const char*>(c.GetX(0))))); });
-    fn("atol", [](CpuContext& c) { c.SetX(0, static_cast<uint64_t>(std::strtoll(reinterpret_cast<const char*>(c.GetX(0)), nullptr, 10))); });
+    fn("atol", [](CpuContext& c) {
+        const char* s = reinterpret_cast<const char*>(c.GetX(0));
+        if (c.IsArm32()) c.SetW(0, static_cast<uint32_t>(std::strtol(s, nullptr, 10)));
+        else c.SetX(0, static_cast<uint64_t>(std::strtoll(s, nullptr, 10)));
+    });
     fn("atof", [](CpuContext& c) { c.SetD(0, std::atof(reinterpret_cast<const char*>(c.GetX(0)))); });
     fn("strtol", [](CpuContext& c) {
         char* end = nullptr;
         uint64_t end_addr = c.GetX(1);
-        long long v = std::strtoll(reinterpret_cast<const char*>(c.GetX(0)), end_addr ? &end : nullptr, static_cast<int>(c.GetW(2)));
+        const char* s = reinterpret_cast<const char*>(c.GetX(0));
+        int base = static_cast<int>(c.GetW(2));
+        errno = 0;
+        if (c.IsArm32()) {
+            long v = std::strtol(s, end_addr ? &end : nullptr, base);
+            if (errno) SyncErrno();
+            if (end_addr) c.WritePtr(end_addr, reinterpret_cast<uint64_t>(end));
+            c.SetW(0, static_cast<uint32_t>(v));
+            return;
+        }
+        long long v = std::strtoll(s, end_addr ? &end : nullptr, base);
+        if (errno) SyncErrno();
         if (end_addr) c.WritePtr(end_addr, reinterpret_cast<uint64_t>(end));
         c.SetX(0, static_cast<uint64_t>(v));
     });
     auto do_strtoll = [](CpuContext& c) {
         char* end = nullptr;
         uint64_t end_addr = c.GetX(1);
+        errno = 0;
         long long v = std::strtoll(reinterpret_cast<const char*>(c.GetX(0)), end_addr ? &end : nullptr, static_cast<int>(c.GetW(2)));
+        if (errno) SyncErrno();
         if (end_addr) c.WritePtr(end_addr, reinterpret_cast<uint64_t>(end));
         c.SetU64Ret(static_cast<uint64_t>(v));
     };
@@ -1844,7 +1974,18 @@ void BionicRuntime::RegisterAll() {
     fn("strtoul", [](CpuContext& c) {
         char* end = nullptr;
         uint64_t end_addr = c.GetX(1);
-        unsigned long long v = std::strtoull(reinterpret_cast<const char*>(c.GetX(0)), end_addr ? &end : nullptr, static_cast<int>(c.GetW(2)));
+        const char* s = reinterpret_cast<const char*>(c.GetX(0));
+        int base = static_cast<int>(c.GetW(2));
+        errno = 0;
+        if (c.IsArm32()) {
+            unsigned long v = std::strtoul(s, end_addr ? &end : nullptr, base);
+            if (errno) SyncErrno();
+            if (end_addr) c.WritePtr(end_addr, reinterpret_cast<uint64_t>(end));
+            c.SetW(0, static_cast<uint32_t>(v));
+            return;
+        }
+        unsigned long long v = std::strtoull(s, end_addr ? &end : nullptr, base);
+        if (errno) SyncErrno();
         if (end_addr) c.WritePtr(end_addr, reinterpret_cast<uint64_t>(end));
         c.SetX(0, v);
     });
@@ -1883,23 +2024,38 @@ void BionicRuntime::RegisterAll() {
     fn("strtold_l", do_strtold);
 
     // ---- ctype / locale ----
-    fn("tolower", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(c.GetW(0))))); });
-    fn("toupper", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::toupper(static_cast<unsigned char>(c.GetW(0))))); });
-    fn("tolower_l", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(c.GetW(0))))); });
-    fn("toupper_l", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::toupper(static_cast<unsigned char>(c.GetW(0))))); });
-    fn("isalnum", [](CpuContext& c) { c.SetW(0, std::isalnum(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("isupper", [](CpuContext& c) { c.SetW(0, std::isupper(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("isxdigit", [](CpuContext& c) { c.SetW(0, std::isxdigit(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("isdigit_l", [](CpuContext& c) { c.SetW(0, std::isdigit(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("islower_l", [](CpuContext& c) { c.SetW(0, std::islower(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("isupper_l", [](CpuContext& c) { c.SetW(0, std::isupper(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
-    fn("isxdigit_l", [](CpuContext& c) { c.SetW(0, std::isxdigit(static_cast<unsigned char>(c.GetW(0))) ? 1 : 0); });
+    auto do_tolower = [](CpuContext& c) {
+        int ch = static_cast<int>(c.GetW(0));
+        c.SetW(0, (ch == -1) ? static_cast<uint32_t>(-1) : static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(ch))));
+    };
+    auto do_toupper = [](CpuContext& c) {
+        int ch = static_cast<int>(c.GetW(0));
+        c.SetW(0, (ch == -1) ? static_cast<uint32_t>(-1) : static_cast<uint32_t>(std::toupper(static_cast<unsigned char>(ch))));
+    };
+    auto cpred = [](int ch, int(*p)(int)) -> uint32_t {
+        return (ch >= 0 && ch <= 255 && p(ch)) ? 1u : 0u;
+    };
+    fn("tolower", do_tolower);
+    fn("toupper", do_toupper);
+    fn("tolower_l", do_tolower);
+    fn("toupper_l", do_toupper);
+    fn("isalnum", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isalnum)); });
+    fn("isupper", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isupper)); });
+    fn("isxdigit", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isxdigit)); });
+    fn("isdigit_l", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isdigit)); });
+    fn("islower_l", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::islower)); });
+    fn("isupper_l", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isupper)); });
+    fn("isxdigit_l", [cpred](CpuContext& c) { c.SetW(0, cpred(static_cast<int>(c.GetW(0)), std::isxdigit)); });
     fn("__ctype_get_mb_cur_max", [](CpuContext& c) { c.SetX(0, 1); });
     fn("newlocale", [](CpuContext& c) { c.SetX(0, 0x1001); });
     fn("freelocale", [](CpuContext&) {});
     fn("uselocale", [](CpuContext& c) { c.SetX(0, 0x1001); });
     fn("setlocale", [this](CpuContext& c) { c.SetX(0, cpu_.InternGuestString("C")); });
-    fn("localeconv", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::localeconv())); });
+    fn("localeconv", [this](CpuContext& c) {
+        auto* dp = reinterpret_cast<BionicDataPage*>(data_page_);
+        if (c.IsArm32()) c.SetX(0, reinterpret_cast<uint64_t>(&dp->lconv32));
+        else c.SetX(0, reinterpret_cast<uint64_t>(&dp->lconv64));
+    });
     auto do_strcoll = [](CpuContext& c) {
         c.SetW(0, static_cast<uint32_t>(std::strcmp(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)))));
     };
@@ -2003,9 +2159,9 @@ void BionicRuntime::RegisterAll() {
             ++s; ++cnt;
         }
         if (dst) {
-            if (cnt < len && (cnt == nms || !s || !*s)) {
-                if (!s || !*s) { dst[cnt] = 0; c.WritePtr(srcp_addr, 0); }
-                else c.WritePtr(srcp_addr, reinterpret_cast<uint64_t>(s));
+            if (cnt < len && (!s || (cnt < nms && !*s))) {
+                dst[cnt] = 0;
+                c.WritePtr(srcp_addr, 0);
             } else {
                 c.WritePtr(srcp_addr, reinterpret_cast<uint64_t>(s));
             }
@@ -2024,8 +2180,12 @@ void BionicRuntime::RegisterAll() {
             ++s; ++cnt;
         }
         if (dst) {
-            if (cnt < len && (!s || !*s)) { dst[cnt] = '\0'; c.WritePtr(srcp_addr, 0); }
-            else c.WritePtr(srcp_addr, reinterpret_cast<uint64_t>(s));
+            if (cnt < len && (!s || (cnt < nwc && !*s))) {
+                dst[cnt] = '\0';
+                c.WritePtr(srcp_addr, 0);
+            } else {
+                c.WritePtr(srcp_addr, reinterpret_cast<uint64_t>(s));
+            }
         }
         c.SetX(0, cnt);
     });
@@ -2123,7 +2283,7 @@ void BionicRuntime::RegisterAll() {
     });
     auto wtoascii = [](const uint32_t* ws) {
         std::string s;
-        while (ws && *ws) { s.push_back(static_cast<char>(*ws & 0x7F)); ++ws; }
+        while (ws && *ws) { s.push_back((*ws < 128) ? static_cast<char>(*ws) : '?'); ++ws; }
         return s;
     };
     fn("wcsftime", [=](CpuContext& c) {
@@ -2146,15 +2306,89 @@ void BionicRuntime::RegisterAll() {
         }
         c.SetX(0, n);
     });
-    fn("wcstol", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetX(0, static_cast<uint64_t>(std::strtoll(s.c_str(), nullptr, static_cast<int>(c.GetW(2))))); });
-    fn("wcstoll", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetU64Ret(static_cast<uint64_t>(std::strtoll(s.c_str(), nullptr, static_cast<int>(c.GetW(2))))); });
-    fn("wcstoul", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetX(0, std::strtoull(s.c_str(), nullptr, static_cast<int>(c.GetW(2)))); });
-    fn("wcstoull", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetU64Ret(std::strtoull(s.c_str(), nullptr, static_cast<int>(c.GetW(2)))); });
-    fn("wcstod", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetD(0, std::strtod(s.c_str(), nullptr)); });
-    fn("wcstof", [=](CpuContext& c) { std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0))); c.SetS(0, std::strtof(s.c_str(), nullptr)); });
+    fn("wcstol", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        errno = 0;
+        if (c.IsArm32()) {
+            long v = std::strtol(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+            if (errno) SyncErrno();
+            if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+            c.SetW(0, static_cast<uint32_t>(v));
+            return;
+        }
+        long long v = std::strtoll(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+        if (errno) SyncErrno();
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetX(0, static_cast<uint64_t>(v));
+    });
+    fn("wcstoll", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+        if (errno) SyncErrno();
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetU64Ret(static_cast<uint64_t>(v));
+    });
+    fn("wcstoul", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        errno = 0;
+        if (c.IsArm32()) {
+            unsigned long v = std::strtoul(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+            if (errno) SyncErrno();
+            if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+            c.SetW(0, static_cast<uint32_t>(v));
+            return;
+        }
+        unsigned long long v = std::strtoull(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+        if (errno) SyncErrno();
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetX(0, v);
+    });
+    fn("wcstoull", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        errno = 0;
+        unsigned long long v = std::strtoull(s.c_str(), &end, static_cast<int>(c.GetW(2)));
+        if (errno) SyncErrno();
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetU64Ret(v);
+    });
+    fn("wcstod", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        double d = std::strtod(s.c_str(), &end);
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetD(0, d);
+    });
+    fn("wcstof", [=](CpuContext& c) {
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        float f = std::strtof(s.c_str(), &end);
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
+        c.SetS(0, f);
+    });
     fn("wcstold", [=](CpuContext& c) {
-        std::string s = wtoascii(reinterpret_cast<const uint32_t*>(c.GetX(0)));
-        double d = std::strtod(s.c_str(), nullptr);
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(c.GetX(0));
+        uint64_t end_addr = c.GetX(1);
+        std::string s = wtoascii(ws);
+        char* end = nullptr;
+        double d = std::strtod(s.c_str(), &end);
+        if (end_addr) c.WritePtr(end_addr, ws ? reinterpret_cast<uint64_t>(ws + static_cast<size_t>(end - s.c_str())) : 0);
         if (c.IsArm32()) c.SetD(0, d);
         else c.jit->SetVector(0, DoubleToBinary128(d));
     });
@@ -2306,6 +2540,9 @@ void BionicRuntime::RegisterAll() {
                 if (*p == ']') out.push_back(*p++);
                 while (*p && *p != ']') out.push_back(*p++);
                 if (*p == ']') out.push_back(*p++);
+            } else if (*p == 'p' && a32) {
+                out.push_back('x');
+                ++p;
             } else if (*p) {
                 out.push_back(*p++);
             }
@@ -2433,7 +2670,10 @@ void BionicRuntime::RegisterAll() {
     fn("floorf", [](CpuContext& c) { c.SetS(0, std::floorf(c.GetS(0))); });
     fn("ceilf", [](CpuContext& c) { c.SetS(0, std::ceilf(c.GetS(0))); });
     fn("roundf", [](CpuContext& c) { c.SetS(0, std::roundf(c.GetS(0))); });
-    fn("lrintf", [](CpuContext& c) { c.SetX(0, static_cast<uint64_t>(static_cast<int64_t>(std::lrintf(c.GetS(0))))); });
+    fn("lrintf", [](CpuContext& c) {
+        if (c.IsArm32()) c.SetW(0, static_cast<uint32_t>(static_cast<int32_t>(std::lrintf(c.GetS(0)))));
+        else c.SetX(0, static_cast<uint64_t>(std::llrintf(c.GetS(0))));
+    });
     fn("fmodf", [](CpuContext& c) { c.SetS(0, std::fmodf(c.GetS(0), c.GetS(1))); });
     fn("modff", [](CpuContext& c) {
         auto a = c.Args();
@@ -2480,9 +2720,11 @@ void BionicRuntime::RegisterAll() {
         if (write_mode) {
             host_p = vfs_.ResolveWrite(p);
             if (host_p.empty()) { SetBionicErrno(13); c.SetX(0, 0); return; }
-            if ((std::strchr(m, '+') || std::strchr(m, 'a')) && !std::filesystem::exists(host_p)) {
+            std::error_code ex_ec;
+            if ((std::strchr(m, '+') || std::strchr(m, 'a')) && !std::filesystem::exists(host_p, ex_ec)) {
                 auto ro = vfs_.ResolveRead(p);
-                if (!ro.empty() && ro != host_p && std::filesystem::exists(ro)) {
+                std::error_code ro_ec;
+                if (!ro.empty() && ro != host_p && std::filesystem::exists(ro, ro_ec)) {
                     std::error_code ec;
                     std::filesystem::copy_file(ro, host_p, ec);
                 }
@@ -2553,7 +2795,22 @@ void BionicRuntime::RegisterAll() {
     fn("putc", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::fputc(static_cast<int>(c.GetW(0)), ResolveFilePtr(c.GetX(1))))); });
     fn("getc", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::fgetc(ResolveFilePtr(c.GetX(0))))); });
     fn("ungetc", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::ungetc(static_cast<int>(c.GetW(0)), ResolveFilePtr(c.GetX(1))))); });
-    fn("setvbuf", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::setvbuf(ResolveFilePtr(c.GetX(0)), reinterpret_cast<char*>(c.GetX(1)), static_cast<int>(c.GetW(2)), static_cast<size_t>(c.GetX(3))))); });
+    fn("setvbuf", [](CpuContext& c) {
+        FILE* fp = ResolveFilePtr(c.GetX(0));
+        if (!fp) { SetBionicErrno(9); c.SetW(0, static_cast<uint32_t>(-1)); return; }
+        char* buf = reinterpret_cast<char*>(c.GetX(1));
+        int bionic_mode = static_cast<int>(c.GetW(2));
+        size_t sz = static_cast<size_t>(c.GetX(3));
+        int win_mode = -1;
+        if (bionic_mode == 0) win_mode = _IOFBF;
+        else if (bionic_mode == 1) win_mode = _IOLBF;
+        else if (bionic_mode == 2) win_mode = _IONBF;
+        if (win_mode < 0) { SetBionicErrno(22); c.SetW(0, static_cast<uint32_t>(-1)); return; }
+        if (win_mode != _IONBF && !buf && sz < 2) sz = 4096;
+        int rc = std::setvbuf(fp, (win_mode == _IONBF) ? nullptr : buf, win_mode, (win_mode == _IONBF) ? 0 : sz);
+        if (rc != 0) SyncErrno();
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
 
     auto do_open = [this](CpuContext& c) {
         const char* p = reinterpret_cast<const char*>(c.GetX(0));
@@ -2563,9 +2820,11 @@ void BionicRuntime::RegisterAll() {
         bool write_mode = (acc == 1 || acc == 2 || (lflags & 0100) || (lflags & 01000) || (lflags & 02000));
         std::filesystem::path host_p = write_mode ? vfs_.ResolveWrite(p) : vfs_.ResolveRead(p);
         if (host_p.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
-        if ((acc == 2 || (lflags & 02000)) && !std::filesystem::exists(host_p)) {
+        std::error_code ex_ec;
+        if ((acc == 2 || (lflags & 02000)) && !std::filesystem::exists(host_p, ex_ec)) {
             auto ro = vfs_.ResolveRead(p);
-            if (!ro.empty() && ro != host_p && std::filesystem::exists(ro)) {
+            std::error_code ro_ec;
+            if (!ro.empty() && ro != host_p && std::filesystem::exists(ro, ro_ec)) {
                 std::error_code ec; std::filesystem::copy_file(ro, host_p, ec);
             }
         }
@@ -2655,6 +2914,7 @@ void BionicRuntime::RegisterAll() {
                 return;
             }
             total += r;
+            if (static_cast<size_t>(r) < len) break;
         }
         c.SetX(0, static_cast<uint64_t>(total));
     });
@@ -2849,7 +3109,8 @@ void BionicRuntime::RegisterAll() {
     fn("access", [this](CpuContext& c) {
         const char* p = reinterpret_cast<const char*>(c.GetX(0));
         auto hp = vfs_.ResolveRead(p ? p : "");
-        bool ex = std::filesystem::exists(hp);
+        std::error_code ec;
+        bool ex = !hp.empty() && std::filesystem::exists(hp, ec);
         if (!ex) SetBionicErrno(2);
         c.SetW(0, ex ? 0u : static_cast<uint32_t>(-1));
     });
@@ -3277,9 +3538,9 @@ void BionicRuntime::RegisterAll() {
         g_mutexes.erase(c.GetX(0));
         c.SetW(0, 0);
     });
-    fn("pthread_mutex_lock", [](CpuContext& c) { GetMutex(c.GetX(0)).mtx.lock(); c.SetW(0, 0); });
-    fn("pthread_mutex_trylock", [](CpuContext& c) { c.SetW(0, GetMutex(c.GetX(0)).mtx.try_lock() ? 0u : 16u); });
-    fn("pthread_mutex_unlock", [](CpuContext& c) { GetMutex(c.GetX(0)).mtx.unlock(); c.SetW(0, 0); });
+    fn("pthread_mutex_lock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); m->mtx.lock(); c.SetW(0, 0); });
+    fn("pthread_mutex_trylock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); c.SetW(0, m->mtx.try_lock() ? 0u : 16u); });
+    fn("pthread_mutex_unlock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); m->mtx.unlock(); c.SetW(0, 0); });
 
     fn("pthread_cond_init", [](CpuContext& c) { (void)GetCond(c.GetX(0)); c.SetW(0, 0); });
     fn("pthread_cond_destroy", [](CpuContext& c) {
@@ -3287,29 +3548,33 @@ void BionicRuntime::RegisterAll() {
         g_conds.erase(c.GetX(0));
         c.SetW(0, 0);
     });
-    fn("pthread_cond_signal", [](CpuContext& c) { GetCond(c.GetX(0)).cv.notify_one(); c.SetW(0, 0); });
-    fn("pthread_cond_broadcast", [](CpuContext& c) { GetCond(c.GetX(0)).cv.notify_all(); c.SetW(0, 0); });
+    fn("pthread_cond_signal", [](CpuContext& c) { auto cv = GetCond(c.GetX(0)); cv->cv.notify_one(); c.SetW(0, 0); });
+    fn("pthread_cond_broadcast", [](CpuContext& c) { auto cv = GetCond(c.GetX(0)); cv->cv.notify_all(); c.SetW(0, 0); });
     fn("pthread_cond_wait", [](CpuContext& c) {
-        auto& cv = GetCond(c.GetX(0)).cv;
-        auto& mtx = GetMutex(c.GetX(1)).mtx;
-        cv.wait(mtx);
+        auto cond = GetCond(c.GetX(0));
+        auto mtx = GetMutex(c.GetX(1));
+        cond->cv.wait(mtx->mtx);
         c.SetW(0, 0);
     });
     fn("pthread_cond_timedwait", [](CpuContext& c) {
-        auto& cv = GetCond(c.GetX(0)).cv;
-        auto& mtx = GetMutex(c.GetX(1)).mtx;
+        auto cond = GetCond(c.GetX(0));
+        auto mtx = GetMutex(c.GetX(1));
+        uint64_t ts_addr = c.GetX(2);
+        if (!ts_addr) { c.SetW(0, 22u); return; }
         int64_t sec = 0, nsec = 0;
         if (c.IsArm32()) {
-            auto* ts = reinterpret_cast<const int32_t*>(c.GetX(2));
+            auto* ts = reinterpret_cast<const int32_t*>(ts_addr);
             sec = ts[0]; nsec = ts[1];
         } else {
-            auto* ts = reinterpret_cast<const int64_t*>(c.GetX(2));
+            auto* ts = reinterpret_cast<const int64_t*>(ts_addr);
             sec = ts[0]; nsec = ts[1];
         }
+        sec = std::clamp<int64_t>(sec, 0, 4000000000LL);
+        nsec = std::clamp<int64_t>(nsec, 0, 999999999LL);
         auto dur = std::chrono::duration_cast<std::chrono::system_clock::duration>(
             std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec));
         auto tp = std::chrono::system_clock::time_point(dur);
-        auto st = cv.wait_until(mtx, tp);
+        auto st = cond->cv.wait_until(mtx->mtx, tp);
         c.SetW(0, (st == std::cv_status::timeout) ? 110u : 0u); // ETIMEDOUT = 110
     });
 
@@ -3320,9 +3585,9 @@ void BionicRuntime::RegisterAll() {
         c.SetW(0, 0);
     });
     // Use recursive mutex for rwlock so unlock never mismatches shared vs exclusive.
-    fn("pthread_rwlock_rdlock", [](CpuContext& c) { GetMutex(c.GetX(0)).mtx.lock(); c.SetW(0, 0); });
-    fn("pthread_rwlock_wrlock", [](CpuContext& c) { GetMutex(c.GetX(0)).mtx.lock(); c.SetW(0, 0); });
-    fn("pthread_rwlock_unlock", [](CpuContext& c) { GetMutex(c.GetX(0)).mtx.unlock(); c.SetW(0, 0); });
+    fn("pthread_rwlock_rdlock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); m->mtx.lock(); c.SetW(0, 0); });
+    fn("pthread_rwlock_wrlock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); m->mtx.lock(); c.SetW(0, 0); });
+    fn("pthread_rwlock_unlock", [](CpuContext& c) { auto m = GetMutex(c.GetX(0)); m->mtx.unlock(); c.SetW(0, 0); });
 
     fn("pthread_once", [this](CpuContext& c) {
         auto* ctrl = reinterpret_cast<volatile long*>(c.GetX(0));
@@ -3361,45 +3626,46 @@ void BionicRuntime::RegisterAll() {
         uint64_t start_fn = c.GetX(2);
         uint64_t arg = c.GetX(3);
         uint64_t tid = g_next_tid.fetch_add(1);
-        auto ht = std::make_unique<HostThread>();
-        HostThread* raw = ht.get();
+        if (tid_out_addr) c.WritePtr(tid_out_addr, tid);
+        auto ht = std::make_shared<HostThread>();
         {
             std::lock_guard<std::mutex> lk(g_sync_map_mtx);
-            g_threads[tid] = std::move(ht);
+            g_threads[tid] = ht;
+            ht->th = std::thread([this, ht, tid, start_fn, arg]() {
+                tls_my_pthread_id = tid;
+                cpu_.EnsureThreadInit();
+                ht->retval = cpu_.CallGuest(start_fn, {arg});
+                ht->done.store(true);
+            });
         }
-        raw->th = std::thread([this, raw, tid, start_fn, arg]() {
-            tls_my_pthread_id = tid;
-            cpu_.EnsureThreadInit();
-            raw->retval = cpu_.CallGuest(start_fn, {arg});
-            raw->done.store(true);
-        });
-        if (tid_out_addr) c.WritePtr(tid_out_addr, tid);
         c.SetW(0, 0);
     });
     fn("pthread_join", [](CpuContext& c) {
         uint64_t tid = c.GetX(0);
         uint64_t ret_out_addr = c.GetX(1);
-        HostThread* raw = nullptr;
+        std::shared_ptr<HostThread> ht;
         {
             std::lock_guard<std::mutex> lk(g_sync_map_mtx);
             auto it = g_threads.find(tid);
-            if (it != g_threads.end()) raw = it->second.get();
+            if (it != g_threads.end()) {
+                ht = std::move(it->second);
+                g_threads.erase(it);
+            }
         }
-        if (raw && raw->th.joinable()) raw->th.join();
-        if (raw && ret_out_addr) c.WritePtr(ret_out_addr, raw->retval);
-        {
-            std::lock_guard<std::mutex> lk(g_sync_map_mtx);
-            g_threads.erase(tid);
-        }
+        if (ht && ht->th.joinable()) ht->th.join();
+        if (ht && ret_out_addr) c.WritePtr(ret_out_addr, ht->retval);
         c.SetW(0, 0);
     });
     fn("pthread_detach", [](CpuContext& c) {
         uint64_t tid = c.GetX(0);
         std::lock_guard<std::mutex> lk(g_sync_map_mtx);
         auto it = g_threads.find(tid);
-        if (it != g_threads.end() && it->second->th.joinable()) {
-            it->second->detached = true;
-            it->second->th.detach();
+        if (it != g_threads.end()) {
+            if (it->second && it->second->th.joinable()) {
+                it->second->detached = true;
+                it->second->th.detach();
+            }
+            g_threads.erase(it);
         }
         c.SetW(0, 0);
     });
@@ -3408,9 +3674,9 @@ void BionicRuntime::RegisterAll() {
     });
 
     fn("sem_init", [](CpuContext& c) {
-        auto& s = GetSem(c.GetX(0));
-        std::lock_guard<std::mutex> lk(s.mtx);
-        s.count = c.GetW(2);
+        auto s = GetSem(c.GetX(0));
+        std::lock_guard<std::mutex> lk(s->mtx);
+        s->count = c.GetW(2);
         c.SetW(0, 0);
     });
     fn("sem_destroy", [](CpuContext& c) {
@@ -3419,16 +3685,16 @@ void BionicRuntime::RegisterAll() {
         c.SetW(0, 0);
     });
     fn("sem_wait", [](CpuContext& c) {
-        auto& s = GetSem(c.GetX(0));
-        std::unique_lock<std::mutex> lk(s.mtx);
-        s.cv.wait(lk, [&]() { return s.count > 0; });
-        --s.count;
+        auto s = GetSem(c.GetX(0));
+        std::unique_lock<std::mutex> lk(s->mtx);
+        s->cv.wait(lk, [&]() { return s->count > 0; });
+        --s->count;
         c.SetW(0, 0);
     });
     fn("sem_post", [](CpuContext& c) {
-        auto& s = GetSem(c.GetX(0));
-        { std::lock_guard<std::mutex> lk(s.mtx); ++s.count; }
-        s.cv.notify_one();
+        auto s = GetSem(c.GetX(0));
+        { std::lock_guard<std::mutex> lk(s->mtx); ++s->count; }
+        s->cv.notify_one();
         c.SetW(0, 0);
     });
     fn("sem_open", [](CpuContext& c) { c.SetX(0, static_cast<uint64_t>(-1)); SetBionicErrno(38); });
@@ -3440,9 +3706,13 @@ void BionicRuntime::RegisterAll() {
             struct EmutlsCtrl32 { uint32_t size, align, index, templ; };
             auto* ctrl = reinterpret_cast<EmutlsCtrl32*>(c.GetX(0));
             uint64_t key = reinterpret_cast<uint64_t>(ctrl);
-            thread_local std::unordered_map<uint64_t, void*> tls_emutls32;
-            auto it = tls_emutls32.find(key);
-            if (it == tls_emutls32.end()) {
+            if (tls_emutls32_map.cpu != &cpu_) {
+                tls_emutls32_map.Clear();
+                tls_emutls32_map.cpu = &cpu_;
+                tls_emutls32_map.alive = cpu_.AliveToken();
+            }
+            auto it = tls_emutls32_map.slots.find(key);
+            if (it == tls_emutls32_map.slots.end()) {
                 size_t sz = (ctrl && ctrl->size) ? ctrl->size : 8u;
                 size_t al = (ctrl && ctrl->align) ? ctrl->align : 8u;
                 void* p = cpu_.AllocGuestMem(sz, al);
@@ -3450,7 +3720,7 @@ void BionicRuntime::RegisterAll() {
                     if (ctrl && ctrl->templ) std::memcpy(p, reinterpret_cast<const void*>(static_cast<uintptr_t>(ctrl->templ)), sz);
                     else std::memset(p, 0, sz);
                 }
-                tls_emutls32[key] = p;
+                tls_emutls32_map.slots[key] = p;
                 c.SetX(0, reinterpret_cast<uint64_t>(p));
             } else {
                 c.SetX(0, reinterpret_cast<uint64_t>(it->second));
@@ -3518,7 +3788,9 @@ void BionicRuntime::RegisterAll() {
     fn("dlclose", [](CpuContext& c) { c.SetW(0, 0); });
     fn("dlerror", [this](CpuContext& c) {
         if (tls_dlerror.empty()) { c.SetX(0, 0); return; }
-        c.SetX(0, cpu_.InternGuestString(tls_dlerror.c_str()));
+        std::string err = std::move(tls_dlerror);
+        tls_dlerror.clear();
+        c.SetX(0, cpu_.InternGuestString(err.c_str()));
     });
     fn("dl_iterate_phdr", [this](CpuContext& c) {
         uint64_t cb = c.GetX(0);
@@ -3840,12 +4112,18 @@ void BionicRuntime::RegisterAll() {
                 tv_sec = ltv64->tv_sec; tv_usec = ltv64->tv_usec;
             }
         }
+        auto clear_sets = [&]() {
+            if (rfds) std::memset(rfds, 0, 128);
+            if (wfds) std::memset(wfds, 0, 128);
+            if (efds) std::memset(efds, 0, 128);
+        };
         if (!online_mode_) {
             if (!has_tv) Sleep(50);
             else {
                 int64_t ms = tv_sec * 1000 + tv_usec / 1000;
                 if (ms > 0) Sleep(static_cast<DWORD>(std::min<int64_t>(ms, 50)));
             }
+            clear_sets();
             c.SetW(0, 0);
             return;
         }
@@ -3869,10 +4147,13 @@ void BionicRuntime::RegisterAll() {
         check_set(wfds, ww);
         check_set(efds, we);
         if (tracked.empty()) {
-            if (has_tv) {
+            if (!has_tv) {
+                Sleep(50);
+            } else {
                 int64_t ms = tv_sec * 1000 + tv_usec / 1000;
                 if (ms > 0) Sleep(static_cast<DWORD>(std::min<int64_t>(ms, 50)));
             }
+            clear_sets();
             c.SetW(0, 0);
             return;
         }
@@ -4300,6 +4581,7 @@ void BionicRuntime::RegisterAll() {
             auto* g = reinterpret_cast<LinuxZStream32*>(c.GetX(0));
             z_stream* h = (g && g->state) ? LookupZStream32(g->state) : nullptr;
             if (!h) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+            SyncZStream32ToHost(g, h);
             int rc = ::inflateReset(h);
             SyncZStream32FromHost(cpu_, h, g);
             c.SetW(0, static_cast<uint32_t>(rc));
@@ -4308,6 +4590,7 @@ void BionicRuntime::RegisterAll() {
         auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
         if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
         auto* h = reinterpret_cast<z_stream*>(g->state);
+        SyncZStreamToHost(g, h);
         int rc = ::inflateReset(h);
         SyncZStreamFromHost(h, g);
         c.SetW(0, static_cast<uint32_t>(rc));
@@ -4417,6 +4700,7 @@ void BionicRuntime::RegisterAll() {
             auto* g = reinterpret_cast<LinuxZStream32*>(c.GetX(0));
             z_stream* h = (g && g->state) ? LookupZStream32(g->state) : nullptr;
             if (!h) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+            SyncZStream32ToHost(g, h);
             int rc = ::deflateReset(h);
             SyncZStream32FromHost(cpu_, h, g);
             c.SetW(0, static_cast<uint32_t>(rc));
@@ -4425,6 +4709,7 @@ void BionicRuntime::RegisterAll() {
         auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
         if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
         auto* h = reinterpret_cast<z_stream*>(g->state);
+        SyncZStreamToHost(g, h);
         int rc = ::deflateReset(h);
         SyncZStreamFromHost(h, g);
         c.SetW(0, static_cast<uint32_t>(rc));

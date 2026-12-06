@@ -575,11 +575,14 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
     window_h_ = std::max(1, height);
     float scale = std::clamp(cfg_.render_scale, 0.25f, 4.0f);
     if (fixed_render_h > 0) {
-        fixed_render_h_ = std::max(360, static_cast<int>(std::lround(fixed_render_h * scale)) & ~1);
+        double aspect = std::max(1.0, static_cast<double>(window_w_) / std::max(1, window_h_));
+        int max_h = std::min(4080, static_cast<int>(std::floor(4096.0 / aspect)) & ~1);
+        fixed_render_h_ = std::clamp(static_cast<int>(std::lround(fixed_render_h * scale)) & ~1,
+                                     360, std::max(360, max_h));
         render_h_ = fixed_render_h_;
-        double aspect = static_cast<double>(window_w_) / std::max(1, window_h_);
+        const int min_rw = std::min(render_h_ + 16, 4096);
         render_w_ = std::clamp(static_cast<int>(std::lround(render_h_ * aspect)) & ~1,
-                               render_h_ + 16, 4096);
+                               min_rw, 4096);
     } else {
         fixed_render_h_ = 0;
         render_w_ = std::max(2, static_cast<int>(std::lround(window_w_ * scale)) & ~1);
@@ -1012,8 +1015,10 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
         }
     }
 
-    // Save state touched by fullscreen blit (including OES VAO and Vertex Attrib 0!)
+    // Save state touched by fullscreen blit (including OES VAO, Vertex Attrib 0, and instancing divisor!)
     static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
+    static auto fn_attrib_div = reinterpret_cast<void(GL_APIENTRY*)(GLuint, GLuint)>(
+        eglGetProcAddress("glVertexAttribDivisorANGLE"));
     GLint prev_vao = 0;
     if (fn_bind_vao) {
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prev_vao);
@@ -1024,7 +1029,7 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     GLint prev_vp[4] = {};
     GLfloat prev_clear[4] = {};
     GLint prev_va0_enabled = 0, prev_va0_size = 4, prev_va0_type = GL_FLOAT;
-    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0;
+    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0, prev_va0_div = 0;
     void* prev_va0_ptr = nullptr;
     GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
     GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
@@ -1046,6 +1051,9 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va0_stride);
     glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va0_buf);
     glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va0_ptr);
+    if (fn_attrib_div) {
+        glGetVertexAttribiv(0, 0x88FE /* GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE */, &prev_va0_div);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
@@ -1083,10 +1091,12 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     if (blit_u_vibrance_ >= 0) glUniform1f(blit_u_vibrance_, std::clamp(cfg_.vibrance, -0.50f, 1.0f));
     glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
     glEnableVertexAttribArray(0);
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     // Restore Vertex Attrib 0, VAO, and GL state
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, static_cast<GLuint>(prev_va0_div));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_va0_buf));
     glVertexAttribPointer(0, prev_va0_size, static_cast<GLenum>(prev_va0_type),
                           static_cast<GLboolean>(prev_va0_norm), prev_va0_stride, prev_va0_ptr);
@@ -1112,12 +1122,14 @@ bool GlesBridge::Resize(int window_w, int window_h) {
     window_w_ = window_w;
     window_h_ = window_h;
     if (fixed_render_h_ > 0) {
-        // Keep UI/render height fixed at fixed_render_h_, and adapt render_w to match the window's
-        // exact aspect ratio so there are ZERO black bars on any landscape resize/maximize/fullscreen!
-        double aspect = static_cast<double>(window_w_) / std::max(1, window_h_);
-        int new_rw = std::clamp(static_cast<int>(std::lround(fixed_render_h_ * aspect)) & ~1,
-                                fixed_render_h_ + 16, 4096);
-        int new_rh = fixed_render_h_;
+        // Keep UI/render height anchored to fixed_render_h_, capping height if ultrawide/4K would
+        // exceed the 4096px width limit so the aspect ratio stays exact with zero black bars.
+        double aspect = std::max(1.0, static_cast<double>(window_w_) / std::max(1, window_h_));
+        int max_h = std::min(4080, static_cast<int>(std::floor(4096.0 / aspect)) & ~1);
+        int new_rh = std::clamp(fixed_render_h_, 360, std::max(360, max_h));
+        int min_rw = std::min(new_rh + 16, 4096);
+        int new_rw = std::clamp(static_cast<int>(std::lround(new_rh * aspect)) & ~1,
+                                min_rw, 4096);
         if (std::abs(new_rw - render_w_) < 4 && new_rh == render_h_) {
             return false;
         }
@@ -1477,6 +1489,8 @@ void GlesBridge::DrawOverlayToBackbuffer() {
     }
 
     static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
+    static auto fn_attrib_div = reinterpret_cast<void(GL_APIENTRY*)(GLuint, GLuint)>(
+        eglGetProcAddress("glVertexAttribDivisorANGLE"));
     GLint prev_vao = 0;
     if (fn_bind_vao) {
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prev_vao);
@@ -1486,7 +1500,7 @@ void GlesBridge::DrawOverlayToBackbuffer() {
     GLint prev_fbo = 0, prev_prog = 0, prev_tex = 0, prev_act = 0, prev_abuf = 0, prev_unpack = 4;
     GLint prev_vp[4] = {};
     GLint prev_va0_enabled = 0, prev_va0_size = 4, prev_va0_type = GL_FLOAT;
-    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0;
+    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0, prev_va0_div = 0;
     void* prev_va0_ptr = nullptr;
     GLint prev_src_rgb = GL_ONE, prev_dst_rgb = GL_ZERO, prev_src_a = GL_ONE, prev_dst_a = GL_ZERO;
     GLint prev_eq_rgb = GL_FUNC_ADD, prev_eq_a = GL_FUNC_ADD;
@@ -1517,6 +1531,9 @@ void GlesBridge::DrawOverlayToBackbuffer() {
     glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va0_stride);
     glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va0_buf);
     glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va0_ptr);
+    if (fn_attrib_div) {
+        glGetVertexAttribiv(0, 0x88FE /* GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE */, &prev_va0_div);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
@@ -1623,6 +1640,7 @@ void GlesBridge::DrawOverlayToBackbuffer() {
         glUniform1i(glGetUniformLocation(overlay_prog_, "uTex"), 0);
         glBindBuffer(GL_ARRAY_BUFFER, overlay_vbo_);
         glEnableVertexAttribArray(0);
+        if (fn_attrib_div) fn_attrib_div(0, 0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
 
         if (draw_text) {
@@ -1645,6 +1663,7 @@ void GlesBridge::DrawOverlayToBackbuffer() {
     glVertexAttribPointer(0, prev_va0_size, static_cast<GLenum>(prev_va0_type),
                           static_cast<GLboolean>(prev_va0_norm), prev_va0_stride, prev_va0_ptr);
     if (!prev_va0_enabled) glDisableVertexAttribArray(0);
+    if (fn_attrib_div) fn_attrib_div(0, static_cast<GLuint>(prev_va0_div));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_abuf));
     if (fn_bind_vao && prev_vao != 0) fn_bind_vao(static_cast<GLuint>(prev_vao));
 
@@ -1731,8 +1750,9 @@ uint32_t GlesBridge::UploadRgbaTexture(const void* pixels, int img_w, int img_h,
                     static_cast<size_t>(img_w) * 4);
     }
 
-    GLint prev_tex = 0;
+    GLint prev_tex = 0, prev_unpack = 4;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -1742,6 +1762,7 @@ uint32_t GlesBridge::UploadRgbaTexture(const void* pixels, int img_w, int img_h,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_w, tex_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
     return tex;
 }
@@ -2188,7 +2209,15 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glCreateShader", [](CpuContext& c) { c.SetW(0, glCreateShader(c.GetW(0))); });
     fn("glCullFace", [](CpuContext& c) { glCullFace(c.GetW(0)); });
     fn("glDeleteBuffers", [](CpuContext& c) { glDeleteBuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1))); });
-    fn("glDeleteFramebuffers", [](CpuContext& c) { glDeleteFramebuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1))); });
+    fn("glDeleteFramebuffers", [this](CpuContext& c) {
+        glDeleteFramebuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1)));
+        if (scale_fbo_ != 0) {
+            // Deleting the currently bound FBO implicitly binds real backbuffer 0; keep scale_fbo_ active.
+            GLint cur_fbo = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur_fbo);
+            if (cur_fbo == 0) glBindFramebuffer(GL_FRAMEBUFFER, scale_fbo_);
+        }
+    });
     fn("glDeleteProgram", [](CpuContext& c) { glDeleteProgram(c.GetW(0)); });
     fn("glDeleteRenderbuffers", [](CpuContext& c) { glDeleteRenderbuffers(static_cast<GLsizei>(c.GetW(0)), CPtr<GLuint>(c.GetX(1))); });
     fn("glDeleteShader", [](CpuContext& c) { glDeleteShader(c.GetW(0)); });

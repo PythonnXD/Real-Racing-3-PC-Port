@@ -138,10 +138,19 @@ bool OpenSlBridge::Init() {
     write_slot(kObjVt + 6, cpu_.AllocateSvcStub("SLObject::Destroy", [this](CpuContext& c) {
         uint64_t self = c.GetX(0);
         if (self == player_obj_ptr_) {
-            std::lock_guard<std::mutex> lk(audio_mtx_);
+            std::unique_lock<std::mutex> lk(audio_mtx_);
             play_state_ = kSlPlayStateStopped;
             guest_cb_fn_ = 0;
-            if (sdl_dev_) SDL_PauseAudioDevice(sdl_dev_, 1);
+            guest_cb_ctx_ = 0;
+            queued_count_ = 0;
+            completed_index_ = 0;
+            if (sdl_dev_) {
+                SDL_PauseAudioDevice(sdl_dev_, 1);
+                SDL_ClearQueuedAudio(sdl_dev_);
+            }
+            if (std::this_thread::get_id() != pump_tid_) {
+                cb_done_cv_.wait(lk, [this]() { return !cb_in_flight_; });
+            }
         }
         c.SetW(0, kSlResultSuccess);
     }));
@@ -222,9 +231,12 @@ bool OpenSlBridge::Init() {
         c.SetW(0, kSlResultSuccess);
     }));
     write_slot(kBufqVt + 3, cpu_.AllocateSvcStub("SLBufQ::RegisterCallback", [this](CpuContext& c) {
-        std::lock_guard<std::mutex> lk(audio_mtx_);
+        std::unique_lock<std::mutex> lk(audio_mtx_);
         guest_cb_fn_ = c.GetX(1);
         guest_cb_ctx_ = c.GetX(2);
+        if (guest_cb_fn_ == 0 && std::this_thread::get_id() != pump_tid_) {
+            cb_done_cv_.wait(lk, [this]() { return !cb_in_flight_; });
+        }
         c.SetW(0, kSlResultSuccess);
     }));
 
@@ -271,10 +283,15 @@ void OpenSlBridge::CloseSdlAudio() {
 
 void OpenSlBridge::PumpThreadMain() {
     cpu_.EnsureThreadInit();
+    {
+        std::lock_guard<std::mutex> lk(audio_mtx_);
+        pump_tid_ = std::this_thread::get_id();
+    }
     while (!stop_thread_.load(std::memory_order_relaxed)) {
         uint64_t cb_fn = 0;
         uint64_t cb_ctx = 0;
         bool should_fire = false;
+        bool has_sdl = false;
 
         {
             std::lock_guard<std::mutex> lk(audio_mtx_);
@@ -286,6 +303,8 @@ void OpenSlBridge::PumpThreadMain() {
                     ++completed_index_;
                     cb_fn = guest_cb_fn_;
                     cb_ctx = guest_cb_ctx_;
+                    has_sdl = (sdl_dev_ != 0);
+                    cb_in_flight_ = true;
                     should_fire = true;
                 }
             }
@@ -293,7 +312,12 @@ void OpenSlBridge::PumpThreadMain() {
 
         if (should_fire && cb_fn != 0) {
             cpu_.CallGuest(cb_fn, {bufq_itf_ptr_, cb_ctx});
-            if (sdl_dev_ == 0) {
+            {
+                std::lock_guard<std::mutex> lk(audio_mtx_);
+                cb_in_flight_ = false;
+            }
+            cb_done_cv_.notify_all();
+            if (!has_sdl) {
                 // Silent fallback pacing (avoid 100% CPU busy-spin when no audio device exists).
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }

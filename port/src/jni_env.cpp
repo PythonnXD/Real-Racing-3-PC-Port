@@ -35,31 +35,42 @@ struct GuestJniNativeMethod32 {
 
 void* EnsureGuestUtf8(CpuRuntime& cpu, JniObject& o) {
     if (!cpu.IsArm32()) return const_cast<char*>(o.utf8.c_str());
+    std::lock_guard<std::mutex> lk(o.obj_mtx);
     if (!o.guest_utf8) {
         o.owner_cpu = &cpu;
         size_t sz = o.utf8.size() + 1;
-        o.guest_utf8 = cpu.AllocGuestMem(sz, 8);
-        if (o.guest_utf8) std::memcpy(o.guest_utf8, o.utf8.c_str(), sz);
+        void* ptr = cpu.AllocGuestMem(sz, 8);
+        if (ptr) {
+            std::memcpy(ptr, o.utf8.c_str(), sz);
+            o.guest_utf8 = ptr;
+        }
     }
     return o.guest_utf8;
 }
 
 void* EnsureGuestUtf16(CpuRuntime& cpu, JniObject& o) {
-    if (o.utf16.empty()) o.utf16.push_back(0);
-    if (!cpu.IsArm32()) return o.utf16.data();
+    if (!cpu.IsArm32()) {
+        static uint16_t kEmpty16 = 0;
+        return o.utf16.empty() ? &kEmpty16 : o.utf16.data();
+    }
+    std::lock_guard<std::mutex> lk(o.obj_mtx);
     if (!o.guest_utf16) {
         o.owner_cpu = &cpu;
         size_t sz = (o.utf16.size() + 1) * sizeof(uint16_t);
-        o.guest_utf16 = cpu.AllocGuestMem(sz, 8);
-        if (o.guest_utf16) {
-            std::memcpy(o.guest_utf16, o.utf16.data(), o.utf16.size() * sizeof(uint16_t));
-            static_cast<uint16_t*>(o.guest_utf16)[o.utf16.size()] = 0;
+        void* ptr = cpu.AllocGuestMem(sz, 8);
+        if (ptr) {
+            if (!o.utf16.empty()) {
+                std::memcpy(ptr, o.utf16.data(), o.utf16.size() * sizeof(uint16_t));
+            }
+            static_cast<uint16_t*>(ptr)[o.utf16.size()] = 0;
+            o.guest_utf16 = ptr;
         }
     }
     return o.guest_utf16;
 }
 
 void* EnsureGuestBytes(CpuRuntime& cpu, JniObject& o, bool sync_from_host) {
+    std::lock_guard<std::mutex> lk(o.obj_mtx);
     if (!cpu.IsArm32()) {
         if (o.bytes.empty()) o.bytes.reserve(8);
         return o.bytes.data();
@@ -68,12 +79,18 @@ void* EnsureGuestBytes(CpuRuntime& cpu, JniObject& o, bool sync_from_host) {
     if (!o.guest_bytes || o.guest_bytes_cap < need) {
         if (o.guest_bytes && o.owner_cpu) o.owner_cpu->FreeGuestMem(o.guest_bytes);
         o.owner_cpu = &cpu;
-        o.guest_bytes = cpu.AllocGuestMem(need, 16);
-        o.guest_bytes_cap = o.guest_bytes ? need : 0;
-        if (o.guest_bytes && !o.bytes.empty()) {
-            std::memcpy(o.guest_bytes, o.bytes.data(), o.bytes.size());
-        } else if (o.guest_bytes) {
-            std::memset(o.guest_bytes, 0, need);
+        void* ptr = cpu.AllocGuestMem(need, 16);
+        if (ptr) {
+            if (!o.bytes.empty()) {
+                std::memcpy(ptr, o.bytes.data(), o.bytes.size());
+            } else {
+                std::memset(ptr, 0, need);
+            }
+            o.guest_bytes = ptr;
+            o.guest_bytes_cap = need;
+        } else {
+            o.guest_bytes = nullptr;
+            o.guest_bytes_cap = 0;
         }
     } else if (sync_from_host && !o.bytes.empty()) {
         std::memcpy(o.guest_bytes, o.bytes.data(), o.bytes.size());
@@ -242,9 +259,58 @@ std::shared_ptr<JniObject> FakeJvm::GetJniObject(uint64_t handle) {
 }
 
 void FakeJvm::PinHandle(uint64_t handle) {
-    if (auto o = GetJniObject(handle)) {
-        o->pinned = true;
+    if (!handle) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = objects_.find(handle);
+    if (it != objects_.end()) {
+        ++it->second->pin_count;
     }
+}
+
+void FakeJvm::UnpinHandle(uint64_t handle) {
+    if (!handle) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = objects_.find(handle);
+    if (it == objects_.end()) return;
+    if (it->second->pin_count > 0) --it->second->pin_count;
+    if (it->second->pin_count == 0 && it->second->global_refs == 0 && it->second->local_refs == 0) {
+        objects_.erase(it);
+    }
+}
+
+void FakeJvm::PushLocalFrame() {
+    tls_jni.local_frames.emplace_back();
+}
+
+uint64_t FakeJvm::PopLocalFrame(uint64_t keep) {
+    if (tls_jni.local_frames.empty()) return keep;
+    auto frame = std::move(tls_jni.local_frames.back());
+    tls_jni.local_frames.pop_back();
+    bool kept_once = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (uint64_t h : frame) {
+            if (keep && h == keep && !kept_once) {
+                kept_once = true;
+                continue;
+            }
+            auto it = objects_.find(h);
+            if (it != objects_.end()) {
+                if (it->second->local_refs > 0) --it->second->local_refs;
+                if (it->second->pin_count == 0 && it->second->global_refs == 0 && it->second->local_refs == 0) {
+                    objects_.erase(it);
+                }
+            }
+        }
+        if (keep && !kept_once) {
+            auto it = objects_.find(keep);
+            if (it != objects_.end()) ++it->second->local_refs;
+        }
+    }
+    if (keep && !tls_jni.local_frames.empty()) {
+        tls_jni.local_frames.back().push_back(keep);
+    }
+    return keep;
 }
 
 uint64_t FakeJvm::RegisterJniClass(JniClassDef def) {
@@ -263,7 +329,7 @@ uint64_t FakeJvm::RegisterJniClass(JniClassDef def) {
     auto obj = std::make_shared<JniObject>();
     obj->kind = JniObject::Kind::Class;
     obj->class_name = name;
-    obj->pinned = true;
+    obj->pin_count = 1;
     obj->global_refs = 1;
     uint64_t h = next_handle_++;
     obj->handle = h;
@@ -384,12 +450,14 @@ uint64_t FakeJvm::NewDirectByteBufferOwned(std::vector<uint8_t> data) {
 JniVal FakeJvm::GetInstanceField(uint64_t obj_h, const std::string& field_name) {
     auto o = GetJniObject(obj_h);
     if (!o) return {};
+    std::lock_guard<std::mutex> lk(o->obj_mtx);
     auto it = o->fields.find(field_name);
     return it != o->fields.end() ? it->second : JniVal{};
 }
 
 void FakeJvm::SetInstanceField(uint64_t obj_h, const std::string& field_name, JniVal val) {
     if (auto o = GetJniObject(obj_h)) {
+        std::lock_guard<std::mutex> lk(o->obj_mtx);
         o->fields[field_name] = val;
     }
 }
@@ -754,7 +822,8 @@ void FakeJvm::WriteReturnValue(CpuContext& c, const JniVal& v, char ret_type) {
 }
 
 void FakeJvm::DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
-                                 const std::vector<JniVal>& args, char expected_ret) {
+                                 const std::vector<JniVal>& args, char expected_ret,
+                                 bool is_nonvirtual) {
     JniMethodFn fn;
     char ret_type = expected_ret;
     {
@@ -763,6 +832,30 @@ void FakeJvm::DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
         if (it != method_ids_.end()) {
             fn = it->second.fn;
             if (ret_type == '?') ret_type = it->second.ret_type;
+            if (!is_nonvirtual && !it->second.is_static && it->second.name != "<init>") {
+                auto oit = objects_.find(target);
+                if (oit != objects_.end() && oit->second->kind == JniObject::Kind::Instance &&
+                    oit->second->class_name != it->second.class_name) {
+                    std::string cur = oit->second->class_name;
+                    const std::string& mname = it->second.name;
+                    const std::string& msig = it->second.sig;
+                    while (!cur.empty()) {
+                        auto cit = classes_.find(cur);
+                        if (cit == classes_.end()) break;
+                        const auto& tbl = cit->second.methods;
+                        if (auto mit = tbl.find(mname + ":" + msig); mit != tbl.end()) {
+                            fn = mit->second;
+                            break;
+                        }
+                        if (auto mit = tbl.find(mname); mit != tbl.end()) {
+                            fn = mit->second;
+                            break;
+                        }
+                        if (cur == it->second.class_name) break;
+                        cur = cit->second.super_name;
+                    }
+                }
+            }
         }
     }
     JniVal res{};
@@ -879,37 +972,23 @@ void FakeJvm::InitTables() {
     set_env(228, "ExceptionCheck", [](CpuContext& c) { c.SetW(0, tls_jni.pending_exception ? 1u : 0u); });
 
     // Local/Global Refs (19..26, 226..227, 232)
-    set_env(19, "PushLocalFrame", [](CpuContext& c) {
-        tls_jni.local_frames.emplace_back();
+    set_env(19, "PushLocalFrame", [this](CpuContext& c) {
+        PushLocalFrame();
         c.SetW(0, kJniOk);
     });
     set_env(20, "PopLocalFrame", [this](CpuContext& c) {
-        uint64_t keep = c.GetX(1);
-        if (!tls_jni.local_frames.empty()) {
-            auto frame = std::move(tls_jni.local_frames.back());
-            tls_jni.local_frames.pop_back();
-            std::lock_guard<std::mutex> lk(mtx_);
-            for (uint64_t h : frame) {
-                if (h == keep) continue;
-                auto it = objects_.find(h);
-                if (it != objects_.end() && !it->second->pinned && it->second->global_refs == 0) {
-                    if (it->second->local_refs > 0) --it->second->local_refs;
-                    if (it->second->local_refs == 0) objects_.erase(it);
-                }
-            }
-            if (keep && !tls_jni.local_frames.empty()) {
-                tls_jni.local_frames.back().push_back(keep);
-            }
-        }
-        c.SetX(0, keep);
+        c.SetX(0, PopLocalFrame(c.GetX(1)));
     });
     set_env(21, "NewGlobalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
-        if (auto o = GetJniObject(h)) {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ++o->global_refs;
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = objects_.find(h);
+        if (it != objects_.end()) {
+            ++it->second->global_refs;
+            c.SetX(0, h);
+        } else {
+            c.SetX(0, 0);
         }
-        c.SetX(0, h);
     });
     set_env(22, "DeleteGlobalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
@@ -917,18 +996,27 @@ void FakeJvm::InitTables() {
         auto it = objects_.find(h);
         if (it != objects_.end() && it->second->global_refs > 0) {
             --it->second->global_refs;
-            if (!it->second->pinned && it->second->global_refs == 0 && it->second->local_refs == 0) {
+            if (it->second->pin_count == 0 && it->second->global_refs == 0 && it->second->local_refs == 0) {
                 objects_.erase(it);
             }
         }
     });
     set_env(23, "DeleteLocalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
+        if (!tls_jni.local_frames.empty()) {
+            auto& top = tls_jni.local_frames.back();
+            for (auto rit = top.rbegin(); rit != top.rend(); ++rit) {
+                if (*rit == h) {
+                    top.erase(std::next(rit).base());
+                    break;
+                }
+            }
+        }
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = objects_.find(h);
         if (it != objects_.end() && it->second->local_refs > 0) {
             --it->second->local_refs;
-            if (!it->second->pinned && it->second->global_refs == 0 && it->second->local_refs == 0) {
+            if (it->second->pin_count == 0 && it->second->global_refs == 0 && it->second->local_refs == 0) {
                 objects_.erase(it);
             }
         }
@@ -936,23 +1024,42 @@ void FakeJvm::InitTables() {
     set_env(24, "IsSameObject", [](CpuContext& c) { c.SetW(0, c.GetX(1) == c.GetX(2) ? 1u : 0u); });
     set_env(25, "NewLocalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
-        if (auto o = GetJniObject(h)) {
+        bool ok = false;
+        {
             std::lock_guard<std::mutex> lk(mtx_);
-            ++o->local_refs;
+            auto it = objects_.find(h);
+            if (it != objects_.end()) {
+                ++it->second->local_refs;
+                ok = true;
+            }
         }
-        c.SetX(0, h);
+        if (ok && !tls_jni.local_frames.empty()) {
+            tls_jni.local_frames.back().push_back(h);
+        }
+        c.SetX(0, ok ? h : 0);
     });
     set_env(26, "EnsureLocalCapacity", [](CpuContext& c) { c.SetW(0, kJniOk); });
     set_env(226, "NewWeakGlobalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
-        if (auto o = GetJniObject(h)) { std::lock_guard<std::mutex> lk(mtx_); ++o->global_refs; }
-        c.SetX(0, h);
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = objects_.find(h);
+        if (it != objects_.end()) {
+            ++it->second->global_refs;
+            c.SetX(0, h);
+        } else {
+            c.SetX(0, 0);
+        }
     });
     set_env(227, "DeleteWeakGlobalRef", [this](CpuContext& c) {
         uint64_t h = c.GetX(1);
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = objects_.find(h);
-        if (it != objects_.end() && it->second->global_refs > 0) --it->second->global_refs;
+        if (it != objects_.end() && it->second->global_refs > 0) {
+            --it->second->global_refs;
+            if (it->second->pin_count == 0 && it->second->global_refs == 0 && it->second->local_refs == 0) {
+                objects_.erase(it);
+            }
+        }
     });
     set_env(232, "GetObjectRefType", [this](CpuContext& c) {
         auto o = GetJniObject(c.GetX(1));
@@ -1028,7 +1135,7 @@ void FakeJvm::InitTables() {
                 std::vector<JniVal> args = (mode == 0) ? ExtractArgsVariadic(c, ptypes, first_gp)
                                          : (mode == 1) ? ExtractArgsVaList(c, ptypes, c.GetX(first_gp))
                                                        : ExtractArgsArray(ptypes, c.GetX(first_gp));
-                DispatchMethodCall(c, target, mid, args, ret_type);
+                DispatchMethodCall(c, target, mid, args, ret_type, is_nonvirtual);
             };
         };
         set_env(base_slot + 0, prefix, make_handler(0));
@@ -1052,6 +1159,22 @@ void FakeJvm::InitTables() {
             reinterpret_cast<const char*>(static_cast<uintptr_t>(c.GetX(3))),
             false, c.GetLR()));
     });
+    auto read_field_arg = [](CpuContext& c, char ft) -> JniVal {
+        auto a = c.Args(3);
+        JniVal v{};
+        switch (ft) {
+            case 'F': v.f32 = a.NextF32(); v.f64 = v.f32; break;
+            case 'D': v.f64 = a.NextF64(); v.f32 = static_cast<float>(v.f64); break;
+            case 'J': v.u64 = a.NextU64(); break;
+            case 'Z': v.u64 = (a.NextU32() & 0xFFu) ? 1ULL : 0ULL; break;
+            case 'B': v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(a.NextU32()))); break;
+            case 'C': v.u64 = static_cast<uint64_t>(a.NextU32() & 0xFFFFu); break;
+            case 'S': v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(a.NextU32()))); break;
+            case 'I': v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a.NextU32()))); break;
+            default:  v.u64 = a.NextPtr(); break;
+        }
+        return v;
+    };
     const char kFieldTypes[9] = {'L', 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D'};
     for (int i = 0; i < 9; ++i) {
         char ft = kFieldTypes[i];
@@ -1063,19 +1186,13 @@ void FakeJvm::InitTables() {
             }
             WriteReturnValue(c, GetInstanceField(c.GetX(1), fname), ft);
         });
-        set_env(104 + i, (std::string("Set") + kNames[i] + "Field").c_str(), [this, ft](CpuContext& c) {
+        set_env(104 + i, (std::string("Set") + kNames[i] + "Field").c_str(), [this, ft, read_field_arg](CpuContext& c) {
             std::string fname;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) fname = it->second.name;
             }
-            auto a = c.Args(3);
-            JniVal v{};
-            if (ft == 'F') { v.f32 = a.NextF32(); v.f64 = v.f32; }
-            else if (ft == 'D') { v.f64 = a.NextF64(); v.f32 = static_cast<float>(v.f64); }
-            else if (ft == 'J') { v.u64 = a.NextU64(); }
-            else { v.u64 = a.NextPtr(); }
-            SetInstanceField(c.GetX(1), fname, v);
+            SetInstanceField(c.GetX(1), fname, read_field_arg(c, ft));
         });
     }
 
@@ -1105,7 +1222,7 @@ void FakeJvm::InitTables() {
             }
             WriteReturnValue(c, GetStaticField(cname, fname), ft);
         });
-        set_env(154 + i, (std::string("SetStatic") + kNames[i] + "Field").c_str(), [this, ft](CpuContext& c) {
+        set_env(154 + i, (std::string("SetStatic") + kNames[i] + "Field").c_str(), [this, ft, read_field_arg](CpuContext& c) {
             std::string cname, fname;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -1114,13 +1231,7 @@ void FakeJvm::InitTables() {
                     fname = it->second.name;
                 }
             }
-            auto a = c.Args(3);
-            JniVal v{};
-            if (ft == 'F') { v.f32 = a.NextF32(); v.f64 = v.f32; }
-            else if (ft == 'D') { v.f64 = a.NextF64(); v.f32 = static_cast<float>(v.f64); }
-            else if (ft == 'J') { v.u64 = a.NextU64(); }
-            else { v.u64 = a.NextPtr(); }
-            SetStaticField(cname, fname, v);
+            SetStaticField(cname, fname, read_field_arg(c, ft));
         });
     }
 
@@ -1171,10 +1282,11 @@ void FakeJvm::InitTables() {
         size_t start = static_cast<size_t>(c.GetW(2));
         size_t len = static_cast<size_t>(c.GetW(3));
         auto* dst = reinterpret_cast<char*>(static_cast<uintptr_t>(c.GetX(4)));
-        if (o && dst && start <= o->utf8.size()) {
-            size_t n = std::min(len, o->utf8.size() - start);
-            std::memcpy(dst, o->utf8.data() + start, n);
-            dst[n] = '\0';
+        if (o && dst && start <= o->utf16.size()) {
+            size_t n16 = std::min(len, o->utf16.size() - start);
+            std::string sub = Utf16ToUtf8(o->utf16.data() + start, n16);
+            if (!sub.empty()) std::memcpy(dst, sub.data(), sub.size());
+            dst[sub.size()] = '\0';
         }
     });
     set_env(224, "GetStringCritical", [this](CpuContext& c) {
@@ -1244,8 +1356,9 @@ void FakeJvm::InitTables() {
             auto o = GetJniObject(c.GetX(1));
             const void* elems = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(2)));
             int mode = static_cast<int>(c.GetW(3));
-            if (o && elems && mode != 2 && !o->bytes.empty()) {
-                std::memcpy(o->bytes.data(), elems, o->bytes.size());
+            if (o && elems && mode != 2) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if (!o->bytes.empty()) std::memcpy(o->bytes.data(), elems, o->bytes.size());
             }
         });
         set_env(199 + i, (std::string("Get") + kArrNames[i] + "ArrayRegion").c_str(), [this, es](CpuContext& c) {
@@ -1253,8 +1366,11 @@ void FakeJvm::InitTables() {
             size_t start = static_cast<size_t>(c.GetW(2));
             size_t len = static_cast<size_t>(c.GetW(3));
             void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(c.GetX(4)));
-            if (o && dst && (start + len) * es <= o->bytes.size()) {
-                std::memcpy(dst, o->bytes.data() + start * es, len * es);
+            if (o && dst) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if ((start + len) * es <= o->bytes.size()) {
+                    std::memcpy(dst, o->bytes.data() + start * es, len * es);
+                }
             }
         });
         set_env(207 + i, (std::string("Set") + kArrNames[i] + "ArrayRegion").c_str(), [this, es](CpuContext& c) {
@@ -1262,10 +1378,13 @@ void FakeJvm::InitTables() {
             size_t start = static_cast<size_t>(c.GetW(2));
             size_t len = static_cast<size_t>(c.GetW(3));
             const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(4)));
-            if (o && src && (start + len) * es <= o->bytes.size()) {
-                std::memcpy(o->bytes.data() + start * es, src, len * es);
-                if (o->guest_bytes && (start + len) * es <= o->guest_bytes_cap) {
-                    std::memcpy(static_cast<uint8_t*>(o->guest_bytes) + start * es, src, len * es);
+            if (o && src) {
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                if ((start + len) * es <= o->bytes.size()) {
+                    std::memcpy(o->bytes.data() + start * es, src, len * es);
+                    if (o->guest_bytes && (start + len) * es <= o->guest_bytes_cap) {
+                        std::memcpy(static_cast<uint8_t*>(o->guest_bytes) + start * es, src, len * es);
+                    }
                 }
             }
         });
@@ -1281,8 +1400,9 @@ void FakeJvm::InitTables() {
         auto o = GetJniObject(c.GetX(1));
         const void* elems = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(2)));
         int mode = static_cast<int>(c.GetW(3));
-        if (o && elems && mode != 2 && !o->bytes.empty()) {
-            std::memcpy(o->bytes.data(), elems, o->bytes.size());
+        if (o && elems && mode != 2) {
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            if (!o->bytes.empty()) std::memcpy(o->bytes.data(), elems, o->bytes.size());
         }
     });
 
@@ -1525,26 +1645,38 @@ void FakeJvm::InitBuiltinClasses() {
     {
         JniClassDef d;
         d.name = "java/util/ArrayList";
+        d.super_name = "java/util/List";
         d.create_native_state = []() -> std::any { return std::vector<uint64_t>{}; };
         d.methods["size"] = [](FakeJvm& jvm, uint64_t self, const auto&) {
             auto o = jvm.GetJniObject(self);
-            if (!o || !o->native_state.has_value()) return JniVal::Int(0);
-            return JniVal::Int(static_cast<int32_t>(std::any_cast<std::vector<uint64_t>&>(o->native_state).size()));
+            if (!o) return JniVal::Int(0);
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            if (auto* v = std::any_cast<std::vector<uint64_t>>(&o->native_state)) {
+                return JniVal::Int(static_cast<int32_t>(v->size()));
+            }
+            return JniVal::Int(0);
         };
         d.methods["add"] = [](FakeJvm& jvm, uint64_t self, const auto& a) {
             auto o = jvm.GetJniObject(self);
             if (o && !a.empty()) {
-                if (!o->native_state.has_value()) o->native_state = std::vector<uint64_t>{};
-                std::any_cast<std::vector<uint64_t>&>(o->native_state).push_back(a[0].AsObj());
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                auto* v = std::any_cast<std::vector<uint64_t>>(&o->native_state);
+                if (!v) {
+                    o->native_state = std::vector<uint64_t>{};
+                    v = std::any_cast<std::vector<uint64_t>>(&o->native_state);
+                }
+                v->push_back(a[0].AsObj());
             }
             return JniVal::Bool(true);
         };
         d.methods["get"] = [](FakeJvm& jvm, uint64_t self, const auto& a) {
             auto o = jvm.GetJniObject(self);
-            if (!o || !o->native_state.has_value() || a.empty()) return JniVal::Obj(0);
-            auto& v = std::any_cast<std::vector<uint64_t>&>(o->native_state);
-            size_t idx = static_cast<size_t>(a[0].AsInt());
-            return JniVal::Obj(idx < v.size() ? v[idx] : 0);
+            if (!o || a.empty()) return JniVal::Obj(0);
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            auto* v = std::any_cast<std::vector<uint64_t>>(&o->native_state);
+            if (!v) return JniVal::Obj(0);
+            int idx = a[0].AsInt();
+            return JniVal::Obj((idx >= 0 && static_cast<size_t>(idx) < v->size()) ? (*v)[static_cast<size_t>(idx)] : 0);
         };
         RegisterJniClass(std::move(d));
     }
@@ -1553,31 +1685,42 @@ void FakeJvm::InitBuiltinClasses() {
     {
         JniClassDef d;
         d.name = "java/util/HashMap";
+        d.super_name = "java/util/Map";
         d.create_native_state = []() -> std::any { return std::unordered_map<std::string, uint64_t>{}; };
         d.methods["put"] = [](FakeJvm& jvm, uint64_t self, const auto& a) {
             auto o = jvm.GetJniObject(self);
             if (o && a.size() >= 2) {
-                if (!o->native_state.has_value()) o->native_state = std::unordered_map<std::string, uint64_t>{};
-                auto& m = std::any_cast<std::unordered_map<std::string, uint64_t>&>(o->native_state);
                 std::string k = jvm.GetStringUtf(a[0].AsObj());
-                uint64_t prev = m.count(k) ? m[k] : 0;
-                m[k] = a[1].AsObj();
+                std::lock_guard<std::mutex> lk(o->obj_mtx);
+                auto* m = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state);
+                if (!m) {
+                    o->native_state = std::unordered_map<std::string, uint64_t>{};
+                    m = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state);
+                }
+                uint64_t prev = m->count(k) ? (*m)[k] : 0;
+                (*m)[k] = a[1].AsObj();
                 return JniVal::Obj(prev);
             }
             return JniVal::Obj(0);
         };
         d.methods["get"] = [](FakeJvm& jvm, uint64_t self, const auto& a) {
             auto o = jvm.GetJniObject(self);
-            if (!o || !o->native_state.has_value() || a.empty()) return JniVal::Obj(0);
-            auto& m = std::any_cast<std::unordered_map<std::string, uint64_t>&>(o->native_state);
-            auto it = m.find(jvm.GetStringUtf(a[0].AsObj()));
-            return JniVal::Obj(it != m.end() ? it->second : 0);
+            if (!o || a.empty()) return JniVal::Obj(0);
+            std::string k = jvm.GetStringUtf(a[0].AsObj());
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            auto* m = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state);
+            if (!m) return JniVal::Obj(0);
+            auto it = m->find(k);
+            return JniVal::Obj(it != m->end() ? it->second : 0);
         };
         d.methods["size"] = [](FakeJvm& jvm, uint64_t self, const auto&) {
             auto o = jvm.GetJniObject(self);
-            if (!o || !o->native_state.has_value()) return JniVal::Int(0);
-            return JniVal::Int(static_cast<int32_t>(
-                std::any_cast<std::unordered_map<std::string, uint64_t>&>(o->native_state).size()));
+            if (!o) return JniVal::Int(0);
+            std::lock_guard<std::mutex> lk(o->obj_mtx);
+            if (auto* m = std::any_cast<std::unordered_map<std::string, uint64_t>>(&o->native_state)) {
+                return JniVal::Int(static_cast<int32_t>(m->size()));
+            }
+            return JniVal::Int(0);
         };
         RegisterJniClass(std::move(d));
     }

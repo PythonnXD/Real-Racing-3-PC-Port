@@ -236,7 +236,7 @@ std::vector<uint64_t> FindA64StringXrefs(const std::vector<AddrRange>& exec_rang
             uint32_t rd = 0;
             uint64_t page = 0;
             if (!DecodeA64Adrp(pc, w, rd, page) || page != str_page) continue;
-            for (int k = 1; k <= 6 && pc + static_cast<uint64_t>(k * 4) < r.hi; ++k) {
+            for (int k = 1; k <= 6 && pc + static_cast<uint64_t>(k * 4) + 4 <= r.hi; ++k) {
                 uint32_t w2 = *reinterpret_cast<const uint32_t*>(pc + static_cast<uint64_t>(k * 4));
                 // ADD Xd/Wd, Xn/Wn, #imm12 (sh=0)
                 if ((w2 & 0x7FC00000u) == 0x11000000u &&
@@ -797,7 +797,7 @@ void DiscoverArm64(const LoadedModule& mod,
     // mtRenderGL FBO cache offset (GL_FRAMEBUFFER 0x8D40 + bl + cache writes).
     {
         for (const auto& r : exec_ranges) {
-            for (uint64_t pc = r.lo; pc + 40 <= r.hi; pc += 4) {
+            for (uint64_t pc = r.lo; pc + 44 <= r.hi; pc += 4) {
                 if (*reinterpret_cast<const uint32_t*>(pc) != 0x5291A800u) continue; // mov w0, #0x8d40
                 bool saw_bl = false;
                 for (uint64_t f = 4; f <= 40; f += 4) {
@@ -996,6 +996,7 @@ uint64_t FollowA32TailBranch(const std::vector<AddrRange>& exec_ranges, uint64_t
         for (uint64_t off = 0; off < 0x30; off += 4) {
             uint32_t w = 0;
             if (!ReadU32(exec_ranges, base + off, w)) break;
+            if (w == 0xE12FFF1Eu || ((w & 0x0FFF8000u) == 0x08BD8000u)) break;
             bool is_link = false;
             uint32_t cond = 0;
             uint64_t tgt = 0;
@@ -1005,15 +1006,24 @@ uint64_t FollowA32TailBranch(const std::vector<AddrRange>& exec_ranges, uint64_t
             }
         }
     } else {
-        for (uint64_t off = 0; off < 0x28; off += 2) {
-            uint16_t h1 = 0, h2 = 0;
-            if (!ReadU16(exec_ranges, base + off, h1) || !ReadU16(exec_ranges, base + off + 2, h2)) break;
-            bool is_cond = false, is_blx = false;
-            uint32_t cond = 0;
-            uint64_t tgt = 0;
-            if (DecodeThumb32Branch(base + off, h1, h2, is_cond, is_blx, cond, tgt) && !is_blx &&
-                IsReadable(exec_ranges, tgt, 16)) {
-                return tgt;
+        for (uint64_t off = 0; off < 0x28;) {
+            uint16_t h1 = 0;
+            if (!ReadU16(exec_ranges, base + off, h1)) break;
+            if (h1 == 0x4770u || ((h1 & 0xFF00u) == 0xBD00u)) break;
+            const bool is_32 = (h1 & 0xF800u) >= 0xE800u;
+            if (is_32) {
+                uint16_t h2 = 0;
+                if (!ReadU16(exec_ranges, base + off + 2, h2)) break;
+                bool is_cond = false, is_blx = false;
+                uint32_t cond = 0;
+                uint64_t tgt = 0;
+                if (DecodeThumb32Branch(base + off, h1, h2, is_cond, is_blx, cond, tgt) &&
+                    !is_cond && !is_blx && IsReadable(exec_ranges, tgt, 16)) {
+                    return tgt;
+                }
+                off += 4;
+            } else {
+                off += 2;
             }
         }
     }

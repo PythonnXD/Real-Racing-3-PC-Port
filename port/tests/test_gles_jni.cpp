@@ -624,6 +624,200 @@ void test_post_process_fxaa_and_cas() {
     SDL_Quit();
 }
 
+void test_batch3_gles_jni_and_text_regressions() {
+    // 1. GLES 4K + 200% scale clamp (no std::clamp UB, stays landscape) + glDeleteFramebuffers keeps scale_fbo_ bound.
+    {
+        SDL_SetMainReady();
+        CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+        SDL_Window* win = SDL_CreateWindow("RR3 Batch3 GL Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                           256, 144, SDL_WINDOW_HIDDEN);
+        CHECK(win != nullptr);
+        SDL_SysWMinfo wm{};
+        SDL_VERSION(&wm.version);
+        CHECK(SDL_GetWindowWMInfo(win, &wm));
+
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        PcConfig cfg{};
+        cfg.width = 3840;
+        cfg.height = 2160;
+        cfg.render_scale = 2.0f;
+        cfg.vsync = false;
+        CHECK(gles.Init(wm.info.win.window, 3840, 2160, cfg, 2160));
+        CHECK(gles.HasScaleFbo());
+        CHECK(gles.RenderWidth() <= 4096 && gles.RenderHeight() <= 4080);
+        CHECK(gles.RenderWidth() > gles.RenderHeight());
+        gles.Resize(5120, 1440);
+        CHECK(gles.RenderWidth() <= 4096 && gles.RenderHeight() <= 4080);
+        CHECK(gles.RenderWidth() > gles.RenderHeight());
+        gles.Shutdown();
+
+        // Deleting currently bound guest FBO must rebind scale_fbo_, not real backbuffer 0.
+        PcConfig cfg2{};
+        cfg2.width = 128;
+        cfg2.height = 128;
+        cfg2.render_scale = 1.0f;
+        cfg2.fxaa = true; // forces scale_fbo_
+        cfg2.vsync = false;
+        CHECK(gles.Init(wm.info.win.window, 128, 128, cfg2));
+        CHECK(gles.HasScaleFbo());
+        gles.RegisterSymbols(loader);
+
+        const uint64_t fn_gen_fb = loader.FindHostSymbol("glGenFramebuffers");
+        const uint64_t fn_bind_fb = loader.FindHostSymbol("glBindFramebuffer");
+        const uint64_t fn_del_fb = loader.FindHostSymbol("glDeleteFramebuffers");
+        const uint64_t fn_clear_col = loader.FindHostSymbol("glClearColor");
+        const uint64_t fn_clear = loader.FindHostSymbol("glClear");
+        CHECK(fn_gen_fb && fn_bind_fb && fn_del_fb && fn_clear_col && fn_clear);
+
+        uint32_t guest_fbo = 0;
+        cpu.CallGuest(fn_gen_fb, {1ULL, reinterpret_cast<uint64_t>(&guest_fbo)});
+        CHECK(guest_fbo != 0);
+        cpu.CallGuest(fn_bind_fb, {0x8D40ULL, static_cast<uint64_t>(guest_fbo)});
+        cpu.CallGuest(fn_del_fb, {1ULL, reinterpret_cast<uint64_t>(&guest_fbo)});
+
+        // Clear to bright green: must land in scale_fbo_ (not backbuffer 0) so post-processed readback is green.
+        std::vector<uint32_t> clear_code = {
+            0x1E2703E0, // fmov s0, wzr
+            0x1E2E1001, // fmov s1, #1.0
+            0x1E2703E2, // fmov s2, wzr
+            0x1E2E1003, // fmov s3, #1.0
+            0xD61F0000, // br x0
+        };
+        void* clear_page = AllocExecPage(clear_code);
+        cpu.CallGuest(reinterpret_cast<uint64_t>(clear_page), {fn_clear_col});
+        cpu.CallGuest(fn_clear, {0x4000ULL});
+        std::vector<uint8_t> rgba;
+        int rw = 0, rh = 0;
+        CHECK(gles.ReadPixelsRgba(rgba, rw, rh, true, false));
+        const size_t mid = (static_cast<size_t>(rh / 2) * rw + (rw / 2)) * 4;
+        CHECK(rgba[mid + 0] < 10 && rgba[mid + 1] > 240 && rgba[mid + 2] < 10);
+
+        VirtualFree(clear_page, 0, MEM_RELEASE);
+        gles.Shutdown();
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+    }
+
+    // 2. JNI regressions: empty UTF16 length, GetStringUTFRegion multi-byte, PopLocalFrame + GlobalRef,
+    //    SetByteField narrowing, and virtual dispatch on Map->HashMap.
+    {
+        CpuRuntime cpu;
+        FakeJvm jvm(cpu);
+        const uint64_t env = jvm.GetJniEnvGuestPtr();
+        auto* vt = *reinterpret_cast<uint64_t**>(static_cast<uintptr_t>(env));
+
+        // Empty string EnsureGuestUtf16 must keep GetStringLength == 0.
+        uint64_t empty_s = jvm.NewStringUtf("");
+        uint64_t chars_ptr = cpu.CallGuest(vt[165], {env, empty_s, 0});
+        CHECK(chars_ptr != 0);
+        CHECK(*reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(chars_ptr)) == 0);
+        CHECK(cpu.CallGuest(vt[164], {env, empty_s}) == 0);
+
+        // GetStringUTFRegion slices UTF-16 code units and emits full UTF-8 bytes.
+        const std::string cafe = "Caf\xC3\xA9"; // 4 UTF-16 code units, 5 UTF-8 bytes
+        uint64_t cafe_s = jvm.NewStringUtf(cafe);
+        char region_buf[16]{};
+        cpu.CallGuest(vt[221], {env, cafe_s, 0, 4, reinterpret_cast<uint64_t>(region_buf)});
+        CHECK(std::strcmp(region_buf, cafe.c_str()) == 0);
+
+        // PopLocalFrame decrements local_refs even while global_refs > 0, so DeleteGlobalRef frees object.
+        jvm.PushLocalFrame();
+        uint64_t tmp_s = jvm.NewStringUtf("transient");
+        CHECK(cpu.CallGuest(vt[21], {env, tmp_s}) == tmp_s); // NewGlobalRef
+        jvm.PopLocalFrame(0);
+        CHECK(jvm.GetJniObject(tmp_s) != nullptr);
+        cpu.CallGuest(vt[22], {env, tmp_s}); // DeleteGlobalRef
+        CHECK(jvm.GetJniObject(tmp_s) == nullptr);
+
+        // SetByteField masks/sign-extends narrow value instead of storing garbage upper bits.
+        JniClassDef box_cls;
+        box_cls.name = "com/test/Box";
+        box_cls.default_fields["b"] = JniVal::Int(0);
+        uint64_t box_cls_h = jvm.RegisterJniClass(std::move(box_cls));
+        uint64_t box_obj = jvm.NewObjectInstance("com/test/Box");
+        const char* fn_b = "b";
+        const char* fs_b = "B";
+        uint64_t fid_b = cpu.CallGuest(vt[94], {env, box_cls_h, reinterpret_cast<uint64_t>(fn_b),
+                                                reinterpret_cast<uint64_t>(fs_b)});
+        CHECK(fid_b != 0);
+        cpu.CallGuest(vt[106], {env, box_obj, fid_b, 0x1234567800000080ULL}); // SetByteField -> -128
+        CHECK(static_cast<int64_t>(jvm.GetInstanceField(box_obj, "b").u64) == -128);
+
+        // Virtual dispatch: calling java/util/Map.get on a java/util/HashMap instance invokes HashMap.get.
+        uint64_t hm = jvm.NewObjectInstance("java/util/HashMap");
+        uint64_t hm_cls = jvm.FindClassHandle("java/util/HashMap");
+        uint64_t map_cls = jvm.FindClassHandle("java/util/Map");
+        const char* m_put = "put";
+        const char* s_put = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        const char* m_get = "get";
+        const char* s_get = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        uint64_t mid_put = cpu.CallGuest(vt[33], {env, hm_cls, reinterpret_cast<uint64_t>(m_put),
+                                                  reinterpret_cast<uint64_t>(s_put)});
+        uint64_t mid_map_get = cpu.CallGuest(vt[33], {env, map_cls, reinterpret_cast<uint64_t>(m_get),
+                                                      reinterpret_cast<uint64_t>(s_get)});
+        uint64_t k_s = jvm.NewStringUtf("key");
+        uint64_t v_s = jvm.NewStringUtf("val");
+        cpu.CallGuest(vt[34], {env, hm, mid_put, k_s, v_s});
+        uint64_t got = cpu.CallGuest(vt[34], {env, hm, mid_map_get, k_s});
+        CHECK(jvm.GetStringUtf(got) == "val");
+    }
+
+    // 3. Firemint text input: UTF-8 codepoint truncation + TextField.show() reloads callbackptr & text.
+    {
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        FakeJvm jvm(cpu);
+        LayeredVfs vfs;
+        PcConfig cfg{};
+        FiremintRuntime firemint(cpu, loader, gles, jvm, vfs, cfg);
+        firemint.RegisterClasses();
+
+        std::string last_kb, last_tf;
+        int64_t last_ptr = 0;
+        loader.RegisterHostFunction("Java_com_firemint_realracing_MainActivity_onKeyboardInputUpdate",
+                                    [&](CpuContext& c) {
+                                        last_kb = jvm.GetStringUtf(c.GetX(2));
+                                        last_ptr = static_cast<int64_t>(c.GetX(3));
+                                    });
+        loader.RegisterHostFunction("Java_com_firemint_realracing_TextField_onTextInputChanged",
+                                    [&](CpuContext& c) {
+                                        last_tf = jvm.GetStringUtf(c.GetX(2));
+                                        last_ptr = static_cast<int64_t>(c.GetX(3));
+                                        c.SetX(0, c.GetX(2));
+                                    });
+
+        uint64_t act = firemint.MainActivityHandle();
+        auto* act_cls = jvm.FindClassDef("com/firemint/realracing/MainActivity");
+        auto* tf_cls = jvm.FindClassDef("com/firemint/realracing/TextField");
+        CHECK(act_cls && tf_cls);
+
+        act_cls->methods["showKeyboardInput"](jvm, act, {
+            JniVal::Long(0x1111), JniVal::Int(4), JniVal::Bool(false),
+            JniVal::Bool(false), JniVal::Bool(false), JniVal::Obj(jvm.NewStringUtf(""))
+        });
+        firemint.OnTextInput("Caf\xC3\xA9X");
+        CHECK(last_kb == "Caf\xC3\xA9"); // 4 UTF-8 codepoints = 5 valid bytes
+        act_cls->methods["hideKeyboardInput"](jvm, act, {});
+
+        uint64_t tf1 = act_cls->methods["createTextField"](jvm, act, {
+            JniVal::Long(0x1001), JniVal::Obj(jvm.NewStringUtf("one"))
+        }).AsObj();
+        uint64_t tf2 = act_cls->methods["createTextField"](jvm, act, {
+            JniVal::Long(0x2002), JniVal::Obj(jvm.NewStringUtf("two"))
+        }).AsObj();
+        tf_cls->methods["show"](jvm, tf1, {});
+        firemint.OnTextInput("!");
+        CHECK(last_tf == "one!" && last_ptr == 0x1001);
+        act_cls->methods["removeTextField"](jvm, act, {JniVal::Obj(tf1)});
+        act_cls->methods["removeTextField"](jvm, act, {JniVal::Obj(tf2)});
+    }
+
+    std::printf("  [PASS] test_batch3_gles_jni_and_text_regressions\n");
+}
+
 } // namespace
 
 int main() {
@@ -634,6 +828,7 @@ int main() {
     test_multi_gpu_extensions_and_decoders();
     test_keyboard_text_input();
     test_post_process_fxaa_and_cas();
+    test_batch3_gles_jni_and_text_regressions();
     std::printf("test_gles_jni ALL PASSED\n");
     return 0;
 }
