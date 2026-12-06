@@ -271,6 +271,8 @@ enum class HitKind {
     GraphicsSubTab,
     ToggleFxaa,
     SliderSharpen,
+    SliderGamma,
+    SliderVibrance,
     BtnResetPostFx,
     ToggleVerbose,
     ToggleOnlineMode,
@@ -2548,7 +2550,8 @@ public:
     static bool IsSliderKind(HitKind k) {
         return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
                k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength ||
-               k == HitKind::SliderCameraFov || k == HitKind::SliderSharpen;
+               k == HitKind::SliderCameraFov || k == HitKind::SliderSharpen ||
+               k == HitKind::SliderGamma || k == HitKind::SliderVibrance;
     }
 
     void ApplySliderAtX(HitKind k, int mx) {
@@ -2584,6 +2587,16 @@ public:
             }
             case HitKind::SliderSharpen: {
                 cfg.sharpen = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            case HitKind::SliderGamma: {
+                const float g = 0.50f + t * (1.80f - 0.50f);
+                cfg.gamma = std::clamp(std::round(g * 20.0f) / 20.0f, 0.50f, 1.80f);
+                break;
+            }
+            case HitKind::SliderVibrance: {
+                const float v = -0.50f + t * (1.00f - (-0.50f));
+                cfg.vibrance = std::clamp(std::round(v * 20.0f) / 20.0f, -0.50f, 1.00f);
                 break;
             }
             default:
@@ -2961,6 +2974,32 @@ public:
                     }
                     DrawSlider(g, f_mono, kContentX + 250, 147, kContentW - 266, 48,
                                cfg.sharpen, shp_buf, HitKind::SliderSharpen);
+                }
+
+                // Group 2: Color & tone (y=210..310)
+                DrawGroupedContainer(g, kContentX, 210, kContentW, 100, {260});
+
+                draw_txt(kContentX + 16, 210, 220, 50, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t gam_buf[16];
+                    std::swprintf(gam_buf, std::size(gam_buf), L"%.2f", cfg.gamma);
+                    const float gam_norm = (cfg.gamma - 0.50f) / (1.80f - 0.50f);
+                    DrawSlider(g, f_mono, kContentX + 250, 211, kContentW - 266, 48,
+                               gam_norm, gam_buf, HitKind::SliderGamma);
+                }
+
+                draw_txt(kContentX + 16, 260, 220, 50, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    wchar_t vib_buf[16];
+                    const int vib_pct = static_cast<int>(std::lround(cfg.vibrance * 100.0f));
+                    if (vib_pct > 0) {
+                        std::swprintf(vib_buf, std::size(vib_buf), L"+%d%%", vib_pct);
+                    } else {
+                        std::swprintf(vib_buf, std::size(vib_buf), L"%d%%", vib_pct);
+                    }
+                    const float vib_norm = (cfg.vibrance - (-0.50f)) / (1.00f - (-0.50f));
+                    DrawSlider(g, f_mono, kContentX + 250, 261, kContentW - 266, 48,
+                               vib_norm, vib_buf, HitKind::SliderVibrance);
                 }
             }
         } else if (active_tab == 2) {
@@ -3411,6 +3450,8 @@ public:
                 PcConfig def;
                 cfg.fxaa = def.fxaa;
                 cfg.sharpen = def.sharpen;
+                cfg.gamma = def.gamma;
+                cfg.vibrance = def.vibrance;
                 sp_fxaa.target = cfg.fxaa ? 1.0f : 0.0f;
                 dirty = true;
                 SetToast(L"Post-processing reset", kColGreen);

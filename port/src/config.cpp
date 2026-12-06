@@ -387,6 +387,10 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 cfg.fxaa = ParseBool(val);
             } else if (key == "sharpen") {
                 cfg.sharpen = std::clamp(std::stof(val), 0.0f, 1.0f);
+            } else if (key == "gamma") {
+                cfg.gamma = std::clamp(std::stof(val), 0.50f, 1.80f);
+            } else if (key == "vibrance") {
+                cfg.vibrance = std::clamp(std::stof(val), -0.50f, 1.0f);
             } else if (key == "verbose_logs" || key == "verbose") {
                 cfg.verbose_logs = ParseBool(val);
             } else if (key == "android_tv_mode") cfg.android_tv_mode = ParseBool(val);
@@ -481,6 +485,8 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "camera_fov=" << cfg.camera_fov << "\n"
         << "fxaa=" << (cfg.fxaa ? "true" : "false") << "\n"
         << "sharpen=" << cfg.sharpen << "\n"
+        << "gamma=" << cfg.gamma << "\n"
+        << "vibrance=" << cfg.vibrance << "\n"
         << "\n[logging]\n"
         << "# verbose_logs: true opens a live console window with detailed engine/JNI/GLES logs\n"
         << "verbose_logs=" << (cfg.verbose_logs ? "true" : "false") << "\n"

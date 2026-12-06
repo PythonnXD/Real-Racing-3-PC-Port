@@ -118,6 +118,8 @@ private:
     int blit_u_texel_ = -1;
     int blit_u_fxaa_ = -1;
     int blit_u_sharpen_ = -1;
+    int blit_u_gamma_ = -1;
+    int blit_u_vibrance_ = -1;
 
     // Top-left FPS / status overlay resources
     uint32_t overlay_prog_ = 0;

@@ -46,6 +46,8 @@ struct PcConfig {
     int camera_fov = 90; // 70..150 horizontal FOV scale (90 = game default)
     bool fxaa = false;
     float sharpen = 0.0f; // 0.0..1.0 CAS sharpening strength
+    float gamma = 1.0f;   // 0.50..1.80 display gamma (>1 brightens midtones)
+    float vibrance = 0.0f; // -0.50..1.00 adaptive color vibrance
     bool verbose_logs = false;
     bool android_tv_mode = false;
     float steer_ramp_rate = 4.5f;

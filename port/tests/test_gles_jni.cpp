@@ -10,6 +10,7 @@
 #include <SDL_syswm.h>
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -482,7 +483,8 @@ void test_post_process_fxaa_and_cas() {
     };
     void* col_page = AllocExecPage(clear_col_code);
 
-    auto run_scene = [&](bool fxaa, float sharpen, bool diagonal_scene, std::vector<uint8_t>& out_rgba) {
+    auto run_scene = [&](bool fxaa, float sharpen, float gamma, float vibrance, int scene_mode,
+                         std::vector<uint8_t>& out_rgba) {
         CpuRuntime cpu;
         ElfLoader loader(cpu);
         GlesBridge gles(cpu);
@@ -493,8 +495,12 @@ void test_post_process_fxaa_and_cas() {
         cfg.vsync = false;
         cfg.fxaa = fxaa;
         cfg.sharpen = sharpen;
+        cfg.gamma = gamma;
+        cfg.vibrance = vibrance;
         CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
-        CHECK(gles.HasScaleFbo() == (fxaa || sharpen > 0.001f));
+        const bool want_fbo = fxaa || sharpen > 0.001f ||
+                              std::fabs(gamma - 1.0f) > 0.005f || std::fabs(vibrance) > 0.005f;
+        CHECK(gles.HasScaleFbo() == want_fbo);
         gles.RegisterSymbols(loader);
 
         const uint64_t fn_clear_color = loader.FindHostSymbol("glClearColor");
@@ -510,7 +516,7 @@ void test_post_process_fxaa_and_cas() {
                           {fn_clear_color, reinterpret_cast<uint64_t>(rgba)});
         };
 
-        if (diagonal_scene) {
+        if (scene_mode == 0) {
             set_color(0.0f, 0.0f, 0.0f, 1.0f);
             cpu.CallGuest(fn_clear, {0x4000ULL});
             set_color(1.0f, 1.0f, 1.0f, 1.0f);
@@ -521,13 +527,25 @@ void test_post_process_fxaa_and_cas() {
                 cpu.CallGuest(fn_clear, {0x4000ULL});
             }
             cpu.CallGuest(fn_disable, {0x0C11ULL});
-        } else {
+        } else if (scene_mode == 1) {
             // Soft mid-tone vertical split (0.4 left, 0.6 right) for CAS contrast testing.
             set_color(0.4f, 0.4f, 0.4f, 1.0f);
             cpu.CallGuest(fn_clear, {0x4000ULL});
             set_color(0.6f, 0.6f, 0.6f, 1.0f);
             cpu.CallGuest(fn_enable, {0x0C11ULL});
             cpu.CallGuest(fn_scissor, {64ULL, 0ULL, 64ULL, 128ULL});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_disable, {0x0C11ULL});
+        } else {
+            // Muted red left (0.6, 0.4, 0.4), neutral gray middle (0.5), pure black right (0.0).
+            set_color(0.6f, 0.4f, 0.4f, 1.0f);
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            cpu.CallGuest(fn_enable, {0x0C11ULL});
+            set_color(0.5f, 0.5f, 0.5f, 1.0f);
+            cpu.CallGuest(fn_scissor, {48ULL, 0ULL, 40ULL, 128ULL});
+            cpu.CallGuest(fn_clear, {0x4000ULL});
+            set_color(0.0f, 0.0f, 0.0f, 1.0f);
+            cpu.CallGuest(fn_scissor, {88ULL, 0ULL, 40ULL, 128ULL});
             cpu.CallGuest(fn_clear, {0x4000ULL});
             cpu.CallGuest(fn_disable, {0x0C11ULL});
         }
@@ -540,8 +558,8 @@ void test_post_process_fxaa_and_cas() {
 
     // 1. FXAA anti-aliases a sharp diagonal staircase into smooth intermediate grays.
     std::vector<uint8_t> raw_diag, fxaa_diag;
-    run_scene(false, 0.0f, true, raw_diag);
-    run_scene(true, 0.0f, true, fxaa_diag);
+    run_scene(false, 0.0f, 1.0f, 0.0f, 0, raw_diag);
+    run_scene(true, 0.0f, 1.0f, 0.0f, 0, fxaa_diag);
     int raw_mid_grays = 0, fxaa_mid_grays = 0;
     for (size_t i = 0; i < raw_diag.size(); i += 4) {
         if (raw_diag[i] > 15 && raw_diag[i] < 240) ++raw_mid_grays;
@@ -552,19 +570,37 @@ void test_post_process_fxaa_and_cas() {
 
     // 2. CAS sharpening boosts contrast right along a mid-tone edge while keeping flat areas unchanged.
     std::vector<uint8_t> cas_split;
-    run_scene(false, 1.0f, false, cas_split);
-    auto px = [&](int x, int y) { return static_cast<int>(cas_split[(static_cast<size_t>(y) * 128 + x) * 4]); };
-    const int flat_left = px(20, 64);
-    const int edge_left = px(63, 64);
-    const int edge_right = px(64, 64);
-    const int flat_right = px(108, 64);
+    run_scene(false, 1.0f, 1.0f, 0.0f, 1, cas_split);
+    auto px_r = [](const std::vector<uint8_t>& buf, int x, int y) {
+        return static_cast<int>(buf[(static_cast<size_t>(y) * 128 + x) * 4 + 0]);
+    };
+    auto px_g = [](const std::vector<uint8_t>& buf, int x, int y) {
+        return static_cast<int>(buf[(static_cast<size_t>(y) * 128 + x) * 4 + 1]);
+    };
+    const int flat_left = px_r(cas_split, 20, 64);
+    const int edge_left = px_r(cas_split, 63, 64);
+    const int edge_right = px_r(cas_split, 64, 64);
+    const int flat_right = px_r(cas_split, 108, 64);
     CHECK(flat_left >= 100 && flat_left <= 104);
     CHECK(flat_right >= 151 && flat_right <= 155);
     CHECK(edge_left < flat_left - 4);
     CHECK(edge_right > flat_right + 4);
 
-    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa_blended_px=%d, cas_edge=%d/%d vs flat=%d/%d)\n",
-                fxaa_mid_grays, edge_left, edge_right, flat_left, flat_right);
+    // 3. Gamma brightens midtones while keeping pure black at 0; vibrance boosts muted chroma without tinting gray.
+    std::vector<uint8_t> gam_buf, vib_buf;
+    run_scene(false, 0.0f, 1.40f, 0.0f, 2, gam_buf);
+    CHECK(px_r(gam_buf, 64, 64) > 150); // 0.5^(1/1.4) ~ 0.61 (~155)
+    CHECK(px_r(gam_buf, 110, 64) == 0); // pure black stays exact 0
+
+    run_scene(false, 0.0f, 1.0f, 0.80f, 2, vib_buf);
+    const int vib_r = px_r(vib_buf, 20, 64);
+    const int vib_g = px_g(vib_buf, 20, 64);
+    CHECK((vib_r - vib_g) > 70); // stock 153-102=51 boosted cleanly
+    CHECK(std::abs(px_r(vib_buf, 64, 64) - 128) <= 2); // neutral gray stays neutral
+
+    std::printf("  [PASS] test_post_process_fxaa_and_cas (fxaa=%d, cas=%d/%d vs %d/%d, gamma_mid=%d, vib_rg=%d/%d)\n",
+                fxaa_mid_grays, edge_left, edge_right, flat_left, flat_right,
+                px_r(gam_buf, 64, 64), vib_r, vib_g);
 
     VirtualFree(col_page, 0, MEM_RELEASE);
     SDL_DestroyWindow(win);

@@ -781,7 +781,9 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
 
 bool GlesBridge::NeedsScaleFbo() const {
     const float scale = std::clamp(cfg_.render_scale, 0.25f, 4.0f);
-    return fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f || cfg_.fxaa || cfg_.sharpen > 0.001f;
+    return fixed_render_h_ > 0 || std::fabs(scale - 1.0f) >= 0.01f ||
+           cfg_.fxaa || cfg_.sharpen > 0.001f ||
+           std::fabs(cfg_.gamma - 1.0f) > 0.005f || std::fabs(cfg_.vibrance) > 0.005f;
 }
 
 void GlesBridge::Shutdown() {
@@ -813,6 +815,8 @@ void GlesBridge::DestroyScaleFbo() {
     blit_u_texel_ = -1;
     blit_u_fxaa_ = -1;
     blit_u_sharpen_ = -1;
+    blit_u_gamma_ = -1;
+    blit_u_vibrance_ = -1;
 }
 
 void GlesBridge::RebuildScaleFbo() {
@@ -867,6 +871,8 @@ void GlesBridge::RebuildScaleFbo() {
             "uniform vec2 uTexelSize;\n"
             "uniform float uFxaa;\n"
             "uniform float uSharpen;\n"
+            "uniform float uGamma;\n"
+            "uniform float uVibrance;\n"
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
             "vec3 applyFxaa(vec2 uv, vec3 rgbM) {\n"
             "    vec3 rgbNW = texture2D(uTex, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;\n"
@@ -913,6 +919,18 @@ void GlesBridge::RebuildScaleFbo() {
             "    vec3 col = base.rgb;\n"
             "    if (uFxaa > 0.5) col = applyFxaa(vUv, col);\n"
             "    if (uSharpen > 0.001) col = applyCas(vUv, col, uSharpen);\n"
+            "    if (abs(uVibrance) > 0.001) {\n"
+            "        float l = luma(col);\n"
+            "        float mx = max(col.r, max(col.g, col.b));\n"
+            "        float mn = min(col.r, min(col.g, col.b));\n"
+            "        float sat = mx - mn;\n"
+            "        float coeff = uVibrance * (1.0 - sat * step(0.0, uVibrance));\n"
+            "        col = clamp(mix(vec3(l), col, 1.0 + coeff), 0.0, 1.0);\n"
+            "    }\n"
+            "    if (abs(uGamma - 1.0) > 0.001) {\n"
+            "        vec3 invG = vec3(1.0 / max(uGamma, 0.25));\n"
+            "        col = pow(max(col, vec3(0.000001)), invG) * step(vec3(0.00001), col);\n"
+            "    }\n"
             "    gl_FragColor = vec4(col, base.a);\n"
             "}\n";
         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
@@ -939,6 +957,8 @@ void GlesBridge::RebuildScaleFbo() {
         blit_u_texel_ = glGetUniformLocation(blit_prog_, "uTexelSize");
         blit_u_fxaa_ = glGetUniformLocation(blit_prog_, "uFxaa");
         blit_u_sharpen_ = glGetUniformLocation(blit_prog_, "uSharpen");
+        blit_u_gamma_ = glGetUniformLocation(blit_prog_, "uGamma");
+        blit_u_vibrance_ = glGetUniformLocation(blit_prog_, "uVibrance");
 
         static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
         GLint prev_buf = 0;
@@ -1059,6 +1079,8 @@ void GlesBridge::BlitScaleFboToBackbuffer() {
     }
     if (blit_u_fxaa_ >= 0) glUniform1f(blit_u_fxaa_, cfg_.fxaa ? 1.0f : 0.0f);
     if (blit_u_sharpen_ >= 0) glUniform1f(blit_u_sharpen_, std::clamp(cfg_.sharpen, 0.0f, 1.0f));
+    if (blit_u_gamma_ >= 0) glUniform1f(blit_u_gamma_, std::clamp(cfg_.gamma, 0.50f, 1.80f));
+    if (blit_u_vibrance_ >= 0) glUniform1f(blit_u_vibrance_, std::clamp(cfg_.vibrance, -0.50f, 1.0f));
     glBindBuffer(GL_ARRAY_BUFFER, blit_vbo_);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
