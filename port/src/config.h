@@ -40,6 +40,13 @@ enum class AntiAliasingMode {
     Smaa,
 };
 
+enum class TextureUpscaleMode {
+    Off,
+    Sharpen,
+    Crisp2x,
+    Smooth2x,
+};
+
 struct WindowGeometry {
     int x = 0;
     int y = 0;
@@ -67,6 +74,7 @@ struct PcConfig {
     bool fxaa = false; // legacy alias (synced with aa_mode == AntiAliasingMode::Fxaa)
     AntiAliasingMode aa_mode = AntiAliasingMode::Off;
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
+    TextureUpscaleMode texture_upscale = TextureUpscaleMode::Off;
     float sharpen = 0.0f; // 0.0..1.0 CAS/RCAS sharpening strength
     float gamma = 1.0f;   // 0.50..1.80 display gamma (>1 brightens midtones)
     float contrast = 1.0f; // 0.50..1.50 display contrast
@@ -154,6 +162,10 @@ const char* TonemapModeToString(TonemapMode mode);
 AntiAliasingMode ParseAntiAliasingMode(const std::string& val, AntiAliasingMode fallback = AntiAliasingMode::Off);
 const char* AntiAliasingModeToString(AntiAliasingMode mode);
 const char* AntiAliasingModeToDisplayName(AntiAliasingMode mode);
+
+TextureUpscaleMode ParseTextureUpscaleMode(const std::string& val, TextureUpscaleMode fallback = TextureUpscaleMode::Off);
+const char* TextureUpscaleModeToString(TextureUpscaleMode mode);
+const char* TextureUpscaleModeToDisplayName(TextureUpscaleMode mode);
 
 // Global lock-free verbose logging flag shared across all runtime subsystems.
 void SetVerboseLogging(bool enabled);

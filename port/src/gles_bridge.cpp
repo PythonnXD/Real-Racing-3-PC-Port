@@ -945,6 +945,43 @@ bool GlesBridge::DecodeCompressedTextureToRgba(uint32_t gl_format, int width, in
     return DecodeCompressedToRgba(static_cast<GLenum>(gl_format), width, height, src, image_size, out_rgba);
 }
 
+bool GlesBridge::LooksLikeNormalMapRgba(const uint8_t* rgba, int width, int height) {
+    if (!rgba || width < 8 || height < 8) return false;
+    const int gx = 8;
+    const int gy = 8;
+    int total = 0;
+    int b_high = 0;
+    int unit_ok = 0;
+    int64_t sum_r = 0, sum_g = 0, sum_b = 0;
+    for (int j = 0; j < gy; ++j) {
+        const int y = ((j * 2 + 1) * height) / (gy * 2);
+        for (int i = 0; i < gx; ++i) {
+            const int x = ((i * 2 + 1) * width) / (gx * 2);
+            const uint8_t* p = rgba + (static_cast<size_t>(y) * width + x) * 4;
+            const int r = p[0], g = p[1], b = p[2];
+            sum_r += r;
+            sum_g += g;
+            sum_b += b;
+            if (b >= 128) ++b_high;
+            const float nx = (static_cast<float>(r) - 127.5f) * (1.0f / 127.5f);
+            const float ny = (static_cast<float>(g) - 127.5f) * (1.0f / 127.5f);
+            const float nz = (static_cast<float>(b) - 127.5f) * (1.0f / 127.5f);
+            const float len2 = nx * nx + ny * ny + nz * nz;
+            if (nz >= 0.0f && len2 >= 0.72f && len2 <= 1.28f) ++unit_ok;
+            ++total;
+        }
+    }
+    if (total <= 0) return false;
+    const int avg_r = static_cast<int>(sum_r / total);
+    const int avg_g = static_cast<int>(sum_g / total);
+    const int avg_b = static_cast<int>(sum_b / total);
+    return b_high * 100 >= total * 90 &&
+           unit_ok * 100 >= total * 81 &&
+           avg_b >= 195 &&
+           avg_r >= 96 && avg_r <= 160 &&
+           avg_g >= 96 && avg_g <= 160;
+}
+
 GlesBridge::~GlesBridge() {
     Shutdown();
 }
@@ -1116,6 +1153,10 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
          gl_extensions_.find("GL_ANGLE_texture_compression_dxt3") != std::string::npos &&
          gl_extensions_.find("GL_ANGLE_texture_compression_dxt5") != std::string::npos);
     cpu_decoded_dxt_tex_.clear();
+    enhanced_mip_tex_.clear();
+    upscaled_2x_tex_.clear();
+    tex_up_init_failed_ = false;
+    tex_enhanced_count_ = 0;
     {
         const bool keep_dxt = (target_gpu_format_ == DepotGpuFormat::Dxt);
         std::istringstream iss(gl_extensions_);
@@ -1185,10 +1226,13 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
     }
 
     const AntiAliasingMode aa = EffectiveAaMode();
-    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d, filter=%s%s%s%s%s)\n",
+    std::fprintf(stdout, "[GLES] ANGLE EGL %d.%d ready: %s | %s | %s (aniso=%.0fx/%.0fx, scale=%.2f -> %dx%d, filter=%s%s%s%s%s%s)\n",
                  major, minor, gl_vendor_.c_str(), gl_renderer_.c_str(), gl_version_.c_str(),
                  applied_anisotropy_, max_anisotropy_, scale, render_w_, render_h_,
                  ScalingFilterToString(cfg_.scaling_filter),
+                 cfg_.texture_upscale != TextureUpscaleMode::Off
+                     ? (", tex=" + std::string(TextureUpscaleModeToString(cfg_.texture_upscale))).c_str()
+                     : "",
                  applied_msaa_samples_ >= 2 ? (", msaa=" + std::to_string(applied_msaa_samples_) + "x").c_str() : "",
                  aa != AntiAliasingMode::Off ? (aa == AntiAliasingMode::Smaa ? ", aa=smaa" : ", aa=fxaa") : "",
                  cfg_.sharpen > 0.001f ? ", cas=on" : "",
@@ -1226,6 +1270,7 @@ void GlesBridge::Shutdown() {
         shader_cache_attached_ = false;
     }
     if (display_) {
+        DestroyTexUpscaleResources();
         DestroyOverlay();
         DestroyScaleFbo();
         EGLDisplay dpy = static_cast<EGLDisplay>(display_);
@@ -2836,6 +2881,402 @@ uint32_t GlesBridge::UploadRgbaTexture(const void* pixels, int img_w, int img_h,
     return tex;
 }
 
+void GlesBridge::DestroyTexUpscaleResources() {
+    if (tex_up_fbo_) { glDeleteFramebuffers(1, &tex_up_fbo_); tex_up_fbo_ = 0; }
+    if (tex_up_src_) { glDeleteTextures(1, &tex_up_src_); tex_up_src_ = 0; }
+    if (tex_up_vbo_) { glDeleteBuffers(1, &tex_up_vbo_); tex_up_vbo_ = 0; }
+    if (tex_up_prog_) { glDeleteProgram(tex_up_prog_); tex_up_prog_ = 0; }
+    tex_up_u_tex_ = -1;
+    tex_up_u_src_size_ = -1;
+    tex_up_u_inv_src_size_ = -1;
+    tex_up_u_mode_ = -1;
+    enhanced_mip_tex_.clear();
+    upscaled_2x_tex_.clear();
+}
+
+bool GlesBridge::EnsureTexUpscaleResources() {
+    if (tex_up_prog_ && tex_up_fbo_ && tex_up_src_ && tex_up_vbo_) return true;
+    if (tex_up_init_failed_ || !context_) return false;
+
+    static const char* kVs =
+        "attribute vec2 aPos;\n"
+        "varying vec2 vUv;\n"
+        "void main() {\n"
+        "    vUv = aPos * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+        "}\n";
+
+    // GPU load-time texture enhancer:
+    //   mode 0 = Sharpen 1x (alpha-safe anti-ringing adaptive detail sharpen)
+    //   mode 1 = 2x Crisp (alpha-weighted 4x4 Catmull-Rom bicubic + anti-ringing detail sharpen)
+    //   mode 2 = 2x Smooth (anisotropic edge-directed EASU-style Lanczos2 + micro-sharpen)
+    static const char* kFs =
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+        "precision highp float;\n"
+        "#else\n"
+        "precision mediump float;\n"
+        "#endif\n"
+        "varying vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "uniform vec2 uSrcSize;\n"
+        "uniform vec2 uInvSrcSize;\n"
+        "uniform float uMode;\n"
+        "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+        "vec4 fetchTexel(vec2 tc) {\n"
+        "    return texture2D(uTex, (tc + 0.5) * uInvSrcSize);\n"
+        "}\n"
+        "vec4 catmullRomW(float f) {\n"
+        "    float f2 = f * f;\n"
+        "    float f3 = f2 * f;\n"
+        "    return vec4(\n"
+        "        -0.5 * f3 + f2 - 0.5 * f,\n"
+        "         1.5 * f3 - 2.5 * f2 + 1.0,\n"
+        "        -1.5 * f3 + 2.0 * f2 + 0.5 * f,\n"
+        "         0.5 * f3 - 0.5 * f2\n"
+        "    );\n"
+        "}\n"
+        "void easuDirSet(inout vec2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE) {\n"
+        "    float dc = lD - lC;\n"
+        "    float cb = lC - lB;\n"
+        "    float lenX = max(abs(dc), abs(cb));\n"
+        "    lenX = (lenX > 0.0001) ? (1.0 / lenX) : 0.0;\n"
+        "    float dirX = lD - lB;\n"
+        "    dir.x += dirX * w;\n"
+        "    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);\n"
+        "    lenX *= lenX;\n"
+        "    len += lenX * w;\n"
+        "    float ec = lE - lC;\n"
+        "    float ca = lC - lA;\n"
+        "    float lenY = max(abs(ec), abs(ca));\n"
+        "    lenY = (lenY > 0.0001) ? (1.0 / lenY) : 0.0;\n"
+        "    float dirY = lE - lA;\n"
+        "    dir.y += dirY * w;\n"
+        "    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);\n"
+        "    lenY *= lenY;\n"
+        "    len += lenY * w;\n"
+        "}\n"
+        "void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec4 col) {\n"
+        "    vec2 v;\n"
+        "    v.x = off.x * dir.x + off.y * dir.y;\n"
+        "    v.y = off.x * (-dir.y) + off.y * dir.x;\n"
+        "    v *= len2;\n"
+        "    float d2 = min(dot(v, v), clp);\n"
+        "    float wB = 0.4 * d2 - 1.0;\n"
+        "    float wA = lob * d2 - 1.0;\n"
+        "    wB *= wB;\n"
+        "    wA *= wA;\n"
+        "    wB = 1.5625 * wB - 0.5625;\n"
+        "    float w = wB * wA * max(col.a, 0.004);\n"
+        "    aC += col.rgb * w;\n"
+        "    aW += w;\n"
+        "}\n"
+        "void main() {\n"
+        "    if (uMode < 0.5) {\n"
+        "        // Mode 0: 1x alpha-protected anti-ringing adaptive detail sharpen\n"
+        "        vec2 tc = floor(vUv * uSrcSize);\n"
+        "        vec4 c  = fetchTexel(tc);\n"
+        "        vec4 n  = fetchTexel(tc + vec2( 0.0, -1.0));\n"
+        "        vec4 s  = fetchTexel(tc + vec2( 0.0,  1.0));\n"
+        "        vec4 w  = fetchTexel(tc + vec2(-1.0,  0.0));\n"
+        "        vec4 e  = fetchTexel(tc + vec2( 1.0,  0.0));\n"
+        "        vec4 nw = fetchTexel(tc + vec2(-1.0, -1.0));\n"
+        "        vec4 ne = fetchTexel(tc + vec2( 1.0, -1.0));\n"
+        "        vec4 sw = fetchTexel(tc + vec2(-1.0,  1.0));\n"
+        "        vec4 se = fetchTexel(tc + vec2( 1.0,  1.0));\n"
+        "        float minA = min(c.a, min(min(n.a, s.a), min(w.a, e.a)));\n"
+        "        float maxA = max(c.a, max(max(n.a, s.a), max(w.a, e.a)));\n"
+        "        float aGuard = 1.0 - smoothstep(0.05, 0.25, maxA - minA);\n"
+        "        vec3 mn = min(c.rgb, min(min(n.rgb, s.rgb), min(w.rgb, e.rgb)));\n"
+        "        vec3 mx = max(c.rgb, max(max(n.rgb, s.rgb), max(w.rgb, e.rgb)));\n"
+        "        float contrast = luma(mx) - luma(mn);\n"
+        "        float adaptive = mix(0.95, 0.38, smoothstep(0.14, 0.72, contrast));\n"
+        "        vec3 blur = (n.rgb + s.rgb + w.rgb + e.rgb) * 0.16 + (nw.rgb + ne.rgb + sw.rgb + se.rgb) * 0.09;\n"
+        "        vec3 sharp = c.rgb + (c.rgb - blur) * (0.85 * adaptive * aGuard);\n"
+        "        sharp = clamp(sharp, mn - vec3(0.015), mx + vec3(0.015));\n"
+        "        gl_FragColor = vec4(clamp(sharp, 0.0, 1.0), c.a);\n"
+        "        return;\n"
+        "    }\n"
+        "    vec2 pos = vUv * uSrcSize - 0.5;\n"
+        "    vec2 p0 = floor(pos);\n"
+        "    vec2 f = pos - p0;\n"
+        "    vec4 tf = fetchTexel(p0 + vec2(0.0, 0.0));\n"
+        "    vec4 tg = fetchTexel(p0 + vec2(1.0, 0.0));\n"
+        "    vec4 tj = fetchTexel(p0 + vec2(0.0, 1.0));\n"
+        "    vec4 tk = fetchTexel(p0 + vec2(1.0, 1.0));\n"
+        "    vec3 min4 = min(min(tf.rgb, tg.rgb), min(tj.rgb, tk.rgb));\n"
+        "    vec3 max4 = max(max(tf.rgb, tg.rgb), max(tj.rgb, tk.rgb));\n"
+        "    float minA = min(min(tf.a, tg.a), min(tj.a, tk.a));\n"
+        "    float maxA = max(max(tf.a, tg.a), max(tj.a, tk.a));\n"
+        "    float aGuard = 1.0 - smoothstep(0.05, 0.25, maxA - minA);\n"
+        "    float outA = mix(mix(tf.a, tg.a, f.x), mix(tj.a, tk.a, f.x), f.y);\n"
+        "    if (uMode < 1.5) {\n"
+        "        // Mode 1: 2x Crisp (alpha-weighted 4x4 Catmull-Rom bicubic + anti-ringing local detail lift)\n"
+        "        vec4 wx = catmullRomW(f.x);\n"
+        "        vec4 wy = catmullRomW(f.y);\n"
+        "        vec3 accRgb = vec3(0.0);\n"
+        "        float accW = 0.0;\n"
+        "        vec3 wideRgb = vec3(0.0);\n"
+        "        float wideW = 0.0;\n"
+        "        for (int j = -1; j <= 2; ++j) {\n"
+        "            float ky = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));\n"
+        "            float dy = float(j) - f.y;\n"
+        "            for (int i = -1; i <= 2; ++i) {\n"
+        "                float kx = (i == -1) ? wx.x : ((i == 0) ? wx.y : ((i == 1) ? wx.z : wx.w));\n"
+        "                vec4 s = fetchTexel(p0 + vec2(float(i), float(j)));\n"
+        "                float a = max(s.a, 0.004);\n"
+        "                float w = kx * ky * a;\n"
+        "                accRgb += s.rgb * w;\n"
+        "                accW += w;\n"
+        "                float dx = float(i) - f.x;\n"
+        "                float gw = exp(-0.55 * (dx * dx + dy * dy)) * a;\n"
+        "                wideRgb += s.rgb * gw;\n"
+        "                wideW += gw;\n"
+        "            }\n"
+        "        }\n"
+        "        vec3 bilin = mix(mix(tf.rgb, tg.rgb, f.x), mix(tj.rgb, tk.rgb, f.x), f.y);\n"
+        "        vec3 col = (abs(accW) > 0.0001) ? (accRgb / accW) : bilin;\n"
+        "        vec3 wideBlur = (wideW > 0.0001) ? (wideRgb / wideW) : bilin;\n"
+        "        float contrast = luma(max4) - luma(min4);\n"
+        "        float adaptive = mix(1.05, 0.45, smoothstep(0.14, 0.72, contrast));\n"
+        "        col = col + (col - wideBlur) * (0.95 * adaptive * aGuard);\n"
+        "        col = clamp(col, min4 - vec3(0.02), max4 + vec3(0.02));\n"
+        "        gl_FragColor = vec4(clamp(col, 0.0, 1.0), clamp(outA, 0.0, 1.0));\n"
+        "        return;\n"
+        "    }\n"
+        "    // Mode 2: 2x Smooth (edge-directed anisotropic EASU Lanczos2 + subtle local detail lift)\n"
+        "    vec4 tb = fetchTexel(p0 + vec2( 0.0, -1.0));\n"
+        "    vec4 tc = fetchTexel(p0 + vec2( 1.0, -1.0));\n"
+        "    vec4 te = fetchTexel(p0 + vec2(-1.0,  0.0));\n"
+        "    vec4 th = fetchTexel(p0 + vec2( 2.0,  0.0));\n"
+        "    vec4 ti = fetchTexel(p0 + vec2(-1.0,  1.0));\n"
+        "    vec4 tl = fetchTexel(p0 + vec2( 2.0,  1.0));\n"
+        "    vec4 tn = fetchTexel(p0 + vec2( 0.0,  2.0));\n"
+        "    vec4 to = fetchTexel(p0 + vec2( 1.0,  2.0));\n"
+        "    float lb = luma(tb.rgb), lc = luma(tc.rgb);\n"
+        "    float le = luma(te.rgb), lf = luma(tf.rgb), lg = luma(tg.rgb), lh = luma(th.rgb);\n"
+        "    float li = luma(ti.rgb), lj = luma(tj.rgb), lk = luma(tk.rgb), ll = luma(tl.rgb);\n"
+        "    float ln = luma(tn.rgb), lo = luma(to.rgb);\n"
+        "    vec2 dir = vec2(0.0);\n"
+        "    float len = 0.0;\n"
+        "    easuDirSet(dir, len, (1.0 - f.x) * (1.0 - f.y), lb, le, lf, lg, lj);\n"
+        "    easuDirSet(dir, len, f.x * (1.0 - f.y),         lc, lf, lg, lh, lk);\n"
+        "    easuDirSet(dir, len, (1.0 - f.x) * f.y,         lf, li, lj, lk, ln);\n"
+        "    easuDirSet(dir, len, f.x * f.y,                 lg, lj, lk, ll, lo);\n"
+        "    float dirR = dot(dir, dir);\n"
+        "    if (dirR < 0.00003) {\n"
+        "        dir = vec2(1.0, 0.0);\n"
+        "    } else {\n"
+        "        dir *= inversesqrt(dirR);\n"
+        "    }\n"
+        "    len = len * 0.5;\n"
+        "    len *= len;\n"
+        "    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));\n"
+        "    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+        "    float lob = 0.5 + (0.29 - 0.5) * len;\n"
+        "    float clp = 1.0 / lob;\n"
+        "    vec3 aC = vec3(0.0);\n"
+        "    float aW = 0.0;\n"
+        "    easuTap(aC, aW, vec2( 0.0, -1.0) - f, dir, len2, lob, clp, tb);\n"
+        "    easuTap(aC, aW, vec2( 1.0, -1.0) - f, dir, len2, lob, clp, tc);\n"
+        "    easuTap(aC, aW, vec2(-1.0,  0.0) - f, dir, len2, lob, clp, te);\n"
+        "    easuTap(aC, aW, vec2( 0.0,  0.0) - f, dir, len2, lob, clp, tf);\n"
+        "    easuTap(aC, aW, vec2( 1.0,  0.0) - f, dir, len2, lob, clp, tg);\n"
+        "    easuTap(aC, aW, vec2( 2.0,  0.0) - f, dir, len2, lob, clp, th);\n"
+        "    easuTap(aC, aW, vec2(-1.0,  1.0) - f, dir, len2, lob, clp, ti);\n"
+        "    easuTap(aC, aW, vec2( 0.0,  1.0) - f, dir, len2, lob, clp, tj);\n"
+        "    easuTap(aC, aW, vec2( 1.0,  1.0) - f, dir, len2, lob, clp, tk);\n"
+        "    easuTap(aC, aW, vec2( 2.0,  1.0) - f, dir, len2, lob, clp, tl);\n"
+        "    easuTap(aC, aW, vec2( 0.0,  2.0) - f, dir, len2, lob, clp, tn);\n"
+        "    easuTap(aC, aW, vec2( 1.0,  2.0) - f, dir, len2, lob, clp, to);\n"
+        "    vec3 bilin = mix(mix(tf.rgb, tg.rgb, f.x), mix(tj.rgb, tk.rgb, f.x), f.y);\n"
+        "    vec3 col = (abs(aW) > 0.0001) ? (aC / aW) : bilin;\n"
+        "    vec3 ringBlur = (tb.rgb + tc.rgb + te.rgb + th.rgb + ti.rgb + tl.rgb + tn.rgb + to.rgb) * 0.0625 +\n"
+        "                    (tf.rgb + tg.rgb + tj.rgb + tk.rgb) * 0.125;\n"
+        "    float contrast = luma(max4) - luma(min4);\n"
+        "    float adaptive = mix(0.85, 0.35, smoothstep(0.14, 0.72, contrast));\n"
+        "    col = col + (col - ringBlur) * (0.65 * adaptive * aGuard);\n"
+        "    col = clamp(col, min4 - vec3(0.015), max4 + vec3(0.015));\n"
+        "    gl_FragColor = vec4(clamp(col, 0.0, 1.0), clamp(outA, 0.0, 1.0));\n"
+        "}\n";
+
+    auto compile_sh = [](GLenum type, const char* src) -> GLuint {
+        GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512]{};
+            glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[GLES] TexUpscale shader compile failed: %s\n", log);
+            glDeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    };
+
+    GLuint vs = compile_sh(GL_VERTEX_SHADER, kVs);
+    GLuint fs = compile_sh(GL_FRAGMENT_SHADER, kFs);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        tex_up_init_failed_ = true;
+        return false;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "aPos");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512]{};
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[GLES] TexUpscale program link failed: %s\n", log);
+        glDeleteProgram(prog);
+        tex_up_init_failed_ = true;
+        return false;
+    }
+
+    tex_up_prog_ = prog;
+    tex_up_u_tex_ = glGetUniformLocation(prog, "uTex");
+    tex_up_u_src_size_ = glGetUniformLocation(prog, "uSrcSize");
+    tex_up_u_inv_src_size_ = glGetUniformLocation(prog, "uInvSrcSize");
+    tex_up_u_mode_ = glGetUniformLocation(prog, "uMode");
+
+    glGenFramebuffers(1, &tex_up_fbo_);
+    glGenTextures(1, &tex_up_src_);
+    GLint prev_buf = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_buf);
+    static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
+    glGenBuffers(1, &tex_up_vbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, tex_up_vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_buf));
+    return true;
+}
+
+bool GlesBridge::EnhanceTexture2DOnGpu(uint32_t dst_tex, int src_w, int src_h, int out_w, int out_h,
+                                       int mode, const uint8_t* src_rgba, bool gen_mips) {
+    if (!dst_tex || !src_rgba || src_w <= 0 || src_h <= 0 || out_w <= 0 || out_h <= 0) return false;
+    if (!EnsureTexUpscaleResources()) return false;
+
+    static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
+    static auto fn_attrib_div = reinterpret_cast<void(GL_APIENTRY*)(GLuint, GLuint)>(
+        eglGetProcAddress("glVertexAttribDivisorANGLE"));
+    GLint prev_vao = 0;
+    if (fn_bind_vao) {
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prev_vao);
+        if (prev_vao != 0) fn_bind_vao(0);
+    }
+
+    GLint prev_fbo = 0, prev_prog = 0, prev_tex0 = 0, prev_act = 0, prev_abuf = 0;
+    GLint prev_vp[4] = {};
+    GLint prev_va0_enabled = 0, prev_va0_size = 4, prev_va0_type = GL_FLOAT;
+    GLint prev_va0_norm = 0, prev_va0_stride = 0, prev_va0_buf = 0, prev_va0_div = 0;
+    void* prev_va0_ptr = nullptr;
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prev_blend = glIsEnabled(GL_BLEND);
+    GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+    GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean prev_cmask[4] = {1, 1, 1, 1};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_act);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_abuf);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_va0_enabled);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &prev_va0_size);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &prev_va0_type);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &prev_va0_norm);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va0_stride);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va0_buf);
+    glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va0_ptr);
+    if (fn_attrib_div) {
+        glGetVertexAttribiv(0, 0x88FE /* GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE */, &prev_va0_div);
+    }
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+
+    // 1. Allocate destination level 0 storage on dst_tex (zero CPU copy).
+    glBindTexture(GL_TEXTURE_2D, dst_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w, out_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    // 2. Upload source RGBA pixels into scratch texture (1x PCIe bandwidth).
+    glBindTexture(GL_TEXTURE_2D, tex_up_src_);
+    const bool need_align = (guest_unpack_align_ > 4 && (src_w & 1) != 0);
+    if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, src_w, src_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, src_rgba);
+    if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, guest_unpack_align_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    // 3. Render upscaled/sharpened texture into dst_tex via tex_up_fbo_.
+    glBindFramebuffer(GL_FRAMEBUFFER, tex_up_fbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
+    const bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    if (ok) {
+        glViewport(0, 0, out_w, out_h);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+        glUseProgram(tex_up_prog_);
+        if (tex_up_u_tex_ >= 0) glUniform1i(tex_up_u_tex_, 0);
+        if (tex_up_u_src_size_ >= 0) glUniform2f(tex_up_u_src_size_, static_cast<float>(src_w), static_cast<float>(src_h));
+        if (tex_up_u_inv_src_size_ >= 0) glUniform2f(tex_up_u_inv_src_size_, 1.0f / static_cast<float>(src_w), 1.0f / static_cast<float>(src_h));
+        if (tex_up_u_mode_ >= 0) glUniform1f(tex_up_u_mode_, static_cast<float>(mode));
+
+        glBindBuffer(GL_ARRAY_BUFFER, tex_up_vbo_);
+        glEnableVertexAttribArray(0);
+        if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+    // 4. Restore guest GL state cleanly.
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, static_cast<GLuint>(prev_va0_div));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_va0_buf));
+    glVertexAttribPointer(0, prev_va0_size, static_cast<GLenum>(prev_va0_type),
+                          static_cast<GLboolean>(prev_va0_norm), prev_va0_stride, prev_va0_ptr);
+    if (!prev_va0_enabled) glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_abuf));
+    if (fn_bind_vao && prev_vao != 0) fn_bind_vao(static_cast<GLuint>(prev_vao));
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+    glActiveTexture(static_cast<GLenum>(prev_act));
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+    if (prev_depth) glEnable(GL_DEPTH_TEST);
+    if (prev_blend) glEnable(GL_BLEND);
+    if (prev_cull) glEnable(GL_CULL_FACE);
+    if (prev_stencil) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+
+    // 5. Generate full sharp mip chain on GPU for POT textures.
+    if (ok) {
+        if (gen_mips) {
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+        ++tex_enhanced_count_;
+    }
+    return ok;
+}
+
 uint64_t GlesBridge::WrapDynamicProc(const char* name) {
     if (!name || !*name) return 0;
     std::lock_guard<std::mutex> lk(proc_mtx_);
@@ -3206,21 +3647,57 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         GLsizei img_sz = static_cast<GLsizei>(c.GetW(6));
         const void* data = CPtr<void>(c.GetX(7));
 
-        bool decode_cpu = IsAtcFormat(fmt) || fmt == kGlEtc1Rgb8Oes || IsPvrtcFormat(fmt);
-        if (IsDxtFormat(fmt)) {
+        const bool upscale_enabled = (cfg_.texture_upscale != TextureUpscaleMode::Off && target == GL_TEXTURE_2D);
+        uint32_t bound_tex = 0;
+        if (upscale_enabled || IsDxtFormat(fmt)) {
             GLint bound = 0;
             glGetIntegerv(target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_CUBE_MAP, &bound);
-            const uint32_t tex_id = static_cast<uint32_t>(bound);
+            bound_tex = static_cast<uint32_t>(bound);
+        }
+
+        if (upscale_enabled && bound_tex != 0) {
+            if (level > 0 && enhanced_mip_tex_.count(bound_tex) > 0) {
+                // Full mipmap chain already generated on GPU from the enhanced level-0 texture.
+                return;
+            }
+            if (level == 0) {
+                enhanced_mip_tex_.erase(bound_tex);
+                upscaled_2x_tex_.erase(bound_tex);
+            }
+        }
+
+        bool decode_cpu = IsAtcFormat(fmt) || fmt == kGlEtc1Rgb8Oes || IsPvrtcFormat(fmt);
+        if (IsDxtFormat(fmt)) {
             if (!host_supports_s3tc_ || (level == 0 && ((w & 3) != 0 || (h & 3) != 0)) ||
-                (level > 0 && cpu_decoded_dxt_tex_.count(tex_id) > 0)) {
+                (level > 0 && cpu_decoded_dxt_tex_.count(bound_tex) > 0) ||
+                (upscale_enabled && level == 0 && w >= 64 && h >= 64 && w <= 2048 && h <= 2048)) {
                 decode_cpu = true;
-                if (tex_id != 0) cpu_decoded_dxt_tex_.insert(tex_id);
-            } else if (level == 0 && tex_id != 0) {
-                cpu_decoded_dxt_tex_.erase(tex_id);
+                if (bound_tex != 0) cpu_decoded_dxt_tex_.insert(bound_tex);
+            } else if (level == 0 && bound_tex != 0) {
+                cpu_decoded_dxt_tex_.erase(bound_tex);
             }
         }
         if (decode_cpu) {
             if (DecodeCompressedToRgba(fmt, w, h, static_cast<const uint8_t*>(data), img_sz, decode_scratch_)) {
+                if (upscale_enabled && level == 0 && bound_tex != 0 &&
+                    w >= 64 && h >= 64 && w <= 2048 && h <= 2048 &&
+                    !LooksLikeNormalMapRgba(decode_scratch_.data(), w, h)) {
+                    const bool is_pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
+                    const bool want_2x =
+                        (cfg_.texture_upscale == TextureUpscaleMode::Crisp2x ||
+                         cfg_.texture_upscale == TextureUpscaleMode::Smooth2x) &&
+                        is_pot && w <= 1024 && h <= 1024;
+                    const int out_w = want_2x ? (w * 2) : w;
+                    const int out_h = want_2x ? (h * 2) : h;
+                    const int gpu_mode = !want_2x
+                                             ? 0
+                                             : (cfg_.texture_upscale == TextureUpscaleMode::Smooth2x ? 2 : 1);
+                    if (EnhanceTexture2DOnGpu(bound_tex, w, h, out_w, out_h, gpu_mode, decode_scratch_.data(), is_pot)) {
+                        if (is_pot) enhanced_mip_tex_.insert(bound_tex);
+                        if (want_2x) upscaled_2x_tex_.insert(bound_tex);
+                        return;
+                    }
+                }
                 const bool need_align = (guest_unpack_align_ > 4 && (w & 1) != 0);
                 if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glTexImage2D(target, level, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, decode_scratch_.data());
@@ -3240,6 +3717,12 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         GLenum fmt = c.GetW(6);
         GLsizei img_sz = static_cast<GLsizei>(c.GetW(7));
         const void* data = CPtr<void>(c.ReadStackU64(0));
+
+        if (cfg_.texture_upscale != TextureUpscaleMode::Off && target == GL_TEXTURE_2D && level > 0) {
+            GLint bound = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            if (enhanced_mip_tex_.count(static_cast<uint32_t>(bound)) > 0) return;
+        }
 
         bool decode_cpu = IsAtcFormat(fmt) || fmt == kGlEtc1Rgb8Oes || IsPvrtcFormat(fmt);
         if (IsDxtFormat(fmt)) {
@@ -3299,8 +3782,13 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glDeleteTextures", [this](CpuContext& c) {
         GLsizei n = static_cast<GLsizei>(c.GetW(0));
         const GLuint* ids = CPtr<GLuint>(c.GetX(1));
-        if (ids && n > 0 && !cpu_decoded_dxt_tex_.empty()) {
-            for (GLsizei i = 0; i < n; ++i) cpu_decoded_dxt_tex_.erase(ids[i]);
+        if (ids && n > 0) {
+            for (GLsizei i = 0; i < n; ++i) {
+                const GLuint id = ids[i];
+                if (!cpu_decoded_dxt_tex_.empty()) cpu_decoded_dxt_tex_.erase(id);
+                if (!enhanced_mip_tex_.empty()) enhanced_mip_tex_.erase(id);
+                if (!upscaled_2x_tex_.empty()) upscaled_2x_tex_.erase(id);
+            }
         }
         glDeleteTextures(n, ids);
     });
@@ -3502,8 +3990,18 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glStencilMaskSeparate", [](CpuContext& c) { glStencilMaskSeparate(c.GetW(0), c.GetW(1)); });
     fn("glStencilOp", [](CpuContext& c) { glStencilOp(c.GetW(0), c.GetW(1), c.GetW(2)); });
     fn("glStencilOpSeparate", [](CpuContext& c) { glStencilOpSeparate(c.GetW(0), c.GetW(1), c.GetW(2), c.GetW(3)); });
-    fn("glTexImage2D", [](CpuContext& c) {
-        glTexImage2D(c.GetW(0), static_cast<GLint>(c.GetW(1)), static_cast<GLint>(c.GetW(2)),
+    fn("glTexImage2D", [this](CpuContext& c) {
+        GLenum target = c.GetW(0);
+        GLint level = static_cast<GLint>(c.GetW(1));
+        if (target == GL_TEXTURE_2D && level == 0 && (!enhanced_mip_tex_.empty() || !upscaled_2x_tex_.empty())) {
+            GLint bound = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            if (bound != 0) {
+                enhanced_mip_tex_.erase(static_cast<uint32_t>(bound));
+                upscaled_2x_tex_.erase(static_cast<uint32_t>(bound));
+            }
+        }
+        glTexImage2D(target, level, static_cast<GLint>(c.GetW(2)),
                      static_cast<GLsizei>(c.GetW(3)), static_cast<GLsizei>(c.GetW(4)),
                      static_cast<GLint>(c.GetW(5)), c.GetW(6), c.GetW(7),
                      CPtr<void>(c.ReadStackU64(0)));

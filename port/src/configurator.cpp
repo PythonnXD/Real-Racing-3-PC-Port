@@ -250,6 +250,17 @@ constexpr ScalingFilterChoice kScaleFilterChoices[] = {
     {L"Nearest",  ScalingFilter::Nearest},
 };
 
+struct TextureUpscaleChoice {
+    const wchar_t* label;
+    TextureUpscaleMode mode;
+};
+constexpr TextureUpscaleChoice kTexUpscaleChoices[] = {
+    {L"Off",        TextureUpscaleMode::Off},
+    {L"Sharpen 1x", TextureUpscaleMode::Sharpen},
+    {L"2x Crisp",   TextureUpscaleMode::Crisp2x},
+    {L"2x Smooth",  TextureUpscaleMode::Smooth2x},
+};
+
 struct KeyActionRow {
     const wchar_t* label;
     std::string PcConfig::* primary;
@@ -336,6 +347,7 @@ enum class HitKind {
     MsaaSeg,
     AaModeSeg,
     DropScaleFilter,
+    DropTexUpscale,
     SliderSharpen,
     SliderGamma,
     SliderContrast,
@@ -3192,29 +3204,37 @@ public:
                 draw_txt(kContentX + 16, 498, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
                 DrawToggleSwitch(g, kContentX + kContentW - 60, 486, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
             } else {
-                // Sub-tab 1: Anti-aliasing & scaling (y=96..296)
-                DrawGroupedContainer(g, kContentX, 96, kContentW, 200, {146, 196, 246});
+                // Sub-tab 1: Anti-aliasing, scaling & textures (y=92..322, 5 rows x 46px)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 230, {138, 184, 230, 276});
 
                 const int msaa_seg = (cfg.msaa_samples >= 8) ? 3 : ((cfg.msaa_samples >= 4) ? 2 : ((cfg.msaa_samples >= 2) ? 1 : 0));
-                draw_txt(kContentX + 16, 96, 180, 50, L"MSAA", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSegmented(g, f_sub_semi, kContentX + 250, 105, kContentW - 266, 32,
+                draw_txt(kContentX + 16, 92, 180, 46, L"MSAA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 99, kContentW - 266, 32,
                               {L"Off", L"2x", L"4x", L"8x"},
                               msaa_seg, sp_msaa.val, HitKind::MsaaSeg);
 
-                draw_txt(kContentX + 16, 146, 180, 50, L"Post AA", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSegmented(g, f_sub_semi, kContentX + 250, 155, kContentW - 266, 32,
+                draw_txt(kContentX + 16, 138, 180, 46, L"Post AA", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 145, kContentW - 266, 32,
                               {L"Off", L"FXAA", L"SMAA"},
                               static_cast<int>(cfg.aa_mode), sp_aa_mode.val, HitKind::AaModeSeg);
 
-                draw_txt(kContentX + 16, 196, 220, 50, L"Scaling filter", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 184, 220, 46, L"Scaling filter", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     const int sf_idx = std::clamp(static_cast<int>(cfg.scaling_filter), 0,
                                                   static_cast<int>(std::size(kScaleFilterChoices)) - 1);
-                    DrawDropdownButton(g, f_body, kContentX + 356, 205, 156, 32,
+                    DrawDropdownButton(g, f_body, kContentX + 356, 191, 156, 32,
                                        kScaleFilterChoices[sf_idx].label, HitKind::DropScaleFilter);
                 }
 
-                draw_txt(kContentX + 16, 246, 220, 50, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 230, 220, 46, L"Texture upscale", pal.alt ? f_body_semi : f_body, br_card_txt);
+                {
+                    const int tu_idx = std::clamp(static_cast<int>(cfg.texture_upscale), 0,
+                                                  static_cast<int>(std::size(kTexUpscaleChoices)) - 1);
+                    DrawDropdownButton(g, f_body, kContentX + 356, 237, 156, 32,
+                                       kTexUpscaleChoices[tu_idx].label, HitKind::DropTexUpscale);
+                }
+
+                draw_txt(kContentX + 16, 276, 220, 46, L"Sharpening", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t shp_buf[16];
                     const int shp_pct = static_cast<int>(std::lround(cfg.sharpen * 100.0f));
@@ -3223,32 +3243,32 @@ public:
                     } else {
                         std::swprintf(shp_buf, std::size(shp_buf), L"%d%%", shp_pct);
                     }
-                    DrawSlider(g, f_mono, kContentX + 250, 247, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 277, kContentW - 266, 44,
                                cfg.sharpen, shp_buf, HitKind::SliderSharpen);
                 }
 
-                // Group 2: Color & tone (y=308..508)
-                DrawGroupedContainer(g, kContentX, 308, kContentW, 200, {358, 408, 458});
+                // Group 2: Color & tone (y=332..516, 4 rows x 46px)
+                DrawGroupedContainer(g, kContentX, 332, kContentW, 184, {378, 424, 470});
 
-                draw_txt(kContentX + 16, 308, 220, 50, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 332, 220, 46, L"Gamma", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t gam_buf[16];
                     std::swprintf(gam_buf, std::size(gam_buf), L"%.2f", cfg.gamma);
                     const float gam_norm = (cfg.gamma - 0.50f) / (1.80f - 0.50f);
-                    DrawSlider(g, f_mono, kContentX + 250, 309, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 333, kContentW - 266, 44,
                                gam_norm, gam_buf, HitKind::SliderGamma);
                 }
 
-                draw_txt(kContentX + 16, 358, 220, 50, L"Contrast", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 378, 220, 46, L"Contrast", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t con_buf[16];
                     std::swprintf(con_buf, std::size(con_buf), L"%.2f", cfg.contrast);
                     const float con_norm = (cfg.contrast - 0.50f) / (1.50f - 0.50f);
-                    DrawSlider(g, f_mono, kContentX + 250, 359, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 379, kContentW - 266, 44,
                                con_norm, con_buf, HitKind::SliderContrast);
                 }
 
-                draw_txt(kContentX + 16, 408, 220, 50, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 424, 220, 46, L"Vibrance", pal.alt ? f_body_semi : f_body, br_card_txt);
                 {
                     wchar_t vib_buf[16];
                     const int vib_pct = static_cast<int>(std::lround(cfg.vibrance * 100.0f));
@@ -3258,12 +3278,12 @@ public:
                         std::swprintf(vib_buf, std::size(vib_buf), L"%d%%", vib_pct);
                     }
                     const float vib_norm = (cfg.vibrance - (-0.50f)) / (1.00f - (-0.50f));
-                    DrawSlider(g, f_mono, kContentX + 250, 409, kContentW - 266, 48,
+                    DrawSlider(g, f_mono, kContentX + 250, 425, kContentW - 266, 44,
                                vib_norm, vib_buf, HitKind::SliderVibrance);
                 }
 
-                draw_txt(kContentX + 16, 458, 180, 50, L"Tonemap", pal.alt ? f_body_semi : f_body, br_card_txt);
-                DrawSegmented(g, f_sub_semi, kContentX + 250, 467, kContentW - 266, 32,
+                draw_txt(kContentX + 16, 470, 180, 46, L"Tonemap", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSegmented(g, f_sub_semi, kContentX + 250, 477, kContentW - 266, 32,
                               {L"Off", L"ACES", L"Filmic"},
                               static_cast<int>(cfg.tonemap), sp_tonemap.val, HitKind::TonemapModeSeg);
             }
@@ -3813,6 +3833,20 @@ public:
                 }
                 break;
             }
+            case HitKind::DropTexUpscale: {
+                std::vector<std::wstring> items;
+                for (const auto& t : kTexUpscaleChoices) items.emplace_back(t.label);
+                const int cur = std::clamp(static_cast<int>(cfg.texture_upscale), 0,
+                                           static_cast<int>(std::size(kTexUpscaleChoices)) - 1);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, cur, pal);
+                if (!IsWindow(hwnd)) break;
+                if (pick >= 0 && pick != cur) {
+                    cfg.texture_upscale = kTexUpscaleChoices[pick].mode;
+                    dirty = true;
+                    SetToast(L"Unsaved changes");
+                }
+                break;
+            }
             case HitKind::TonemapModeSeg: {
                 const int clamped = std::clamp(idx, 0, 2);
                 const auto next_tm = static_cast<TonemapMode>(clamped);
@@ -3831,6 +3865,7 @@ public:
                 cfg.aa_mode = def.aa_mode;
                 cfg.fxaa = def.fxaa;
                 cfg.scaling_filter = def.scaling_filter;
+                cfg.texture_upscale = def.texture_upscale;
                 cfg.sharpen = def.sharpen;
                 cfg.gamma = def.gamma;
                 cfg.contrast = def.contrast;

@@ -47,6 +47,8 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo fxaa=false
     echo # scaling_filter: bilinear ^| bicubic ^| lanczos ^| fsr ^| nearest
     echo scaling_filter=bilinear
+    echo # texture_upscale: off ^| sharpen ^| 2x_crisp ^| 2x_smooth
+    echo texture_upscale=off
     echo sharpen=0
     echo gamma=1.0
     echo contrast=1.0

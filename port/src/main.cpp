@@ -286,6 +286,8 @@ int main(int argc, char** argv) {
     bool cli_online = false;
     bool cli_has_quality = false;
     QualityPreset cli_quality = QualityPreset::Ultra;
+    bool cli_has_tex_upscale = false;
+    TextureUpscaleMode cli_tex_upscale = TextureUpscaleMode::Off;
     bool cli_config_ui = false;
     bool cli_play = false;
     bool cli_check_update = false;
@@ -395,6 +397,9 @@ int main(int argc, char** argv) {
             cli_height = std::atoi(argv[++i]);
         } else if (arg == "--render-scale" && i + 1 < argc) {
             cli_render_scale = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--texture-upscale" && i + 1 < argc) {
+            cli_has_tex_upscale = true;
+            cli_tex_upscale = ParseTextureUpscaleMode(argv[++i], TextureUpscaleMode::Off);
         } else if (arg == "--resize-at" && i + 3 < argc) {
             resize_frame = std::atoi(argv[++i]);
             resize_w = std::atoi(argv[++i]);
@@ -486,6 +491,7 @@ int main(int argc, char** argv) {
     if (cli_has_verbose) cfg.verbose_logs = cli_verbose;
     if (cli_has_online) cfg.online_mode = cli_online;
     if (cli_has_quality) cfg.quality_preset = cli_quality;
+    if (cli_has_tex_upscale) cfg.texture_upscale = cli_tex_upscale;
     if (cli_render_scale > 0.0f) cfg.render_scale = std::clamp(cli_render_scale, 0.5f, 2.0f);
     if (cli_has_mode) cfg.window_mode = cli_mode;
     if (cli_width >= 0) cfg.width = cli_width;

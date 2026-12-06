@@ -1133,6 +1133,136 @@ void test_atc_fast_decoder_and_shader_cache() {
                 static_cast<unsigned long long>(cache_bytes));
 }
 
+void test_gpu_texture_upscale_modes() {
+    // 1. Config INI round-trip for all 4 texture_upscale modes.
+    auto tmp_ini = std::filesystem::temp_directory_path() / "rr3_test_tex_upscale.ini";
+    std::error_code ec;
+    for (TextureUpscaleMode m : {TextureUpscaleMode::Off, TextureUpscaleMode::Sharpen,
+                                 TextureUpscaleMode::Crisp2x, TextureUpscaleMode::Smooth2x}) {
+        PcConfig out_cfg{};
+        out_cfg.texture_upscale = m;
+        CHECK(SaveConfig(tmp_ini, out_cfg));
+        PcConfig in_cfg = LoadConfig(tmp_ini);
+        CHECK(in_cfg.texture_upscale == m);
+        CHECK(ParseTextureUpscaleMode(TextureUpscaleModeToString(m)) == m);
+    }
+    std::filesystem::remove(tmp_ini, ec);
+
+    // 2. Normal-map heuristic classification (true for tangent normals, false for color/sky/asphalt).
+    auto make_solid = [](uint8_t r, uint8_t g, uint8_t b) {
+        std::vector<uint8_t> buf(64 * 64 * 4);
+        for (size_t i = 0; i < buf.size(); i += 4) {
+            buf[i + 0] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255;
+        }
+        return buf;
+    };
+    auto norm_img = make_solid(128, 128, 255);
+    CHECK(GlesBridge::LooksLikeNormalMapRgba(norm_img.data(), 64, 64));
+    auto sky_img = make_solid(80, 140, 220);
+    CHECK(!GlesBridge::LooksLikeNormalMapRgba(sky_img.data(), 64, 64));
+    auto livery_img = make_solid(20, 60, 200);
+    CHECK(!GlesBridge::LooksLikeNormalMapRgba(livery_img.data(), 64, 64));
+    auto asphalt_img = make_solid(122, 124, 126);
+    CHECK(!GlesBridge::LooksLikeNormalMapRgba(asphalt_img.data(), 64, 64));
+
+    // 3. Live ANGLE GPU texture enhancement across Sharpen, 2x Crisp, and 2x Smooth.
+    // Build a 64x64 ATC RGB diagonal red/white stripe texture and a 64x64 ATC RGB normal map.
+    auto make_atc_block = [](uint16_t c0, uint16_t c1, uint32_t idx, uint8_t out[8]) {
+        out[0] = static_cast<uint8_t>(c0 & 0xFFu);
+        out[1] = static_cast<uint8_t>((c0 >> 8) & 0x7Fu); // mode 0
+        out[2] = static_cast<uint8_t>(c1 & 0xFFu);
+        out[3] = static_cast<uint8_t>(c1 >> 8);
+        out[4] = static_cast<uint8_t>(idx & 0xFFu);
+        out[5] = static_cast<uint8_t>((idx >> 8) & 0xFFu);
+        out[6] = static_cast<uint8_t>((idx >> 16) & 0xFFu);
+        out[7] = static_cast<uint8_t>((idx >> 24) & 0xFFu);
+    };
+    std::vector<uint8_t> atc_color(16 * 16 * 8, 0);
+    std::vector<uint8_t> atc_norm(16 * 16 * 8, 0);
+    std::vector<uint8_t> atc_mip1(8 * 8 * 8, 0);
+    for (int by = 0; by < 16; ++by) {
+        for (int bx = 0; bx < 16; ++bx) {
+            uint8_t* dst_c = atc_color.data() + (by * 16 + bx) * 8;
+            // Diagonal red (0x7C00 in RGB555) vs white (0xFFFF in RGB565)
+            const uint32_t idx = (bx == by) ? 0xE4E4E4E4u : ((bx > by) ? 0xFFFFFFFFu : 0x00000000u);
+            make_atc_block(0x7C00u, 0xFFFFu, idx, dst_c);
+            uint8_t* dst_n = atc_norm.data() + (by * 16 + bx) * 8;
+            // Tangent-space flat normal RGB555/565: R=16(128), G=16(128), B=31(255)
+            const uint16_t n555 = (16u << 10) | (16u << 5) | 31u;
+            const uint16_t n565 = (16u << 11) | (32u << 5) | 31u;
+            make_atc_block(n555, n565, 0x00000000u, dst_n);
+        }
+    }
+
+    SDL_SetMainReady();
+    CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+    SDL_Window* win = SDL_CreateWindow("RR3 TexUp Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                       128, 128, SDL_WINDOW_HIDDEN);
+    CHECK(win != nullptr);
+    SDL_SysWMinfo wm{};
+    SDL_VERSION(&wm.version);
+    CHECK(SDL_GetWindowWMInfo(win, &wm));
+
+    for (TextureUpscaleMode mode : {TextureUpscaleMode::Sharpen, TextureUpscaleMode::Crisp2x, TextureUpscaleMode::Smooth2x}) {
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        PcConfig cfg{};
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.render_scale = 1.0f;
+        cfg.vsync = false;
+        cfg.texture_upscale = mode;
+        CHECK(gles.Init(wm.info.win.window, 128, 128, cfg));
+        gles.RegisterSymbols(loader);
+
+        const uint64_t fn_gen_tex = loader.FindHostSymbol("glGenTextures");
+        const uint64_t fn_bind_tex = loader.FindHostSymbol("glBindTexture");
+        const uint64_t fn_comp_tex = loader.FindHostSymbol("glCompressedTexImage2D");
+        const uint64_t fn_del_tex = loader.FindHostSymbol("glDeleteTextures");
+        const uint64_t fn_get_err = loader.FindHostSymbol("glGetError");
+        const uint64_t fn_viewport = loader.FindHostSymbol("glViewport");
+        const uint64_t fn_get_iv = loader.FindHostSymbol("glGetIntegerv");
+        CHECK(fn_gen_tex && fn_bind_tex && fn_comp_tex && fn_del_tex && fn_get_err && fn_viewport && fn_get_iv);
+
+        cpu.CallGuest(fn_viewport, {7, 9, 111, 97});
+
+        uint32_t tids[2]{};
+        cpu.CallGuest(fn_gen_tex, {2ULL, reinterpret_cast<uint64_t>(tids)});
+        CHECK(tids[0] != 0 && tids[1] != 0);
+
+        // Color texture level 0 + level 1 (must be enhanced once, level 1 skipped cleanly)
+        cpu.CallGuest(fn_bind_tex, {0x0DE1ULL, tids[0]});
+        cpu.CallGuest(fn_comp_tex, {0x0DE1ULL, 0, 0x8C92ULL, 64, 64, 0,
+                                    static_cast<uint64_t>(atc_color.size()),
+                                    reinterpret_cast<uint64_t>(atc_color.data())});
+        cpu.CallGuest(fn_comp_tex, {0x0DE1ULL, 1, 0x8C92ULL, 32, 32, 0,
+                                    static_cast<uint64_t>(atc_mip1.size()),
+                                    reinterpret_cast<uint64_t>(atc_mip1.data())});
+        CHECK(gles.EnhancedTextureCount() == 1);
+
+        // Normal map level 0 (must be skipped by normal-map detector)
+        cpu.CallGuest(fn_bind_tex, {0x0DE1ULL, tids[1]});
+        cpu.CallGuest(fn_comp_tex, {0x0DE1ULL, 0, 0x8C92ULL, 64, 64, 0,
+                                    static_cast<uint64_t>(atc_norm.size()),
+                                    reinterpret_cast<uint64_t>(atc_norm.data())});
+        CHECK(gles.EnhancedTextureCount() == 1);
+
+        // Guest viewport and GL error state must remain untouched.
+        int32_t vp[4]{};
+        cpu.CallGuest(fn_get_iv, {0x0BA2ULL /* GL_VIEWPORT */, reinterpret_cast<uint64_t>(vp)});
+        CHECK(vp[0] == 7 && vp[1] == 9 && vp[2] == 111 && vp[3] == 97);
+        CHECK(cpu.CallGuest(fn_get_err, {}) == 0);
+
+        cpu.CallGuest(fn_del_tex, {2ULL, reinterpret_cast<uint64_t>(tids)});
+        gles.Shutdown();
+    }
+
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    std::printf("  [PASS] test_gpu_texture_upscale_modes (Sharpen/2xCrisp/2xSmooth + normal-map skip + state preserve)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1145,6 +1275,7 @@ int main() {
     test_post_process_fxaa_and_cas();
     test_batch3_gles_jni_and_text_regressions();
     test_atc_fast_decoder_and_shader_cache();
+    test_gpu_texture_upscale_modes();
     std::printf("test_gles_jni ALL PASSED\n");
     return 0;
 }

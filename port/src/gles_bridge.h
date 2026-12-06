@@ -86,12 +86,16 @@ public:
                                               const uint8_t* src, int image_size,
                                               std::vector<uint8_t>& out_rgba);
 
+    // Heuristic detector for tangent-space normal maps (skipped by color sharpening/upscaling).
+    static bool LooksLikeNormalMapRgba(const uint8_t* rgba, int width, int height);
+
     // Optional override for glGetString(GL_RENDERER) if needed for preset matching.
     void SetRendererOverride(const std::string& override_str) { renderer_override_ = override_str; }
 
     // Diagnostics counters.
     uint64_t DrawCallCount() const { return draw_calls_; }
     uint64_t SwapCount() const { return swap_count_; }
+    uint64_t EnhancedTextureCount() const { return tex_enhanced_count_; }
     void ResetFrameCounters() { draw_calls_ = 0; }
 
 private:
@@ -105,6 +109,10 @@ private:
     void BlitScaleFboToBackbuffer();
     void DestroyOverlay();
     void DrawOverlayToBackbuffer();
+    bool EnsureTexUpscaleResources();
+    void DestroyTexUpscaleResources();
+    bool EnhanceTexture2DOnGpu(uint32_t dst_tex, int src_w, int src_h, int out_w, int out_h,
+                               int mode, const uint8_t* src_rgba, bool gen_mips);
 
     CpuRuntime& cpu_;
     HWND hwnd_ = nullptr;
@@ -189,8 +197,20 @@ private:
     DepotGpuFormat target_gpu_format_ = DepotGpuFormat::Atc;
     bool host_supports_s3tc_ = false;
     std::unordered_set<uint32_t> cpu_decoded_dxt_tex_;
+    std::unordered_set<uint32_t> enhanced_mip_tex_;
+    std::unordered_set<uint32_t> upscaled_2x_tex_;
     std::vector<uint8_t> decode_scratch_;
     int guest_unpack_align_ = 4;
+    uint32_t tex_up_fbo_ = 0;
+    uint32_t tex_up_src_ = 0;
+    uint32_t tex_up_vbo_ = 0;
+    uint32_t tex_up_prog_ = 0;
+    int tex_up_u_tex_ = -1;
+    int tex_up_u_src_size_ = -1;
+    int tex_up_u_inv_src_size_ = -1;
+    int tex_up_u_mode_ = -1;
+    bool tex_up_init_failed_ = false;
+    uint64_t tex_enhanced_count_ = 0;
     float max_anisotropy_ = 1.0f;
     float applied_anisotropy_ = 1.0f;
 

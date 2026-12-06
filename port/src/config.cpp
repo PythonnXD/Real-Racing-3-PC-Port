@@ -351,6 +351,35 @@ const char* AntiAliasingModeToDisplayName(AntiAliasingMode mode) {
     return "Off";
 }
 
+TextureUpscaleMode ParseTextureUpscaleMode(const std::string& val, TextureUpscaleMode fallback) {
+    std::string low = ToLower(Trim(val));
+    if (low == "off" || low == "none" || low == "0" || low == "false") return TextureUpscaleMode::Off;
+    if (low == "sharpen" || low == "sharpen1x" || low == "sharpen_1x" || low == "1x") return TextureUpscaleMode::Sharpen;
+    if (low == "2x_crisp" || low == "2x-crisp" || low == "crisp" || low == "bicubic" || low == "2x") return TextureUpscaleMode::Crisp2x;
+    if (low == "2x_smooth" || low == "2x-smooth" || low == "smooth" || low == "edge" || low == "easu") return TextureUpscaleMode::Smooth2x;
+    return fallback;
+}
+
+const char* TextureUpscaleModeToString(TextureUpscaleMode mode) {
+    switch (mode) {
+        case TextureUpscaleMode::Off:      return "off";
+        case TextureUpscaleMode::Sharpen:  return "sharpen";
+        case TextureUpscaleMode::Crisp2x:  return "2x_crisp";
+        case TextureUpscaleMode::Smooth2x: return "2x_smooth";
+    }
+    return "off";
+}
+
+const char* TextureUpscaleModeToDisplayName(TextureUpscaleMode mode) {
+    switch (mode) {
+        case TextureUpscaleMode::Off:      return "Off";
+        case TextureUpscaleMode::Sharpen:  return "Sharpen 1x";
+        case TextureUpscaleMode::Crisp2x:  return "2x Crisp";
+        case TextureUpscaleMode::Smooth2x: return "2x Smooth";
+    }
+    return "Off";
+}
+
 WindowGeometry ComputeSafeWindowGeometry(WindowMode mode,
                                          int req_w, int req_h,
                                          int display_x, int display_y, int display_w, int display_h,
@@ -492,6 +521,8 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
                 explicit_aa_mode = true;
             } else if (key == "scaling_filter") {
                 cfg.scaling_filter = ParseScalingFilter(val, cfg.scaling_filter);
+            } else if (key == "texture_upscale") {
+                cfg.texture_upscale = ParseTextureUpscaleMode(val, cfg.texture_upscale);
             } else if (key == "sharpen") {
                 cfg.sharpen = std::clamp(std::stof(val), 0.0f, 1.0f);
             } else if (key == "gamma") {
@@ -625,6 +656,8 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
         << "fxaa=" << ((eff_aa == AntiAliasingMode::Fxaa) ? "true" : "false") << "\n"
         << "# scaling_filter: bilinear | bicubic | lanczos | fsr | nearest\n"
         << "scaling_filter=" << ScalingFilterToString(cfg.scaling_filter) << "\n"
+        << "# texture_upscale: off | sharpen | 2x_crisp | 2x_smooth\n"
+        << "texture_upscale=" << TextureUpscaleModeToString(cfg.texture_upscale) << "\n"
         << "sharpen=" << cfg.sharpen << "\n"
         << "gamma=" << cfg.gamma << "\n"
         << "contrast=" << cfg.contrast << "\n"
