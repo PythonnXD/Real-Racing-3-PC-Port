@@ -81,7 +81,8 @@ No. All tracks, cars, audio, UI assets, and game binaries belong to EA and Firem
 The `com.ea.games.r3_row` folder only has assets inside `.depot`. The compiled engine libraries (`libRealRacing3.so`, `libc++_shared.so`, and `libfmodex.so`) live inside the APK, so the launcher extracts them once to run the game.
 
 ### What version does it work with right now?
-Tested perfectly on (Vanilla) Real Racing 3 v14.0.1 (`arm64-v8a`), Project Resurrection (`Online currently doesn't work`) .
+Tested perfectly on (Vanilla) Real Racing 3 v14.0.1 (`arm64-v8a`), Project Resurrection (`Online currently doesn't work`), v7.6.0, v3.6.0.
+Few versions of RR3 should work but they are not tested so i'm not sure, report it in issues if you encounter any problem with the version you try to launch.
 
 ### Can it work with other versions of Real Racing 3?
 Untested. Other `arm64-v8a` builds may boot, though some PC patches are locked to the tested binary so unknown builds don't break. 32-bit `armeabi-v7a` APKs won't work.
