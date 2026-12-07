@@ -7,6 +7,7 @@
 #include "vfs.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -29,6 +30,14 @@ public:
 
     // Optional live query for ControllerManager.isControllerConnected() (false when no gamepad/kb-drive active).
     void SetControllerConnectedQuery(std::function<bool()> cb) { is_controller_connected_ = std::move(cb); }
+
+    // Optional host callbacks for in-window MoviePlayer video playback.
+    using MoviePlayFn = std::function<bool(const std::filesystem::path& host_path, std::function<void()> on_complete)>;
+    void SetMoviePlayerCallbacks(MoviePlayFn on_play, std::function<void()> on_stop, std::function<void(bool)> on_pause) {
+        movie_play_cb_ = std::move(on_play);
+        movie_stop_cb_ = std::move(on_stop);
+        movie_pause_cb_ = std::move(on_pause);
+    }
 
     // Queue a callback to run on the main/GL thread between frames.
     void PostGlCallback(std::function<void()> cb);
@@ -75,4 +84,7 @@ private:
     std::mutex cb_mtx_;
     std::vector<std::function<void()>> gl_callbacks_;
     std::function<bool()> is_controller_connected_;
+    MoviePlayFn movie_play_cb_;
+    std::function<void()> movie_stop_cb_;
+    std::function<void(bool)> movie_pause_cb_;
 };

@@ -1270,6 +1270,7 @@ void GlesBridge::Shutdown() {
         shader_cache_attached_ = false;
     }
     if (display_) {
+        DestroyVideoResources();
         DestroyTexUpscaleResources();
         DestroyOverlay();
         DestroyScaleFbo();
@@ -2879,6 +2880,185 @@ uint32_t GlesBridge::UploadRgbaTexture(const void* pixels, int img_w, int img_h,
     glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
     return tex;
+}
+
+void GlesBridge::DestroyVideoResources() {
+    if (video_tex_) { glDeleteTextures(1, &video_tex_); video_tex_ = 0; }
+    if (video_prog_) { glDeleteProgram(video_prog_); video_prog_ = 0; }
+    if (video_vbo_) { glDeleteBuffers(1, &video_vbo_); video_vbo_ = 0; }
+    video_u_tex_ = -1;
+    video_tex_w_ = 0;
+    video_tex_h_ = 0;
+}
+
+void GlesBridge::PresentBgraFrame(const uint8_t* bgra, int width, int height) {
+    if (!display_ || !surface_ || !context_ || !bgra || width <= 0 || height <= 0) return;
+
+    if (!video_prog_) {
+        static const char* kVs =
+            "attribute vec2 aPos;\n"
+            "varying vec2 vUv;\n"
+            "void main() {\n"
+            "    vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);\n"
+            "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+            "}\n";
+        static const char* kFs =
+            "precision mediump float;\n"
+            "varying vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() {\n"
+            "    vec4 c = texture2D(uTex, vUv);\n"
+            "    gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
+            "}\n";
+        auto comp = [](GLenum t, const char* s) -> GLuint {
+            GLuint sh = glCreateShader(t);
+            glShaderSource(sh, 1, &s, nullptr);
+            glCompileShader(sh);
+            GLint ok = 0;
+            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (!ok) { glDeleteShader(sh); return 0; }
+            return sh;
+        };
+        GLuint vs = comp(GL_VERTEX_SHADER, kVs);
+        GLuint fs = comp(GL_FRAGMENT_SHADER, kFs);
+        if (vs && fs) {
+            GLuint prog = glCreateProgram();
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glBindAttribLocation(prog, 0, "aPos");
+            glLinkProgram(prog);
+            GLint ok = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            if (ok) {
+                video_prog_ = prog;
+                video_u_tex_ = glGetUniformLocation(prog, "uTex");
+            } else {
+                glDeleteProgram(prog);
+            }
+        }
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        if (!video_prog_) return;
+    }
+    if (!video_tex_) glGenTextures(1, &video_tex_);
+    if (!video_vbo_) {
+        GLint prev_ab = 0;
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
+        static const float kQuad[8] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
+        glGenBuffers(1, &video_vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER, video_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_ab));
+    }
+
+    static auto fn_bind_vao = reinterpret_cast<PFNGLBINDVERTEXARRAYOESPROC>(eglGetProcAddress("glBindVertexArrayOES"));
+    static auto fn_attrib_div = reinterpret_cast<void(GL_APIENTRY*)(GLuint, GLuint)>(
+        eglGetProcAddress("glVertexAttribDivisorANGLE"));
+    GLint prev_vao = 0;
+    if (fn_bind_vao) {
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prev_vao);
+        if (prev_vao != 0) fn_bind_vao(0);
+    }
+
+    GLint prev_fbo = 0, prev_prog = 0, prev_tex0 = 0, prev_act = 0, prev_abuf = 0;
+    GLint prev_vp[4] = {};
+    GLfloat prev_cc[4] = {};
+    GLint prev_va0_en = 0, prev_va0_sz = 4, prev_va0_ty = GL_FLOAT;
+    GLint prev_va0_norm = 0, prev_va0_st = 0, prev_va0_buf = 0, prev_va0_div = 0;
+    void* prev_va0_ptr = nullptr;
+    GLboolean prev_sc = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_dp = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prev_bl = glIsEnabled(GL_BLEND);
+    GLboolean prev_cu = glIsEnabled(GL_CULL_FACE);
+    GLboolean prev_st = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean prev_cm[4] = {1, 1, 1, 1};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_act);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_abuf);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_cc);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cm);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_va0_en);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &prev_va0_sz);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &prev_va0_ty);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &prev_va0_norm);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_va0_st);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_va0_buf);
+    glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_va0_ptr);
+    if (fn_attrib_div) glGetVertexAttribiv(0, 0x88FE, &prev_va0_div);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+    glBindTexture(GL_TEXTURE_2D, video_tex_);
+    const bool need_align = (guest_unpack_align_ > 4 && (width & 1) != 0);
+    if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (video_tex_w_ != width || video_tex_h_ != height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, bgra);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        video_tex_w_ = width;
+        video_tex_h_ = height;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bgra);
+    }
+    if (need_align) glPixelStorei(GL_UNPACK_ALIGNMENT, guest_unpack_align_);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, window_w_, window_h_);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Aspect-preserving letterbox rect
+    const double win_aspect = (window_h_ > 0) ? (static_cast<double>(window_w_) / window_h_) : 1.0;
+    const double vid_aspect = static_cast<double>(width) / height;
+    int vx = 0, vy = 0, vw = window_w_, vh = window_h_;
+    if (win_aspect > vid_aspect) {
+        vw = std::max(1, static_cast<int>(std::lround(window_h_ * vid_aspect)));
+        vx = (window_w_ - vw) / 2;
+    } else {
+        vh = std::max(1, static_cast<int>(std::lround(window_w_ / vid_aspect)));
+        vy = (window_h_ - vh) / 2;
+    }
+    glViewport(vx, vy, vw, vh);
+    glUseProgram(video_prog_);
+    if (video_u_tex_ >= 0) glUniform1i(video_u_tex_, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, video_vbo_);
+    glEnableVertexAttribArray(0);
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    eglSwapBuffers(static_cast<EGLDisplay>(display_), static_cast<EGLSurface>(surface_));
+
+    // Restore full guest GL state
+    if (fn_attrib_div && prev_va0_div != 0) fn_attrib_div(0, static_cast<GLuint>(prev_va0_div));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_va0_buf));
+    glVertexAttribPointer(0, prev_va0_sz, static_cast<GLenum>(prev_va0_ty),
+                          static_cast<GLboolean>(prev_va0_norm), prev_va0_st, prev_va0_ptr);
+    if (!prev_va0_en) glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_abuf));
+    if (fn_bind_vao && prev_vao != 0) fn_bind_vao(static_cast<GLuint>(prev_vao));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+    glActiveTexture(static_cast<GLenum>(prev_act));
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    glClearColor(prev_cc[0], prev_cc[1], prev_cc[2], prev_cc[3]);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glColorMask(prev_cm[0], prev_cm[1], prev_cm[2], prev_cm[3]);
+    if (prev_sc) glEnable(GL_SCISSOR_TEST);
+    if (prev_dp) glEnable(GL_DEPTH_TEST);
+    if (prev_bl) glEnable(GL_BLEND);
+    if (prev_cu) glEnable(GL_CULL_FACE);
+    if (prev_st) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
 }
 
 void GlesBridge::DestroyTexUpscaleResources() {

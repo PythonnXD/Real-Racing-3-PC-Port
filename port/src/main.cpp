@@ -11,6 +11,7 @@
 #include "java_firemint.h"
 #include "java_offline_stubs.h"
 #include "jni_env.h"
+#include "movie_player.h"
 #include "rr3_patches.h"
 #include "updater.h"
 #include "vfs.h"
@@ -1028,8 +1029,31 @@ int main(int argc, char** argv) {
         const uint32_t ret_insn = cpu.IsArm32() ? (is_thumb ? 0xBF004770u : 0xE12FFF1Eu) : 0xD65F03C0u;
         race_hud_hooks.push_back({addr, *reinterpret_cast<const uint32_t*>(addr), ret_insn});
     };
-    add_ret_hook(patches.fn_game_draw_hud);
-    add_ret_hook(patches.fn_hud_layout_render);
+    bool hide_race_hud = false;
+    std::atomic<uint64_t> race_hud_hits{0};
+    std::atomic<uint64_t> race_draw_hud_hits{0};
+    // Probe HudLayout::Render (and CGlobal::game_DrawHUD) at function entry so Discord Rich Presence
+    // detects active racing across all camera angles and even while F9 hides the HUD, without ever
+    // false-triggering on the Main Menu's 3D Brands Hatch background.
+    const bool hud_layout_probed = patches.fn_hud_layout_render &&
+        cpu.InstallFunctionEntryProbe(patches.fn_hud_layout_render, "probe:HudLayout::Render",
+            [&](CpuContext&) -> bool {
+                race_hud_hits.fetch_add(1, std::memory_order_relaxed);
+                return !hide_race_hud;
+            });
+    const bool game_draw_hud_probed = patches.fn_game_draw_hud &&
+        cpu.InstallFunctionEntryProbe(patches.fn_game_draw_hud, "probe:CGlobal::game_DrawHUD",
+            [&](CpuContext&) -> bool {
+                race_draw_hud_hits.fetch_add(1, std::memory_order_relaxed);
+                if (hide_race_hud) {
+                    // When F9 skips game_DrawHUD, HudLayout::Render is not reached; count it here.
+                    race_hud_hits.fetch_add(1, std::memory_order_relaxed);
+                }
+                return !hide_race_hud;
+            });
+    const bool hud_probe_installed = hud_layout_probed || game_draw_hud_probed;
+    if (!game_draw_hud_probed) add_ret_hook(patches.fn_game_draw_hud);
+    if (!hud_layout_probed) add_ret_hook(patches.fn_hud_layout_render);
     add_ret_hook(patches.fn_hud_setup_opponents);
     if (patches.fn_in_game_show_ui && patches.fn_in_game_hide_ui) {
         const bool show_thumb = cpu.IsArm32() && ((patches.fn_in_game_show_ui & 1ULL) != 0);
@@ -1064,7 +1088,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    bool hide_race_hud = false;
     auto apply_race_hud_visibility = [&]() {
         for (const auto& s : race_hud_hooks) {
             *reinterpret_cast<uint32_t*>(s.addr) = hide_race_hud ? s.hidden_insn : s.orig_insn;
@@ -1157,8 +1180,10 @@ int main(int argc, char** argv) {
     DiscordRpcClient discord_rpc;
     Rr3PresenceState rpc_state = Rr3PresenceState::Menus;
     std::string rpc_track;
+    uint64_t prev_race_hud_hits = 0;
     uint64_t prev_race_cam_hits = bionic.RaceCamHitCount();
     uint64_t prev_menu_usleep_hits = bionic.MenuUsleepHitCount();
+    int race_idle_ticks = 0;
     bool last_frame_was_menu = true;
     if (cfg.discord_rpc) {
         discord_rpc.Start(cfg.discord_app_id, BuildRr3DiscordActivity(rpc_state, ""));
@@ -1310,7 +1335,80 @@ int main(int argc, char** argv) {
         SDL_SetRelativeMouseMode(input.IsMouseSteeringActive() ? SDL_TRUE : SDL_FALSE);
     };
 
+    MoviePlayerWin movie_player;
+    std::function<void()> movie_on_complete;
+    auto finish_movie = [&](bool fire_completion) {
+        movie_player.Close();
+        audio.SetHostPaused(false);
+        auto cb = std::move(movie_on_complete);
+        movie_on_complete = nullptr;
+        if (fire_completion && cb) cb();
+    };
+    firemint.SetMoviePlayerCallbacks(
+        [&](const std::filesystem::path& host_path, std::function<void()> on_done) -> bool {
+            if (movie_player.IsPlaying()) return false;
+            if (!movie_player.Open(host_path, true)) return false;
+            audio.SetHostPaused(true);
+            movie_on_complete = std::move(on_done);
+            mouse_down = false;
+            input.CancelWheelScroll(synth_touches);
+            dispatch_synth_touches(synth_touches);
+            input.ResetAllInputs();
+            sync_mouse_steer_cursor();
+            return true;
+        },
+        [&]() { finish_movie(false); },
+        [&](bool p) { movie_player.SetPaused(p); });
+
     while (running && !firemint.ShouldExit()) {
+        if (movie_player.IsPlaying()) {
+            SDL_Event me;
+            while (SDL_PollEvent(&me)) {
+                if (me.type == SDL_QUIT) {
+                    running = false;
+                    finish_movie(false);
+                    break;
+                } else if (me.type == SDL_WINDOWEVENT &&
+                           (me.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                            me.window.event == SDL_WINDOWEVENT_RESIZED)) {
+                    int nw = 0, nh = 0;
+                    SDL_GetWindowSizeInPixels(win, &nw, &nh);
+                    if (nw > 0 && nh > 0 && (nw != cur_w || nh != cur_h) && !need_post_boot_promote) {
+                        do_resize(nw, nh, "Window resized");
+                    }
+                } else if (me.type == SDL_MOUSEBUTTONUP && me.button.button == SDL_BUTTON_LEFT) {
+                    mouse_down = false;
+                } else if (movie_player.ElapsedSeconds() >= 0.35) {
+                    if (me.type == SDL_KEYDOWN && !me.key.repeat &&
+                        (me.key.keysym.sym == SDLK_ESCAPE ||
+                         me.key.keysym.sym == SDLK_SPACE ||
+                         me.key.keysym.sym == SDLK_RETURN)) {
+                        finish_movie(true);
+                        break;
+                    } else if (me.type == SDL_MOUSEBUTTONDOWN && me.button.button == SDL_BUTTON_LEFT) {
+                        finish_movie(true);
+                        break;
+                    } else if (me.type == SDL_CONTROLLERBUTTONDOWN &&
+                               (me.cbutton.button == SDL_CONTROLLER_BUTTON_A ||
+                                me.cbutton.button == SDL_CONTROLLER_BUTTON_B ||
+                                me.cbutton.button == SDL_CONTROLLER_BUTTON_START)) {
+                        finish_movie(true);
+                        break;
+                    }
+                }
+            }
+            if (movie_player.IsPlaying()) {
+                if (!movie_player.Update()) {
+                    finish_movie(true);
+                } else if (movie_player.FrameBgra()) {
+                    gles.PresentBgraFrame(movie_player.FrameBgra(), movie_player.Width(), movie_player.Height());
+                }
+                SDL_Delay(4);
+            }
+            last_frame_t = std::chrono::steady_clock::now();
+            continue;
+        }
+
         auto frame_start = std::chrono::steady_clock::now();
         double dt_sec = std::chrono::duration<double>(frame_start - last_frame_t).count();
         double elapsed_total = std::chrono::duration<double>(frame_start - run_start).count();
@@ -1412,7 +1510,8 @@ int main(int argc, char** argv) {
                 show_input_telemetry = !show_input_telemetry;
                 if (!show_input_telemetry) gles.SetInputTelemetry(false, 0.0f, 0.0f, 0.0f);
                 show_overlay_toast(show_input_telemetry ? "Input telemetry on" : "Input telemetry off", 1.8);
-            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 && !race_hud_hooks.empty()) {
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F9 &&
+                       (!race_hud_hooks.empty() || hud_probe_installed)) {
                 hide_race_hud = !hide_race_hud;
                 apply_race_hud_visibility();
                 show_overlay_toast(hide_race_hud ? "Race HUD hidden" : "Race HUD shown", 1.8);
@@ -1951,14 +2050,24 @@ int main(int argc, char** argv) {
                           input.IsMouseSteeringActive() ? " | MouseSteer:ON (M/MidClick)" : "");
             SDL_SetWindowTitle(win, title);
             if (cfg.discord_rpc) {
-                const uint64_t cur_race_hits = bionic.RaceCamHitCount();
+                const uint64_t cur_hud_hits = race_hud_hits.load(std::memory_order_relaxed);
+                const uint64_t cur_draw_hud_hits = race_draw_hud_hits.load(std::memory_order_relaxed);
+                const uint64_t cur_cam_hits = bionic.RaceCamHitCount();
                 const uint64_t cur_menu_hits = bionic.MenuUsleepHitCount();
+                const bool hud_active = (cur_hud_hits != prev_race_hud_hits);
+                const bool cam_active = (cur_cam_hits != prev_race_cam_hits);
                 const bool menu_active = (cur_menu_hits != prev_menu_usleep_hits);
                 const std::string scene = vfs.LastTrackScene();
-                const bool race_active =
-                    (cur_race_hits != prev_race_cam_hits) ||
-                    (patches.race_fov_tanf_lo == 0 && scene == "race" && !menu_active);
-                prev_race_cam_hits = cur_race_hits;
+                const bool race_active = hud_probe_installed
+                    ? (hud_layout_probed ? hud_active : (cur_draw_hud_hits != prev_race_hud_hits))
+                    : cam_active;
+                if (race_active) {
+                    race_idle_ticks = 0;
+                } else if (rpc_state == Rr3PresenceState::Racing) {
+                    ++race_idle_ticks;
+                }
+                prev_race_hud_hits = hud_layout_probed ? cur_hud_hits : cur_draw_hud_hits;
+                prev_race_cam_hits = cur_cam_hits;
                 prev_menu_usleep_hits = cur_menu_hits;
 
                 Rr3PresenceState next_state = rpc_state;
@@ -1966,7 +2075,8 @@ int main(int argc, char** argv) {
                     next_state = Rr3PresenceState::Racing;
                 } else if (scene == "garage") {
                     next_state = Rr3PresenceState::Garage;
-                } else if (menu_active || scene == "menu") {
+                } else if (menu_active || scene == "menu" ||
+                           (hud_probe_installed && rpc_state == Rr3PresenceState::Racing && race_idle_ticks >= 2)) {
                     next_state = Rr3PresenceState::Menus;
                 }
                 const std::string next_track =
@@ -1976,7 +2086,17 @@ int main(int argc, char** argv) {
                                              (rpc_state != Rr3PresenceState::Racing || next_track != rpc_track);
                     rpc_state = next_state;
                     rpc_track = next_track;
-                    discord_rpc.UpdateActivity(BuildRr3DiscordActivity(rpc_state, rpc_track), reset_timer);
+                    auto act = BuildRr3DiscordActivity(rpc_state, rpc_track);
+                    if (IsVerboseLogging() || cli_profile_load) {
+                        std::fprintf(stdout, "[DISCORD] Presence -> %s (scene=%s track=%s hud=%llu drawHud=%llu cam=%llu menu=%d dc=%llu)\n",
+                                     act.state.c_str(), scene.c_str(), next_track.c_str(),
+                                     static_cast<unsigned long long>(cur_hud_hits),
+                                     static_cast<unsigned long long>(cur_draw_hud_hits),
+                                     static_cast<unsigned long long>(cur_cam_hits),
+                                     menu_active ? 1 : 0,
+                                     static_cast<unsigned long long>(gles.DrawCallCount()));
+                    }
+                    discord_rpc.UpdateActivity(act, reset_timer);
                 }
             }
             if (IsVerboseLogging()) {
@@ -2027,6 +2147,8 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(audio.EnqueueCount()),
                  audio.SampleRate(), audio.Channels());
 
+    movie_player.Close();
+    audio.SetHostPaused(false);
     SDL_SetRelativeMouseMode(SDL_FALSE);
     screenshot_worker.Shutdown();
     discord_rpc.Shutdown();

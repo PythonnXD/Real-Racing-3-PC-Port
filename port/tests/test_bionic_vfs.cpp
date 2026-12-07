@@ -472,6 +472,43 @@ void TestVfsGuiTierFallbackAndMkdir() {
     CHECK(std::filesystem::exists(ex));
     CHECK(ex.generic_string().find("960x640/exact.atlas") != std::string::npos);
 
+    // Cross-tier atlas sheet isolation (regression for Expert/Master banners):
+    // 960x640/expert owns sprites.android.atlas + sprites_0.rgb.pvr.z; 480x320 has sprites_0.atc.dds.z.
+    // Probing 960x640/.../sprites_0.atc.dds.z MUST NOT steal 480x320's half-res sheet!
+    std::filesystem::create_directories(tmp_ro / ".depot/gui_assets/960x640/events/map/cards/expert");
+    std::filesystem::create_directories(tmp_ro / ".depot/gui_assets/480x320/events/map/cards/expert");
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/960x640/events/map/cards/expert/sprites.android.atlas"); f << "atlas"; }
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/960x640/events/map/cards/expert/sprites_0.rgb.pvr.z"); f << "pvr960"; }
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/480x320/events/map/cards/expert/sprites_0.atc.dds.z"); f << "atc480"; }
+
+    // Also test owning fallback tier (2048x1536 owns master atlas with .rgb.pvr.z, 960x640 absent, 480x320 has .atc.dds.z)
+    std::filesystem::create_directories(tmp_ro / ".depot/gui_assets/2048x1536/events/map/cards/master");
+    std::filesystem::create_directories(tmp_ro / ".depot/gui_assets/480x320/events/map/cards/master");
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/2048x1536/events/map/cards/master/sprites.android.atlas"); f << "atlas2k"; }
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/2048x1536/events/map/cards/master/sprites_0.rgb.pvr.z"); f << "pvr2k"; }
+    { std::ofstream f(tmp_ro / ".depot/gui_assets/480x320/events/map/cards/master/sprites_0.atc.dds.z"); f << "atc480m"; }
+
+    LayeredVfs vfs2;
+    vfs2.Initialize(tmp_ro, tmp_ud);
+    vfs2.SetPreferredGuiTier("960x640");
+    CHECK(!vfs2.StatRead("/storage/rr3/.depot/gui_assets/960x640/events/map/cards/expert/sprites_0.atc.dds.z").exists);
+    auto exp_pvr = vfs2.StatRead("/storage/rr3/.depot/gui_assets/960x640/events/map/cards/expert/sprites_0.rgb.pvr.z");
+    CHECK(exp_pvr.exists && exp_pvr.host_path.generic_string().find("960x640/events/map/cards/expert/sprites_0.rgb.pvr.z") != std::string::npos);
+
+    vfs2.SetPreferredGuiTier("2048x1536");
+    auto mas_atlas = vfs2.StatRead("/storage/rr3/.depot/gui_assets/960x640/events/map/cards/master/sprites.android.atlas");
+    CHECK(mas_atlas.exists && mas_atlas.host_path.generic_string().find("2048x1536/") != std::string::npos);
+    CHECK(!vfs2.StatRead("/storage/rr3/.depot/gui_assets/960x640/events/map/cards/master/sprites_0.atc.dds.z").exists);
+    auto mas_pvr = vfs2.StatRead("/storage/rr3/.depot/gui_assets/960x640/events/map/cards/master/sprites_0.rgb.pvr.z");
+    CHECK(mas_pvr.exists && mas_pvr.host_path.generic_string().find("2048x1536/events/map/cards/master/sprites_0.rgb.pvr.z") != std::string::npos);
+
+    // ObserveTrackPath must ignore Tracks/data and Tracks/common while recording real race tracks.
+    vfs2.StatRead("/storage/rr3/.depot/Tracks/data/foo.bin");
+    vfs2.StatRead("/storage/rr3/.depot/Tracks/common/bar.bin");
+    CHECK(vfs2.LastRaceTrackSlug().empty());
+    vfs2.StatRead("/storage/rr3/.depot/Tracks/Hockenheim/track.bin");
+    CHECK(vfs2.LastTrackScene() == "race" && vfs2.LastRaceTrackSlug() == "Hockenheim");
+
     // Virtual /storage and /storage/rr3 mkdir succeeds cleanly instead of EACCES
     CpuRuntime cpu;
     ElfLoader loader(cpu);

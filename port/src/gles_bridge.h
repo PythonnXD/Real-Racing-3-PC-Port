@@ -36,6 +36,9 @@ public:
     // Blits scale FBO (if active) to window backbuffer and calls eglSwapBuffers.
     void SwapBuffers();
 
+    // Presents a top-down BGRA8 video frame (aspect-fitted with black letterbox) to the window backbuffer.
+    void PresentBgraFrame(const uint8_t* bgra, int width, int height);
+
     // Computes aspect-preserving presentation rect inside the current window backbuffer.
     void GetPresentRect(int& out_x, int& out_y, int& out_w, int& out_h) const;
     bool IsFixedHeightDynamicAspect() const { return fixed_render_h_ > 0; }
@@ -109,6 +112,7 @@ private:
     void BlitScaleFboToBackbuffer();
     void DestroyOverlay();
     void DrawOverlayToBackbuffer();
+    void DestroyVideoResources();
     bool EnsureTexUpscaleResources();
     void DestroyTexUpscaleResources();
     bool EnhanceTexture2DOnGpu(uint32_t dst_tex, int src_w, int src_h, int out_w, int out_h,
@@ -205,6 +209,12 @@ private:
     uint32_t tex_up_src_ = 0;
     uint32_t tex_up_vbo_ = 0;
     uint32_t tex_up_prog_ = 0;
+    uint32_t video_tex_ = 0;
+    uint32_t video_prog_ = 0;
+    uint32_t video_vbo_ = 0;
+    int video_u_tex_ = -1;
+    int video_tex_w_ = 0;
+    int video_tex_h_ = 0;
     int tex_up_u_tex_ = -1;
     int tex_up_u_src_size_ = -1;
     int tex_up_u_inv_src_size_ = -1;

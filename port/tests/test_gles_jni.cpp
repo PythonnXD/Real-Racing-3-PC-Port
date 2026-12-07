@@ -1,9 +1,11 @@
 #include "config.h"
 #include "cpu_dynarmic.h"
+#include "discord_rpc.h"
 #include "elf_loader.h"
 #include "gles_bridge.h"
 #include "java_firemint.h"
 #include "jni_env.h"
+#include "movie_player.h"
 #include "vfs.h"
 
 #include <SDL.h>
@@ -1291,6 +1293,71 @@ void test_gpu_texture_upscale_modes() {
     std::printf("  [PASS] test_gpu_texture_upscale_modes (Sharpen/2xCrisp/2xSmooth/2xXbr + resource usage + normal-map skip)\n");
 }
 
+void test_movie_player_and_discord_tracks() {
+    // 1. Verify Discord Rich Presence track formatting across v14.0.1 track slugs.
+    CHECK(FormatRr3TrackName("Hockenheim") == "Hockenheimring");
+    CHECK(FormatRr3TrackName("YasMarina") == "Yas Marina");
+    CHECK(FormatRr3TrackName("redbull") == "Red Bull Ring");
+    CHECK(FormatRr3TrackName("brazil") == "Interlagos");
+    CHECK(FormatRr3TrackName("sebring") == "Sebring");
+    CHECK(FormatRr3TrackName("limerock") == "Lime Rock Park");
+    CHECK(FormatRr3TrackName("NewYork2021") == "New York");
+    CHECK(FormatRr3TrackName("r3Berlin") == "Berlin");
+
+    // 2. Decode real SpeedRush_TV_commercial.mp4 via Media Foundation and present frame through ANGLE.
+    const std::filesystem::path mp4_candidates[] = {
+        R"(d:\Real Racing 3\com.ea.games.r3_row\.depot\SpeedRush_TV_commercial.mp4)",
+        R"(D:\RR3 14.0.1\com.ea.games.r3_row\files\.depot\SpeedRush_TV_commercial.mp4)",
+    };
+    std::filesystem::path mp4;
+    std::error_code ec;
+    for (const auto& c : mp4_candidates) {
+        if (std::filesystem::is_regular_file(c, ec)) { mp4 = c; break; }
+    }
+    if (!mp4.empty()) {
+        MoviePlayerWin mp;
+        CHECK(mp.Open(mp4, /*enable_audio=*/false));
+        CHECK(mp.IsPlaying());
+        CHECK(mp.Width() >= 320 && mp.Height() >= 180);
+        CHECK(mp.FrameBgra() != nullptr);
+        CHECK(mp.HasAudio() && mp.AudioSampleRate() >= 22050 && mp.AudioChannels() >= 1);
+        CHECK(mp.AudioBytesDecoded() > 0);
+
+        SDL_SetMainReady();
+        CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
+        SDL_Window* win = SDL_CreateWindow("RR3 Movie Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                           320, 180, SDL_WINDOW_HIDDEN);
+        CHECK(win != nullptr);
+        SDL_SysWMinfo wm{};
+        SDL_VERSION(&wm.version);
+        CHECK(SDL_GetWindowWMInfo(win, &wm));
+        CpuRuntime cpu;
+        ElfLoader loader(cpu);
+        GlesBridge gles(cpu);
+        PcConfig cfg{};
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.vsync = false;
+        CHECK(gles.Init(wm.info.win.window, 320, 180, cfg));
+        gles.RegisterSymbols(loader);
+        gles.PresentBgraFrame(mp.FrameBgra(), mp.Width(), mp.Height());
+        const uint64_t fn_get_err = loader.FindHostSymbol("glGetError");
+        CHECK(fn_get_err && cpu.CallGuest(fn_get_err, {}) == 0);
+        gles.Shutdown();
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+
+        const int mw = mp.Width(), mh = mp.Height(), ar = mp.AudioSampleRate(), ac = mp.AudioChannels();
+        const size_t ab = mp.AudioBytesDecoded();
+        mp.Close();
+        CHECK(!mp.IsPlaying());
+        std::printf("  [PASS] test_movie_player_and_discord_tracks (MF %dx%d audio=%dHz/%dch %zuB + GL present OK)\n",
+                    mw, mh, ar, ac, ab);
+    } else {
+        std::printf("  [PASS] test_movie_player_and_discord_tracks (Discord slugs OK; no local MP4)\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1304,6 +1371,7 @@ int main() {
     test_batch3_gles_jni_and_text_regressions();
     test_atc_fast_decoder_and_shader_cache();
     test_gpu_texture_upscale_modes();
+    test_movie_player_and_discord_tracks();
     std::printf("test_gles_jni ALL PASSED\n");
     return 0;
 }
