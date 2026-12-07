@@ -278,6 +278,60 @@ void TestArm64AlignedAllocAndNonFatalFault() {
 
     std::printf("  [PASS] test_arm64_aligned_alloc_and_non_fatal_fault\n");
 }
+
+void TestFunctionEntryProbe() {
+    // ARM64: sub sp, sp, #0x20; add x0, x0, #5; add sp, sp, #0x20; ret
+    {
+        CpuRuntime cpu(GuestArch::Arm64);
+        cpu.EnsureThreadInit();
+        uint64_t fn = AllocCode({0xD10083FFu, 0x91001400u, 0x910083FFu, 0xD65F03C0u});
+        CHECK(cpu.CallGuest(fn, {10}) == 15);
+        int hits = 0;
+        bool allow_body = true;
+        CHECK(cpu.InstallFunctionEntryProbe(fn, "test:probe64", [&](CpuContext&) -> bool {
+            ++hits;
+            return allow_body;
+        }));
+        CHECK(cpu.CallGuest(fn, {10}) == 15);
+        CHECK(hits == 1);
+        allow_body = false;
+        CHECK(cpu.CallGuest(fn, {10}) == 10); // skipped body cleanly without corrupting SP
+        CHECK(hits == 2);
+        allow_body = true;
+        CHECK(cpu.CallGuest(fn, {20}) == 25);
+        CHECK(hits == 3);
+        VirtualFree(reinterpret_cast<void*>(fn), 0, MEM_RELEASE);
+    }
+    // ARM32: stmdb sp!, {r4, lr}; add r0, r0, #5; ldmia sp!, {r4, pc}
+    {
+        CpuRuntime cpu(GuestArch::Arm32);
+        cpu.EnsureThreadInit();
+        void* mem = cpu.AllocVirtual(4096);
+        CHECK(mem != nullptr);
+        auto* code = reinterpret_cast<uint32_t*>(mem);
+        code[0] = 0xE92D4010u;
+        code[1] = 0xE2800005u;
+        code[2] = 0xE8BD8010u;
+        uint64_t fn = reinterpret_cast<uint64_t>(code);
+        CHECK(cpu.CallGuest(fn, {10}) == 15);
+        int hits = 0;
+        bool allow_body = true;
+        CHECK(cpu.InstallFunctionEntryProbe(fn, "test:probe32", [&](CpuContext&) -> bool {
+            ++hits;
+            return allow_body;
+        }));
+        CHECK(cpu.CallGuest(fn, {10}) == 15);
+        CHECK(hits == 1);
+        allow_body = false;
+        CHECK(cpu.CallGuest(fn, {10}) == 10);
+        CHECK(hits == 2);
+        allow_body = true;
+        CHECK(cpu.CallGuest(fn, {20}) == 25);
+        CHECK(hits == 3);
+        cpu.FreeVirtual(mem);
+    }
+    std::printf("  [PASS] test_function_entry_probe (arm64 + arm32)\n");
+}
 } // namespace
 
 int main() {
@@ -286,6 +340,7 @@ int main() {
     TestElfLoadRealLibs();
     TestArm32JitThumbCp15AndReentrancy();
     TestArm64AlignedAllocAndNonFatalFault();
+    TestFunctionEntryProbe();
     std::printf("test_elf_cpu ALL PASSED\n");
     return 0;
 }

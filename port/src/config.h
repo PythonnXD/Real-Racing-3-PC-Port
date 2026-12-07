@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <string>
 
-inline constexpr const char* kPortVersion = "1.5.0";
+inline constexpr const char* kPortVersion = "1.5.1";
 inline constexpr const char* kGithubRepoSlug = "PythonnXD/Real-Racing-3-PC-Port";
 inline constexpr const char* kDonationUrl = "https://buymeacoffee.com/paithon_xd";
 

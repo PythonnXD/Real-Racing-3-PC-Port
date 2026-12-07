@@ -573,18 +573,43 @@ VfsStatResult LayeredVfs::StatRead(std::string_view android_path) const {
                         const std::string req_tier = rel.substr(glen, slash - glen);
                         if (req_tier == "2048x1536" || req_tier == "960x640" || req_tier == "480x320") {
                             const std::string rest = rel.substr(slash + 1);
-                            const char* candidates[] = {
-                                preferred_gui_tier_.empty() ? nullptr : preferred_gui_tier_.c_str(),
-                                "2048x1536",
-                                "960x640",
-                                "480x320",
+                            const size_t last_slash = rest.rfind('/');
+                            const std::string dir_sub =
+                                (last_slash != std::string::npos) ? rest.substr(0, last_slash + 1) : std::string();
+                            const std::string base_name =
+                                (last_slash != std::string::npos) ? rest.substr(last_slash + 1) : rest;
+                            const bool is_atlas_file =
+                                (base_name == "sprites.android.atlas" || base_name == "sprites.ios.atlas");
+                            auto tier_owns_atlas = [&](const std::string& tier) -> bool {
+                                VfsStatResult tmp;
+                                const std::string a1 = std::string(gpref) + tier + "/" + dir_sub + "sprites.android.atlas";
+                                if (LookupCacheablePath(a1, ToLowerAscii(a1), tmp)) return true;
+                                const std::string a2 = std::string(gpref) + tier + "/" + dir_sub + "sprites.ios.atlas";
+                                return LookupCacheablePath(a2, ToLowerAscii(a2), tmp);
                             };
-                            for (const char* cand : candidates) {
-                                if (!cand || req_tier == cand) continue;
-                                std::string alt_rel = std::string(gpref) + cand + "/" + rest;
-                                if (LookupCacheablePath(alt_rel, ToLowerAscii(alt_rel), res)) {
-                                    found = true;
-                                    break;
+                            // Never steal a sprite sheet from another resolution tier when the requested
+                            // tier already owns this atlas (e.g. 960x640 has .rgb.pvr.z while 480x320 has
+                            // .atc.dds.z at half dimensions — mixing them scrambles UVs / blanks cards).
+                            if (is_atlas_file || !tier_owns_atlas(req_tier)) {
+                                const char* candidates[] = {
+                                    preferred_gui_tier_.empty() ? nullptr : preferred_gui_tier_.c_str(),
+                                    "2048x1536",
+                                    "960x640",
+                                    "480x320",
+                                };
+                                for (const char* cand : candidates) {
+                                    if (!cand || req_tier == cand) continue;
+                                    std::string alt_rel = std::string(gpref) + cand + "/" + rest;
+                                    if (LookupCacheablePath(alt_rel, ToLowerAscii(alt_rel), res)) {
+                                        found = true;
+                                        break;
+                                    }
+                                    // If this candidate tier owns the atlas, do not fall through to a
+                                    // lower tier for a different texture format probe; let RR3 try the
+                                    // next format extension in this owning tier instead.
+                                    if (!is_atlas_file && tier_owns_atlas(cand)) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -734,7 +759,7 @@ void LayeredVfs::ObserveTrackPath(std::string_view rel) const {
     std::string low = slug;
     std::transform(low.begin(), low.end(), low.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (low == "common") return;
+    if (low == "common" || low == "data") return;
 
     std::lock_guard<std::mutex> lk(scene_mtx_);
     if (low == "menu") {

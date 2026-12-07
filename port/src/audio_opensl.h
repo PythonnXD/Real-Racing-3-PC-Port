@@ -16,6 +16,7 @@ public:
 
     bool Init();
     void Shutdown();
+    void SetHostPaused(bool paused);
 
     // Resolver hook for BionicRuntime::SetCustomDlResolver("libOpenSLES.so", sym).
     uint64_t ResolveSymbol(const std::string& lib_name, const std::string& sym_name);
@@ -67,6 +68,7 @@ private:
     bool cb_in_flight_ = false;
     std::thread::id pump_tid_;
     uint32_t play_state_ = 1; // SL_PLAYSTATE_STOPPED
+    bool host_paused_ = false;
     uint64_t guest_cb_fn_ = 0;
     uint64_t guest_cb_ctx_ = 0;
     uint32_t queued_count_ = 0;

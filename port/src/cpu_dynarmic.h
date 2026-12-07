@@ -144,6 +144,13 @@ public:
     // Allocates guest machine code instructions directly in guest-readable memory.
     uint64_t AllocateCodeStub(const std::vector<uint32_t>& insns);
 
+    // Replaces a guest function's first instruction (when it is a safe non-PC-relative prologue)
+    // with an SVC hook invoking on_enter(ctx). Returning true executes the saved prologue and
+    // resumes the function body; returning false returns immediately to LR.
+    bool InstallFunctionEntryProbe(uint64_t fn_va,
+                                   const std::string& debug_name,
+                                   std::function<bool(CpuContext&)> on_enter);
+
     // Invalidates cached JIT blocks on the current thread after patching guest instructions in memory.
     void InvalidateCodeRange(uint64_t addr, size_t size);
 

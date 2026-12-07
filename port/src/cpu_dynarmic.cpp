@@ -1316,6 +1316,82 @@ uint64_t CpuRuntime::AllocateSvcStub(const std::string& debug_name, SvcHandlerFn
     return reinterpret_cast<uint64_t>(addr);
 }
 
+bool CpuRuntime::InstallFunctionEntryProbe(uint64_t fn_va,
+                                           const std::string& debug_name,
+                                           std::function<bool(CpuContext&)> on_enter) {
+    if (!fn_va || !on_enter) return false;
+    if (arch_ == GuestArch::Arm32 && (fn_va & 1ULL) != 0) return false; // Thumb-2 not probed
+
+    const uint32_t orig_insn = *reinterpret_cast<const uint32_t*>(fn_va);
+    if (arch_ == GuestArch::Arm32) {
+        const bool safe_a32 =
+            ((orig_insn & 0xFFFF0000u) == 0xE92D0000u) || // stmdb sp!, {...}
+            ((orig_insn & 0xFFFFF000u) == 0xE24DD000u) || // sub sp, sp, #imm
+            ((orig_insn & 0xFFF00000u) == 0xE3000000u && ((orig_insn >> 12) & 0xFu) != 15u) || // movw rN, #imm
+            (orig_insn == 0xE52DE004u);                   // str lr, [sp, #-4]!
+        if (!safe_a32) return false;
+    } else {
+        const bool safe_a64 =
+            ((orig_insn & 0xFFC003FFu) == 0xD10003FFu) || // sub sp, sp, #imm
+            ((orig_insn & 0x7FC003E0u) == 0x298003E0u) || // stp ..., [sp, #-imm]!
+            ((orig_insn & 0x7FC003E0u) == 0x290003E0u) || // stp ..., [sp, #imm]
+            ((orig_insn & 0xFFE00FE0u) == 0xF8000FE0u);   // str ..., [sp, #-imm]!
+        if (!safe_a64) return false;
+    }
+
+    uint64_t tramp_va = 0;
+    uint64_t ret_stub_va = 0;
+    if (arch_ == GuestArch::Arm32) {
+        const uint32_t resume32 = static_cast<uint32_t>(fn_va + 4ULL);
+        tramp_va = AllocateCodeStub({
+            orig_insn,
+            0xE51FF004u, // ldr pc, [pc, #-4]
+            resume32,
+        });
+        ret_stub_va = AllocateCodeStub({0xE12FFF1Eu}); // bx lr (handles ARM/Thumb caller)
+    } else {
+        const uint64_t resume64 = fn_va + 4ULL;
+        tramp_va = AllocateCodeStub({
+            orig_insn,
+            0x58000070u, // ldr x16, [pc, #12]
+            0xD61F0200u, // br x16
+            0xD503201Fu, // nop (8-byte aligns literal)
+            static_cast<uint32_t>(resume64 & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(resume64 >> 32),
+        });
+    }
+
+    const bool is_arm32 = (arch_ == GuestArch::Arm32);
+    uint32_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_svc_mutex);
+        const size_t max_stubs = trampoline_capacity_ / 8;
+        if (next_svc_id_ >= max_stubs || next_svc_id_ >= kSentinelReturnSvc) {
+            return false;
+        }
+        id = next_svc_id_++;
+        svc_table_[id].name = debug_name;
+        svc_table_[id].handler = [cb = std::move(on_enter), tramp_va, ret_stub_va, is_arm32](CpuContext& c) {
+            if (cb(c)) {
+                c.SetPC(tramp_va);
+            } else if (is_arm32) {
+                c.SetPC(ret_stub_va);
+            } else {
+                c.SetPC(c.GetLR());
+            }
+        };
+        svc_table_[id].prof_calls = 0;
+        svc_table_[id].prof_ns = 0;
+    }
+
+    const uint32_t svc_insn = is_arm32
+        ? (0xEF000000u | (id & 0x00FFFFFFu))
+        : (0xD4000001u | (id << 5));
+    *reinterpret_cast<uint32_t*>(fn_va) = svc_insn;
+    InvalidateCodeRange(fn_va, 4);
+    return true;
+}
+
 CpuRuntime::ThreadState& CpuRuntime::GetOrCreateThreadState() {
     if (!tls_thread_state || tls_thread_state->owner != this) {
         auto st = std::make_unique<ThreadState>();

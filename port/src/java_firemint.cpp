@@ -13,6 +13,7 @@
 #include "rg_etc1.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1543,26 +1544,80 @@ void FiremintRuntime::RegisterClasses() {
         d.methods["play"] = [this](FakeJvm& j, uint64_t self, const auto& a) {
             std::string url = a.size() > 0 ? j.GetStringUtf(a[0].AsObj()) : "";
             int64_t that = a.size() > 1 ? a[1].AsLong() : 0;
-            std::fprintf(stdout, "[RR3] MoviePlayer.play('%s') -> skipping to OnCompletionNative\n", url.c_str());
             uint64_t fn = loader_.FindExport("Java_com_firemint_realracing_MoviePlayer_OnCompletionNative");
-            if (fn && that) {
-                j.PinHandle(self);
-                PostGlCallback([this, fn, self, that]() {
-                    jvm_.PushLocalFrame();
-                    cpu_.CallGuestTyped(fn, {
-                        GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
-                        GuestCallArg::Ptr(self),
-                        GuestCallArg::U64(static_cast<uint64_t>(that))
-                    });
-                    jvm_.PopLocalFrame();
-                    jvm_.UnpinHandle(self);
-                });
+
+            // Resolve Android/relative movie URL through LayeredVfs.
+            std::filesystem::path host_path;
+            {
+                std::string clean = url;
+                if (clean.rfind("file://", 0) == 0) clean = clean.substr(7);
+                auto try_vfs = [&](const std::string& p) -> bool {
+                    if (p.empty()) return false;
+                    VfsStatResult st = vfs_.StatRead(p);
+                    if (st.exists && !st.is_dir) {
+                        host_path = st.host_path;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!try_vfs(clean)) {
+                    if (!clean.empty() && clean[0] != '/') {
+                        if (!try_vfs("/storage/rr3/.depot/" + clean)) {
+                            try_vfs("/storage/rr3/" + clean);
+                        }
+                    } else {
+                        const size_t sl = clean.rfind('/');
+                        const std::string base = (sl != std::string::npos) ? clean.substr(sl + 1) : clean;
+                        try_vfs("/storage/rr3/.depot/" + base);
+                    }
+                }
             }
+
+            struct SelfPin {
+                FakeJvm& jvm;
+                uint64_t handle;
+                ~SelfPin() { if (handle) jvm.UnpinHandle(handle); }
+            };
+            j.PinHandle(self);
+            auto pin = std::make_shared<SelfPin>(SelfPin{jvm_, self});
+            auto fired = std::make_shared<std::atomic<bool>>(false);
+            auto on_complete = [this, fn, self, that, pin, fired]() {
+                if (fired->exchange(true)) return;
+                if (fn && that) {
+                    PostGlCallback([this, fn, self, that, pin]() {
+                        jvm_.PushLocalFrame();
+                        cpu_.CallGuestTyped(fn, {
+                            GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                            GuestCallArg::Ptr(self),
+                            GuestCallArg::U64(static_cast<uint64_t>(that))
+                        });
+                        jvm_.PopLocalFrame();
+                    });
+                }
+            };
+
+            if (movie_play_cb_ && !host_path.empty() && movie_play_cb_(host_path, on_complete)) {
+                std::fprintf(stdout, "[RR3] MoviePlayer.play('%s') -> playing '%s'\n",
+                             url.c_str(), PathToUtf8(host_path).c_str());
+                return JniVal::Void();
+            }
+
+            std::fprintf(stdout, "[RR3] MoviePlayer.play('%s') -> skipping to OnCompletionNative\n", url.c_str());
+            on_complete();
             return JniVal::Void();
         };
-        d.methods["stop"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
-        d.static_methods["pause"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
-        d.static_methods["resume"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        d.methods["stop"] = [this](FakeJvm&, uint64_t, const auto&) {
+            if (movie_stop_cb_) movie_stop_cb_();
+            return JniVal::Void();
+        };
+        d.static_methods["pause"] = [this](FakeJvm&, uint64_t, const auto&) {
+            if (movie_pause_cb_) movie_pause_cb_(true);
+            return JniVal::Void();
+        };
+        d.static_methods["resume"] = [this](FakeJvm&, uint64_t, const auto&) {
+            if (movie_pause_cb_) movie_pause_cb_(false);
+            return JniVal::Void();
+        };
         jvm_.RegisterJniClass(std::move(d));
     }
     {

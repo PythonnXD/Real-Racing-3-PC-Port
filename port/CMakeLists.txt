@@ -158,6 +158,7 @@ add_executable(test_gles_jni
     tests/test_gles_jni.cpp
     src/java_firemint.cpp
     src/java_offline_stubs.cpp
+    src/movie_player.cpp
 )
 target_include_directories(test_gles_jni PRIVATE
     src
@@ -171,6 +172,10 @@ target_link_libraries(test_gles_jni PRIVATE
     SDL2_local
     zlibstatic
     dwrite
+    ole32
+    mfplat
+    mfreadwrite
+    mfuuid
     shell32
 )
 target_compile_definitions(test_gles_jni PRIVATE SDL_MAIN_HANDLED)
@@ -183,6 +188,7 @@ add_executable(rr3_pc WIN32
     src/java_offline_stubs.cpp
     src/audio_opensl.cpp
     src/input_pc.cpp
+    src/movie_player.cpp
     assets/rr3_icon.rc
     assets/rr3_app.manifest
 )
@@ -203,6 +209,9 @@ target_link_libraries(rr3_pc PRIVATE
     dwmapi
     gdiplus
     ole32
+    mfplat
+    mfreadwrite
+    mfuuid
     shell32
     uxtheme
     winmm
