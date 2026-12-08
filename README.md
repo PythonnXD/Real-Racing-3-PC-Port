@@ -11,7 +11,7 @@
 
 Supported Platform: [![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white)](#)
 
-A native Windows port of Real Racing 3 **that is not 168 MB executable**. It runs offline through Direct3D 11 (via ANGLE) and WASAPI audio, with keyboard, gamepad, and a built-in launcher packed into one executable.
+A native Windows port of Real Racing 3 **that is not 168 MB executable (not implying on some other port lol)**. It runs offline through Direct3D 11 (via ANGLE) and WASAPI audio, with keyboard, gamepad, and a built-in launcher packed into one executable.
 
 > [!WARNING]
 > This repo and its releases do not include any EA or Firemonkeys game files. You need to provide your own Real Racing 3 APK and `com.ea.games.r3_row` data folder.
