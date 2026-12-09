@@ -111,7 +111,7 @@ Not yet, some bugs, compatibility, performance are still worked on, online imple
 ### Will you make the port for Linux and macOS?
 Windows is the focus right now, though a Linux port is possible later since most of the core runtime (`Dynarmic`, `SDL2`, `zlib`) is already cross-platform and only the Windows-specific layers (Win32 launcher, DirectWrite, ANGLE D3D11, and Win32 memory calls) need Linux equivalents. Community PRs are welcome.
 
-If you're on an Apple Silicon Mac, someone has already put together a macOS port using the stuff on my repo that you can check out [here on Github]([https://www.reddit.com/r/RealRacing3/s/UUhAgimbK8](https://github.com/RegorTheDodger/Real-Racing-3-Mac)).
+If you're on an Apple Silicon Mac, someone has already put together a macOS port using the stuff on my repo that you can check out [here on Github](https://github.com/RegorTheDodger/Real-Racing-3-Mac).
 
 ## Building from source
 
