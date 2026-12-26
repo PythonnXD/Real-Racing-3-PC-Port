@@ -1,4 +1,4 @@
-Real Racing 3 PC Port (Windows x64), v1.5.1
+Real Racing 3 PC Port (Windows x64), v1.6.0
 ===========================================
 
 ANDROID FILES REQUIRED
