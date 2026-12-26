@@ -20,6 +20,8 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 
 // Request the discrete GPU on NVIDIA Optimus and AMD PowerXpress laptops.
@@ -201,6 +203,164 @@ private:
     std::deque<Job> queue_;
     std::thread worker_;
     bool stopping_ = false;
+};
+
+// Minimal startup loading screen on pure black with Arial status text and a flat hairline bar.
+// Paints via GDI+ DIB before ANGLE owns the swapchain, then via GlesBridge::PresentBgraFrame.
+class StartupLoadingScreen {
+public:
+    ~StartupLoadingScreen() { Shutdown(); }
+
+    void Init(HWND hwnd, const std::string& version_label) {
+        Shutdown();
+        hwnd_ = hwnd;
+        version_w_ = ToWide(version_label);
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&gdip_token_, &input, nullptr) == Gdiplus::Ok) {
+            gdip_ready_ = true;
+        }
+    }
+
+    void Shutdown() {
+        pixels_.clear();
+        pixels_.shrink_to_fit();
+        last_w_ = 0;
+        last_h_ = 0;
+        if (gdip_ready_) {
+            Gdiplus::GdiplusShutdown(gdip_token_);
+            gdip_ready_ = false;
+            gdip_token_ = 0;
+        }
+        hwnd_ = nullptr;
+    }
+
+    void Show(float progress, const char* status, GlesBridge* gles = nullptr, bool pump_events = true) {
+        if (!gdip_ready_ || !hwnd_) return;
+        progress = std::clamp(progress, 0.0f, 1.0f);
+
+        int w = 0, h = 0;
+        if (gles && gles->WindowWidth() > 0 && gles->WindowHeight() > 0) {
+            w = gles->WindowWidth();
+            h = gles->WindowHeight();
+        } else {
+            RECT rc{};
+            if (GetClientRect(hwnd_, &rc)) {
+                w = rc.right - rc.left;
+                h = rc.bottom - rc.top;
+            }
+        }
+        if (w < 64 || h < 64) return;
+
+        if (w != last_w_ || h != last_h_) {
+            pixels_.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+            last_w_ = w;
+            last_h_ = h;
+        }
+
+        const int stride = w * 4;
+        Gdiplus::Bitmap bmp(w, h, stride, PixelFormat32bppPARGB, pixels_.data());
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeNone);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        // Completely dark background.
+        g.Clear(Gdiplus::Color(255, 0, 0, 0));
+
+        const float scale = std::clamp(std::min(w / 1280.0f, h / 720.0f), 0.75f, 1.85f);
+        const auto snap4 = [](float v) { return std::round(v / 4.0f) * 4.0f; };
+
+        const float bar_w = snap4(std::clamp(static_cast<float>(w) * 0.28f, 280.0f * scale, 440.0f * scale));
+        const float bar_h = std::max(2.0f, std::round(2.0f * scale));
+        const float bar_x = std::floor((static_cast<float>(w) - bar_w) * 0.5f);
+        const float bar_y = std::floor(static_cast<float>(h) * 0.5f);
+
+        Gdiplus::FontFamily fam(L"Arial");
+        const float log_px = std::round(13.0f * scale);
+        const float row_h = std::round(20.0f * scale);
+        const float row_gap = snap4(12.0f * scale);
+        const float row_y = bar_y - row_gap - row_h;
+
+        // Left-aligned loading log and right-aligned percentage on the same baseline.
+        Gdiplus::Font f_log(&fam, log_px, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        if (status && *status) {
+            std::wstring status_w = ToWide(status);
+            Gdiplus::StringFormat sf_left;
+            sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf_left.SetLineAlignment(Gdiplus::StringAlignmentFar);
+            Gdiplus::SolidBrush log_br(Gdiplus::Color(255, 229, 229, 229));
+            Gdiplus::RectF log_rc(bar_x, row_y, bar_w - 48.0f * scale, row_h);
+            g.DrawString(status_w.c_str(), -1, &f_log, log_rc, &sf_left, &log_br);
+        }
+        {
+            const int pct_int = static_cast<int>(std::lround(progress * 100.0f));
+            wchar_t pct_buf[16]{};
+            std::swprintf(pct_buf, std::size(pct_buf), L"%d%%", pct_int);
+            Gdiplus::StringFormat sf_right;
+            sf_right.SetAlignment(Gdiplus::StringAlignmentFar);
+            sf_right.SetLineAlignment(Gdiplus::StringAlignmentFar);
+            Gdiplus::SolidBrush pct_br(Gdiplus::Color(255, 115, 115, 115));
+            Gdiplus::RectF pct_rc(bar_x, row_y, bar_w, row_h);
+            g.DrawString(pct_buf, -1, &f_log, pct_rc, &sf_right, &pct_br);
+        }
+
+        // Flat hairline progress bar (solid fill, no gradient, no glow).
+        Gdiplus::SolidBrush track_br(Gdiplus::Color(255, 38, 38, 38));
+        g.FillRectangle(&track_br, bar_x, bar_y, bar_w, bar_h);
+        const float fill_w = std::floor(bar_w * progress);
+        if (fill_w > 0.0f) {
+            Gdiplus::SolidBrush fill_br(Gdiplus::Color(255, 229, 229, 229));
+            g.FillRectangle(&fill_br, bar_x, bar_y, fill_w, bar_h);
+        }
+
+        // Quiet version footer.
+        if (!version_w_.empty()) {
+            Gdiplus::Font f_ver(&fam, std::round(11.0f * scale), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            Gdiplus::SolidBrush ver_br(Gdiplus::Color(255, 82, 82, 82));
+            Gdiplus::RectF ver_rc(0.0f, static_cast<float>(h) - snap4(32.0f * scale),
+                                static_cast<float>(w), 20.0f * scale);
+            g.DrawString(version_w_.c_str(), -1, &f_ver, ver_rc, &sf_center, &ver_br);
+        }
+
+        if (gles) {
+            gles->PresentBgraFrame(pixels_.data(), w, h);
+        } else {
+            HDC hdc = GetDC(hwnd_);
+            if (hdc) {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h; // top-down
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, pixels_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                ReleaseDC(hwnd_, hdc);
+            }
+        }
+        if (pump_events) SDL_PumpEvents();
+    }
+
+private:
+    static std::wstring ToWide(const std::string& utf8) {
+        if (utf8.empty()) return {};
+        int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (len <= 0) return {};
+        std::wstring out(static_cast<size_t>(len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), len);
+        return out;
+    }
+
+    HWND hwnd_ = nullptr;
+    ULONG_PTR gdip_token_ = 0;
+    bool gdip_ready_ = false;
+    std::wstring version_w_;
+    std::vector<uint8_t> pixels_;
+    int last_w_ = 0;
+    int last_h_ = 0;
 };
 
 void EnableDpiAwareness() {
@@ -680,6 +840,11 @@ int main(int argc, char** argv) {
     };
     auto load_t = proc_start;
     stamp_load("sdl_window_ready", load_t);
+
+    StartupLoadingScreen loading_screen;
+    loading_screen.Init(wm.info.win.window, std::string("v") + kPortVersion);
+    loading_screen.Show(0.06f, "Preparing game files");
+
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
     const std::filesystem::path apk_fs = Utf8ToPath(cfg.apk_path);
     const std::filesystem::path ro_fs = Utf8ToPath(cfg.readonly_files_dir);
@@ -703,6 +868,7 @@ int main(int argc, char** argv) {
         }
     }
     stamp_load("apk_res_check", load_t);
+    loading_screen.Show(0.20f, "Scanning assets");
 
     const DepotProfile depot_profile = DetectDepotProfile(ro_fs, ud_fs);
     stamp_load("detect_depot_profile", load_t);
@@ -761,13 +927,16 @@ int main(int argc, char** argv) {
     GlesBridge gles(cpu);
     gles.SetTargetGpuFormat(depot_profile.gpu_format);
     gles.SetShaderCachePath(ud_fs / "cache" / "angle_shader_cache.bin");
+    loading_screen.Show(0.34f, "Initializing graphics");
     if (!gles.Init(wm.info.win.window, cur_w, cur_h, cfg, fixed_render_h)) {
+        loading_screen.Shutdown();
         std::fprintf(stderr, "[RR3] GlesBridge::Init failed\n");
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
     stamp_load("gles_init", load_t);
+    loading_screen.Show(0.46f, "Loading libraries", &gles);
     if (!renderer_override.empty()) {
         gles.SetRendererOverride(renderer_override);
     }
@@ -875,6 +1044,7 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "[RR3] Universal patches: %s\n",
                  patches.FormatSummary(mod_rr3->load_bias).c_str());
 
+    loading_screen.Show(0.62f, "Initializing engine", &gles);
     loader.RunInitArrays();
     stamp_load("run_init_arrays", load_t);
 
@@ -1138,6 +1308,7 @@ int main(int argc, char** argv) {
         cpu.ResetSvcProfile();
         cpu.SetSvcProfileEnabled(true);
     }
+    loading_screen.Show(0.78f, "Starting game", &gles);
     const auto boot_jni_t0 = std::chrono::steady_clock::now();
     if (fn_set_tv) cpu.CallGuest(fn_set_tv, {env_ptr, act, cfg.android_tv_mode ? 1ULL : 0ULL});
     cpu.CallGuest(fn_on_create, {env_ptr, act});
@@ -1152,6 +1323,7 @@ int main(int argc, char** argv) {
         2ULL, 0ULL
     });
     stamp_load("boot_activity_jni", load_t);
+    loading_screen.Show(0.90f, "Loading shaders and assets", &gles);
 
     if (cli_profile_load && cli_profile_svc) {
         const double bjni_ms = std::chrono::duration<double, std::milli>(
@@ -1189,6 +1361,8 @@ int main(int argc, char** argv) {
         discord_rpc.Start(cfg.discord_app_id, BuildRr3DiscordActivity(rpc_state, ""));
     }
     bool running = true;
+    bool loading_screen_active = true;
+    auto last_loading_paint = std::chrono::steady_clock::now();
     bool mouse_down = false;
     float last_touch_x = 0.0f;
     float last_touch_y = 0.0f;
@@ -1937,7 +2111,20 @@ int main(int argc, char** argv) {
         }
 
         const auto swap_t0 = std::chrono::steady_clock::now();
-        gles.SwapBuffers();
+        if (loading_screen_active) {
+            const bool game_ready = !need_post_boot_promote && gles.DrawCallCount() >= 1 && frame >= 13;
+            if (game_ready) {
+                loading_screen_active = false;
+                loading_screen.Shutdown();
+                gles.SwapBuffers();
+            } else if (std::chrono::duration<double>(swap_t0 - last_loading_paint).count() >= 0.05) {
+                const float pct = std::min(0.99f, 0.90f + 0.09f * (static_cast<float>(std::min(frame, 13)) / 13.0f));
+                loading_screen.Show(pct, "Loading shaders and assets", &gles, false);
+                last_loading_paint = swap_t0;
+            }
+        } else {
+            gles.SwapBuffers();
+        }
         auto frame_end = std::chrono::steady_clock::now();
         double frame_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
         if (cli_profile_load) {
