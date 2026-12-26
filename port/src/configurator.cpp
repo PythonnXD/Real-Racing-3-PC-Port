@@ -67,7 +67,9 @@ constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hove
 
 struct ThemePalette {
     bool alt = false;
+    bool light = false;
     bool winter = false;
+    bool IsLightMode() const { return alt || light; }
     COLORREF caption = kColSidebar;
     COLORREF sidebar = kColSidebar;
     COLORREF bg = kColBg;
@@ -116,6 +118,52 @@ struct ThemePalette {
         if (theme == "winter") {
             // Keep the standard dark palette; winter mode adds falling snow and music.
             p.winter = true;
+            return p;
+        }
+        if (theme == "light") {
+            p.light = true;
+            p.caption = RGB(242, 242, 245);
+            p.sidebar = RGB(242, 242, 245);
+            p.bg = RGB(248, 248, 250);
+            p.card = RGB(255, 255, 255);
+            p.raised = RGB(236, 236, 240);
+            p.raised_hov = RGB(226, 226, 232);
+            p.raised_press = RGB(214, 214, 222);
+            p.seg_track = RGB(234, 234, 239);
+            p.seg_active = RGB(255, 255, 255);
+            p.seg_active_fg = RGB(24, 24, 27);
+            p.nav_active = RGB(228, 228, 233);
+            p.nav_active_fg = RGB(24, 24, 27);
+            p.nav_hov = RGB(235, 235, 240);
+            p.nav_ind = kColAccent;
+            p.accent = kColAccent;
+            p.accent_hov = RGB(37, 108, 224);
+            p.accent_alt = kColAccent;
+            p.primary_bg = RGB(24, 24, 27);
+            p.primary_hov = RGB(44, 44, 50);
+            p.primary_press = RGB(12, 12, 14);
+            p.primary_fg = RGB(255, 255, 255);
+            p.toggle_off = RGB(205, 205, 212);
+            p.toggle_off_hov = RGB(188, 188, 198);
+            p.toggle_on = kColAccent;
+            p.toggle_on_hov = RGB(37, 108, 224);
+            p.toggle_knob = RGB(255, 255, 255);
+            p.popup_bg = RGB(255, 255, 255);
+            p.popup_hov = RGB(236, 236, 242);
+            p.popup_fg = RGB(24, 24, 27);
+            p.text = RGB(24, 24, 27);
+            p.secondary = RGB(82, 82, 91);
+            p.muted = RGB(113, 113, 122);
+            p.card_text = RGB(24, 24, 27);
+            p.card_sub = RGB(105, 105, 114);
+            p.ctrl_text = RGB(24, 24, 27);
+            p.border_col = RGB(0, 0, 0);
+            p.card_border_col = RGB(0, 0, 0);
+            p.divider_col = RGB(0, 0, 0);
+            p.border_alpha = 26;
+            p.card_border_alpha = 22;
+            p.divider_alpha = 18;
+            p.border_hov_alpha = 48;
             return p;
         }
         if (theme != "teto") return p;
@@ -342,7 +390,7 @@ enum class HitKind {
     ToggleVsync,
     ToggleMenuFps,
     ToggleFpsOverlay,
-    ToggleWinterTheme,
+    SelectTheme,
     ToggleExtDraw,
     GraphicsSubTab,
     MsaaSeg,
@@ -395,7 +443,6 @@ enum class HitKind {
     BtnPlay,
     BtnSave,
     BtnReset,
-    PearToggle,
     TetoMascot,
 };
 
@@ -588,6 +635,14 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
             {cx - 7.0f * s, cy + 5.5f * s},
         };
         g.DrawPolygon(&pen, pts, 6);
+    } else if (tab == 4) {
+        // Theme (palette circle with swatch dots)
+        g.DrawEllipse(&pen, cx - 6.8f * s, cy - 6.8f * s, 13.6f * s, 13.6f * s);
+        Gdiplus::SolidBrush dot(col);
+        g.FillEllipse(&dot, cx - 3.6f * s, cy - 3.2f * s, 2.0f * s, 2.0f * s);
+        g.FillEllipse(&dot, cx + 1.4f * s, cy - 3.2f * s, 2.0f * s, 2.0f * s);
+        g.FillEllipse(&dot, cx - 3.2f * s, cy + 1.4f * s, 2.0f * s, 2.0f * s);
+        g.FillEllipse(&dot, cx + 1.6f * s, cy + 1.6f * s, 2.4f * s, 2.4f * s);
     } else {
         // About (info circle)
         g.DrawEllipse(&pen, cx - 6.8f * s, cy - 6.8f * s, 13.6f * s, 13.6f * s);
@@ -1229,11 +1284,11 @@ struct NewVersionPopupState {
 
         switch (msg) {
             case WM_CREATE: {
-                BOOL dark = st->pal.alt ? FALSE : TRUE;
+                BOOL dark = st->pal.IsLightMode() ? FALSE : TRUE;
                 DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
                 COLORREF cap = st->pal.caption;
                 DwmSetWindowAttribute(h, 35, &cap, sizeof(cap));
-                COLORREF ctxt = st->pal.alt ? kAltNavy : kColText;
+                COLORREF ctxt = st->pal.IsLightMode() ? st->pal.text : kColText;
                 DwmSetWindowAttribute(h, 36, &ctxt, sizeof(ctxt));
 
                 LOGFONTW lf{};
@@ -1882,7 +1937,7 @@ public:
     PcConfig cfg;
     GameDataStatus data_status;
 
-    int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
+    int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=Theme, 5=About
     int graphics_subtab = 0; // 0=Rendering, 1=Post-processing
     int controls_subtab = 0; // 0=Keyboard, 1=Mouse & Gamepad
     int res_idx = 0;
@@ -1906,7 +1961,6 @@ public:
 
     ThemePalette pal;
     std::unique_ptr<Gdiplus::Bitmap> bmp_teto_full;
-    std::unique_ptr<Gdiplus::Bitmap> bmp_teto_pear;
 
     // UI springs (animation timer stops once settled)
     SpringState sp_nav_y;
@@ -1915,7 +1969,6 @@ public:
     SpringState sp_vsync;
     SpringState sp_menu_fps;
     SpringState sp_fps_overlay;
-    SpringState sp_winter;
     SpringState sp_ext_draw;
     SpringState sp_gfx_subtab;
     SpringState sp_msaa;
@@ -2157,7 +2210,6 @@ public:
 
     void ApplyThemeChrome(bool resize_window) {
         pal = ThemePalette::Make(cfg.ui_theme);
-        sp_winter.target = IsWinterTheme() ? 1.0f : 0.0f;
         if (IsWinterTheme()) {
             InitSnowflakes();
         }
@@ -2168,11 +2220,11 @@ public:
         }
         h_br_input = CreateSolidBrush(pal.raised);
         if (hwnd) {
-            BOOL dark = pal.alt ? FALSE : TRUE;
+            BOOL dark = pal.IsLightMode() ? FALSE : TRUE;
             DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
             COLORREF caption_col = pal.caption;
             DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption_col, sizeof(caption_col));
-            COLORREF caption_txt = pal.alt ? kAltNavy : pal.text;
+            COLORREF caption_txt = pal.IsLightMode() ? pal.text : kColText;
             DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_txt, sizeof(caption_txt));
             if (resize_window) {
                 DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
@@ -2219,7 +2271,6 @@ public:
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
         sp_fps_overlay.Snap(cfg.show_fps_overlay ? 1.0f : 0.0f);
-        sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_ext_draw.Snap(cfg.extended_draw_distance ? 1.0f : 0.0f);
         auto msaa_to_seg = [](int s) -> int {
             if (s >= 8) return 3;
@@ -2262,7 +2313,6 @@ public:
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
         moving |= sp_fps_overlay.Step(dt, 0.18f);
-        moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_ext_draw.Step(dt, 0.18f);
         moving |= sp_gfx_subtab.Step(dt, 0.22f);
         moving |= sp_msaa.Step(dt, 0.22f);
@@ -2360,7 +2410,6 @@ public:
         h_mono_font = CreateFontIndirectW(&mf);
 
         bmp_teto_full = LoadPngBitmapFromMemory(kTetoFullPng, sizeof(kTetoFullPng));
-        bmp_teto_pear = LoadPngBitmapFromMemory(kTetoPearPng, sizeof(kTetoPearPng));
         ApplyThemeChrome(false);
 
         auto mk_edit = [&](int id, int x, int y, int w, int h, HFONT fnt, DWORD extra = 0) {
@@ -2585,20 +2634,22 @@ public:
         }
 
         COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
-                              : (highlight_amber ? (pal.alt ? kAltMagenta : RGB(54, 40, 18))
+                              : (highlight_amber ? (pal.alt ? kAltMagenta : (pal.light ? RGB(254, 243, 219) : RGB(54, 40, 18)))
                                                  : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised)));
-        COLORREF fg = primary ? pal.primary_fg : (highlight_amber ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134)) : pal.ctrl_text);
+        COLORREF fg = primary ? pal.primary_fg
+                              : (highlight_amber ? (pal.alt ? RGB(255, 255, 255) : (pal.light ? RGB(154, 92, 6) : RGB(248, 215, 134)))
+                                                 : pal.ctrl_text);
 
         Gdiplus::SolidBrush br_bg(ToGdip(bg));
         FillRoundRect(g, fx, fy, fw, fh, Sf(8.0f), br_bg);
 
         if (!primary) {
-            Gdiplus::Pen bd(highlight_amber ? ToGdip(pal.alt ? kAltPink : kColAmber, 200)
+            Gdiplus::Pen bd(highlight_amber ? ToGdip(pal.alt ? kAltPink : (pal.light ? RGB(217, 152, 46) : kColAmber), 200)
                                             : (pal.alt && hov ? ToGdip(kAltMagenta, 220)
                                                               : ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha)),
                             1.0f);
             DrawRoundRect(g, fx, fy, fw, fh, Sf(8.0f), bd);
-            if (!pal.alt) {
+            if (!pal.IsLightMode()) {
                 Gdiplus::Pen rim(Gdiplus::Color(24, 255, 255, 255), 1.0f);
                 g.DrawLine(&rim, fx + Sf(8.0f), fy + 1.0f, fx + fw - Sf(8.0f), fy + 1.0f);
             }
@@ -2626,27 +2677,27 @@ public:
         float fh = Sf(static_cast<float>(h));
 
         if (!prs) {
-            Gdiplus::SolidBrush lip(pal.alt ? ToGdip(kAltPink) : Gdiplus::Color(255, 11, 11, 13));
+            Gdiplus::SolidBrush lip(pal.alt ? ToGdip(kAltPink) : (pal.light ? Gdiplus::Color(255, 206, 206, 214) : Gdiplus::Color(255, 11, 11, 13)));
             FillRoundRect(g, fx, fy + Sf(1.5f), fw, fh, Sf(6.0f), lip);
         }
 
-        COLORREF bg = listening ? (pal.alt ? kAltMagenta : RGB(52, 38, 17))
+        COLORREF bg = listening ? (pal.alt ? kAltMagenta : (pal.light ? RGB(254, 243, 219) : RGB(52, 38, 17)))
                                 : (hov ? pal.raised_hov : pal.raised);
         Gdiplus::SolidBrush br(ToGdip(bg));
         FillRoundRect(g, fx, fy, fw, fh, Sf(6.0f), br);
 
-        Gdiplus::Pen bd(listening ? ToGdip(pal.alt ? kAltPink : kColAmber, 210)
+        Gdiplus::Pen bd(listening ? ToGdip(pal.alt ? kAltPink : (pal.light ? RGB(217, 152, 46) : kColAmber), 210)
                                   : (pal.alt && hov ? ToGdip(kAltMagenta, 220)
                                                     : ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha)),
                         1.0f);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(6.0f), bd);
 
-        if (!pal.alt) {
+        if (!pal.IsLightMode()) {
             Gdiplus::Pen top(Gdiplus::Color(28, 255, 255, 255), 1.0f);
             g.DrawLine(&top, fx + Sf(6.0f), fy + 1.0f, fx + fw - Sf(6.0f), fy + 1.0f);
         }
 
-        COLORREF txt_col = listening ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134))
+        COLORREF txt_col = listening ? (pal.alt ? RGB(255, 255, 255) : (pal.light ? RGB(154, 92, 6) : RGB(248, 215, 134)))
                                      : (muted_empty ? pal.card_sub : pal.ctrl_text);
         Gdiplus::SolidBrush br_t(ToGdip(txt_col));
         Gdiplus::StringFormat sf;
@@ -2716,10 +2767,12 @@ public:
         Gdiplus::SolidBrush pill_bg(ToGdip(pal.seg_active));
         FillRoundRect(g, pill_x, fy + pad, seg_w, fh - pad * 2.0f, Sf(5.5f), pill_bg);
         if (!pal.alt) {
-            Gdiplus::Pen pill_bd(Gdiplus::Color(30, 255, 255, 255), 1.0f);
+            Gdiplus::Pen pill_bd(pal.light ? Gdiplus::Color(28, 0, 0, 0) : Gdiplus::Color(30, 255, 255, 255), 1.0f);
             DrawRoundRect(g, pill_x, fy + pad, seg_w, fh - pad * 2.0f, Sf(5.5f), pill_bd);
-            Gdiplus::Pen top_hl(Gdiplus::Color(30, 255, 255, 255), 1.0f);
-            g.DrawLine(&top_hl, pill_x + Sf(5.0f), fy + pad + 1.0f, pill_x + seg_w - Sf(5.0f), fy + pad + 1.0f);
+            if (!pal.light) {
+                Gdiplus::Pen top_hl(Gdiplus::Color(30, 255, 255, 255), 1.0f);
+                g.DrawLine(&top_hl, pill_x + Sf(5.0f), fy + pad + 1.0f, pill_x + seg_w - Sf(5.0f), fy + pad + 1.0f);
+            }
         }
 
         Gdiplus::StringFormat sf;
@@ -2764,6 +2817,10 @@ public:
         float kx = fx + pad + (fw - pad * 2.0f - d) * std::clamp(t, 0.0f, 1.0f);
         Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob));
         g.FillEllipse(&knob, kx, fy + pad, d, d);
+        if (pal.light) {
+            Gdiplus::Pen knob_bd(Gdiplus::Color(36, 0, 0, 0), 1.0f);
+            g.DrawEllipse(&knob_bd, kx, fy + pad, d, d);
+        }
     }
 
     static bool IsSliderKind(HitKind k) {
@@ -2868,7 +2925,7 @@ public:
         const float kd = Sf(active ? 15.0f : 13.0f);
         const float kx = tx + tw * t - kd * 0.5f;
         Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob, muted ? 175 : 255));
-        Gdiplus::Pen knob_bd(ToGdip(pal.alt ? kAltCrimson : pal.border_col, pal.alt ? 180 : 60), 1.0f);
+        Gdiplus::Pen knob_bd(ToGdip(pal.alt ? kAltCrimson : (pal.light ? RGB(0, 0, 0) : pal.border_col), pal.alt ? 180 : 60), 1.0f);
         g.FillEllipse(&knob, kx, cy - kd * 0.5f, kd, kd);
         g.DrawEllipse(&knob_bd, kx, cy - kd * 0.5f, kd, kd);
 
@@ -2894,7 +2951,7 @@ public:
         FillRoundRect(g, fx, fy, fw, fh, Sf(12.0f), bg);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(12.0f), bd);
 
-        Gdiplus::Pen div(ToGdip(pal.alt ? kAltPink : pal.border_col, pal.alt ? 135 : 15), 1.0f);
+        Gdiplus::Pen div(ToGdip(pal.alt ? kAltPink : pal.border_col, pal.alt ? 135 : (pal.light ? 18 : 15)), 1.0f);
         for (int dy : divider_ys) {
             float y_line = Sf(static_cast<float>(dy));
             g.DrawLine(&div, fx + Sf(16.0f), y_line, fx + fw - Sf(16.0f), y_line);
@@ -2987,11 +3044,11 @@ public:
         std::wstring ver_sub = L"v" + Utf8ToWide(effective_version);
         draw_txt(72, 40, 132, 18, ver_sub.c_str(), f_mono, br_mut);
 
-        // Sidebar navigation (5 rows at 32px height, 3px gap -> y=74..246)
-        const wchar_t* nav_labels[] = {L"Display", L"Graphics", L"Controls", L"Files & saves", L"About"};
-        const int nav_top = 74;
-        const int nav_h = 32;
-        const int nav_step = 35;
+        // Sidebar navigation (6 rows at 30px height, 2px gap -> y=72..262)
+        const wchar_t* nav_labels[] = {L"Display", L"Graphics", L"Controls", L"Files & saves", L"Theme", L"About"};
+        const int nav_top = 72;
+        const int nav_h = 30;
+        const int nav_step = 32;
 
         // Animated active row pill
         {
@@ -3009,7 +3066,7 @@ public:
             FillRoundRect(g, Sf(12.0f), ay + Sf(7.0f), Sf(3.0f), Sf(18.0f), Sf(1.5f), ind);
         }
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             int ry = nav_top + i * nav_step;
             AddZone(12, ry, kSidebarW - 24, nav_h, HitKind::Nav, i);
             bool active = (active_tab == i);
@@ -3040,7 +3097,7 @@ public:
                            HitKind::BtnOpenUpdate, 0, false, true);
             }
             g.DrawLine(&rail_div, Sf(16.0f), Sf(428.0f), Sf(static_cast<float>(kSidebarW - 16)), Sf(428.0f));
-            Gdiplus::SolidBrush dot(ToGdip(ready ? kColGreen : kColAmber));
+            Gdiplus::SolidBrush dot(ToGdip(ready ? (pal.light ? RGB(20, 135, 80) : kColGreen) : (pal.light ? RGB(178, 112, 8) : kColAmber)));
             g.FillEllipse(&dot, Sf(20.0f), Sf(447.0f), Sf(7.0f), Sf(7.0f));
             draw_txt(35, 440, 165, 22, ready ? L"Ready to play" : L"Missing game files", f_sub, br_sec);
 
@@ -3050,15 +3107,15 @@ public:
         } else {
             if (latest_release.update_available) {
                 std::wstring up_lbl = L"Update v" + Utf8ToWide(latest_release.latest_version);
-                DrawButton(g, f_sub_semi, 16, 254, kSidebarW - 32, 26, up_lbl.c_str(),
+                DrawButton(g, f_sub_semi, 16, 268, kSidebarW - 32, 26, up_lbl.c_str(),
                            HitKind::BtnOpenUpdate, 0, false, true);
             }
-            // Bottom-left area (y=286..600) kept clear of nav items and buttons
+            // Bottom-left area (y=302..600) kept clear of nav items and buttons
             if (bmp_teto_full) {
-                const int mx = 42;
-                const int my = 290;
-                const int mw = 132;
-                const int mh = 310;
+                const int mx = 45;
+                const int my = 302;
+                const int mw = 127;
+                const int mh = 298;
                 AddZone(mx, my, mw, mh, HitKind::TetoMascot, 0);
                 float sc = sp_mascot_bounce.val;
                 Gdiplus::GraphicsState gs = g.Save();
@@ -3095,16 +3152,16 @@ public:
             COLORREF lvl_col = kColAmber;
             switch (usage) {
                 case ResourceUsageLevel::Low:
-                    lvl_col = pal.alt ? RGB(20, 135, 80) : kColGreen;
+                    lvl_col = pal.IsLightMode() ? RGB(20, 135, 80) : kColGreen;
                     break;
                 case ResourceUsageLevel::Medium:
-                    lvl_col = pal.alt ? RGB(178, 112, 8) : kColAmber;
+                    lvl_col = pal.IsLightMode() ? RGB(178, 112, 8) : kColAmber;
                     break;
                 case ResourceUsageLevel::High:
-                    lvl_col = pal.alt ? RGB(204, 82, 16) : RGB(242, 122, 54);
+                    lvl_col = pal.IsLightMode() ? RGB(204, 82, 16) : RGB(242, 122, 54);
                     break;
                 case ResourceUsageLevel::VeryHigh:
-                    lvl_col = pal.alt ? RGB(202, 32, 46) : kColRed;
+                    lvl_col = pal.IsLightMode() ? RGB(202, 32, 46) : kColRed;
                     break;
             }
             const wchar_t* prefix = L"Resource usage: ";
@@ -3128,7 +3185,12 @@ public:
                          Gdiplus::RectF(tx + r_pref.Width, ty, r_lvl.Width + Sf(6.0f), th), &sf_inline, &br_lvl);
         }
         if (!status_toast.empty()) {
-            COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson : status_toast_col;
+            COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson
+                          : (pal.light && status_toast_col == kColSecondary) ? pal.secondary
+                          : (pal.light && status_toast_col == kColGreen) ? RGB(20, 135, 80)
+                          : (pal.light && status_toast_col == kColAmber) ? RGB(178, 112, 8)
+                          : (pal.light && status_toast_col == kColRed) ? RGB(202, 32, 46)
+                          : status_toast_col;
             Gdiplus::SolidBrush br_toast(ToGdip(tcol));
             const int toast_off = (active_tab == 1) ? 286 : 240;
             draw_txt(kContentX + toast_off, 24, kContentW - toast_off, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
@@ -3173,22 +3235,17 @@ public:
             draw_txt(kContentX + 16, 370, 340, 18, L"Show live FPS and frame time in the corner (F3)", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 358, sp_fps_overlay.val, HitKind::ToggleFpsOverlay);
 
-            // Group 3: Appearance (y=412..464)
-            DrawGroupedContainer(g, kContentX, 412, kContentW, 52);
-            draw_txt(kContentX + 16, 412, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawToggleSwitch(g, kContentX + kContentW - 60, 426, sp_winter.val, HitKind::ToggleWinterTheme);
-
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 484, 26, L"F3");
-            draw_txt(kContentX + 32, 484, 34, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 74, 484, 26, L"F9");
-            draw_txt(kContentX + 106, 484, 40, 22, L"HUD", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 154, 484, 34, L"F10");
-            draw_txt(kContentX + 194, 484, 48, 22, L"Mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 250, 484, 34, L"F11");
-            draw_txt(kContentX + 290, 484, 72, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 370, 484, 34, L"F12");
-            draw_txt(kContentX + 410, 484, 86, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 418, 26, L"F3");
+            draw_txt(kContentX + 32, 418, 34, 22, L"FPS", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 74, 418, 26, L"F9");
+            draw_txt(kContentX + 106, 418, 40, 22, L"HUD", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 154, 418, 34, L"F10");
+            draw_txt(kContentX + 194, 418, 48, 22, L"Mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 250, 418, 34, L"F11");
+            draw_txt(kContentX + 290, 418, 72, 22, L"Fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 370, 418, 34, L"F12");
+            draw_txt(kContentX + 410, 418, 86, 22, L"Screenshot", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Graphics sub-tab switcher (y=54..84)
             DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
@@ -3518,7 +3575,7 @@ public:
             DrawInputShell(g, 352, 200, 324, 30);
             DrawButton(g, f_sub, 684, 200, 72, 30, L"Browse", HitKind::BtnBrowseData);
 
-            Gdiplus::SolidBrush dot(ToGdip(pal.alt ? (ready ? kAltCrimson : kAltNavy) : (ready ? kColGreen : kColAmber)));
+            Gdiplus::SolidBrush dot(ToGdip(pal.alt ? (ready ? kAltCrimson : kAltNavy) : (pal.light ? (ready ? RGB(20, 135, 80) : RGB(178, 112, 8)) : (ready ? kColGreen : kColAmber))));
             g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 18)), Sf(263.0f), Sf(7.0f), Sf(7.0f));
             std::wstring st_main = Utf8ToWide(data_status.summary);
             draw_txt(kContentX + 34, 245, kContentW - 48, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
@@ -3552,7 +3609,7 @@ public:
             std::wstring ust = update_status_line.empty()
                                    ? (L"v" + Utf8ToWide(effective_version))
                                    : update_status_line;
-            Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? (pal.alt ? kAltCrimson : kColAmber) : pal.card_sub));
+            Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? (pal.alt ? kAltCrimson : (pal.light ? RGB(178, 112, 8) : kColAmber)) : pal.card_sub));
             draw_txt(kContentX + 16, 499, 224, 18, ust.c_str(), f_sub, br_ust);
 
             draw_txt(kContentX + 248, 468, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
@@ -3562,8 +3619,62 @@ public:
                                                      : (latest_release.update_available ? L"Update" : L"Check now");
             DrawButton(g, f_sub_semi, kContentX + 412, 483, 100, 32, chk_lbl,
                        HitKind::BtnCheckUpdate, 0, false, latest_release.update_available);
+        } else if (active_tab == 4) {
+            // Pane 4: Theme selector (4 rows x 52px = 208px, y=68..276)
+            struct ThemeChoice {
+                const wchar_t* name;
+                const wchar_t* note;
+            };
+            static constexpr ThemeChoice kThemes[] = {
+                {L"Dark",   nullptr},
+                {L"Light",  nullptr},
+                {L"Teto",   nullptr},
+                {L"Winter", L"This theme will be removed soon"},
+            };
+            const int row_h = 52;
+            const int top_y = 68;
+            const int cur_theme_idx =
+                (cfg.ui_theme == "light") ? 1 :
+                (cfg.ui_theme == "teto") ? 2 :
+                (cfg.ui_theme == "winter") ? 3 : 0;
+            DrawGroupedContainer(g, kContentX, top_y, kContentW, row_h * 4,
+                                 {top_y + row_h, top_y + row_h * 2, top_y + row_h * 3});
+            Gdiplus::SolidBrush br_warn(ToGdip(pal.alt ? kAltCrimson : (pal.light ? RGB(178, 112, 8) : kColAmber)));
+            for (int i = 0; i < 4; ++i) {
+                const int ry = top_y + i * row_h;
+                AddZone(kContentX, ry, kContentW, row_h, HitKind::SelectTheme, i);
+                const bool sel = (i == cur_theme_idx);
+                const bool hov = IsHovered(HitKind::SelectTheme, i);
+                if (hov || sel) {
+                    const COLORREF row_bg = sel ? (pal.alt ? pal.raised : pal.nav_active) : pal.nav_hov;
+                    Gdiplus::SolidBrush rbg(ToGdip(row_bg, sel ? (pal.alt ? 220 : 140) : 120));
+                    FillRoundRect(g, Sf(static_cast<float>(kContentX + 6)), Sf(static_cast<float>(ry + 5)),
+                                  Sf(static_cast<float>(kContentW - 12)), Sf(static_cast<float>(row_h - 10)),
+                                  Sf(8.0f), rbg);
+                }
+                // Radio ring on left
+                const float rcx = Sf(static_cast<float>(kContentX + 26));
+                const float rcy = Sf(static_cast<float>(ry + row_h / 2));
+                const float rr = Sf(7.0f);
+                Gdiplus::Pen rpen(ToGdip(sel ? pal.accent : pal.muted, sel ? 255 : 180), Sf(1.6f));
+                g.DrawEllipse(&rpen, rcx - rr, rcy - rr, rr * 2.0f, rr * 2.0f);
+                if (sel) {
+                    const float ir = Sf(3.5f);
+                    Gdiplus::SolidBrush rdot(ToGdip(pal.accent));
+                    g.FillEllipse(&rdot, rcx - ir, rcy - ir, ir * 2.0f, ir * 2.0f);
+                }
+
+                if (kThemes[i].note) {
+                    draw_txt(kContentX + 46, ry + 7, 360, 20, kThemes[i].name,
+                             (sel || pal.alt) ? f_body_semi : f_body, br_card_txt);
+                    draw_txt(kContentX + 46, ry + 27, 360, 18, kThemes[i].note, f_sub, br_warn);
+                } else {
+                    draw_txt(kContentX + 46, ry, 360, row_h, kThemes[i].name,
+                             (sel || pal.alt) ? f_body_semi : f_body, br_card_txt);
+                }
+            }
         } else {
-            // Pane 4: About (y=68..528)
+            // Pane 5: About (y=68..528)
             // Card 1: Project info + GitHub & Buy Me a Coffee links (y=68..194)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 126, {136});
             if (h_icon_large) {
@@ -3612,20 +3723,6 @@ public:
             draw_txt(kContentX, 506, kContentW, 20,
                      L"Real Racing 3 is a trademark of Electronic Arts Inc. No EA game files are included.",
                      f_sub, pal.alt ? br_sec : br_mut);
-        }
-
-        // Discreet corner icon in the top-right margin
-        if (bmp_teto_pear) {
-            const int px = kBaseW - 25;
-            const int py = 6;
-            const int psz = 21;
-            AddZone(px - 2, py - 2, psz + 4, psz + 4, HitKind::PearToggle, 0);
-            const bool hov = IsHovered(HitKind::PearToggle, 0);
-            const float alpha = hov ? 0.92f : (IsAltTheme() ? 0.34f : 0.22f);
-            DrawBitmapWithOpacity(g, bmp_teto_pear.get(),
-                                  Sf(static_cast<float>(px)), Sf(static_cast<float>(py)),
-                                  Sf(static_cast<float>(psz)), Sf(static_cast<float>(psz)),
-                                  alpha);
         }
 
         // Snowpile along the bottom edge and falling snow overlay across the launcher
@@ -3810,16 +3907,19 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
-            case HitKind::ToggleWinterTheme:
+            case HitKind::SelectTheme: {
                 ReadEditsToConfig();
-                cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
-                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
+                static constexpr const char* kIds[] = {"", "light", "teto", "winter"};
+                static constexpr const wchar_t* kNames[] = {L"Dark theme", L"Light theme", L"Teto theme", L"Winter theme"};
+                const int ti = std::clamp(idx, 0, 3);
+                cfg.ui_theme = kIds[ti];
                 ApplyThemeChrome(true);
                 SaveConfig(config_path, cfg);
                 dirty = false;
-                SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
+                SetToast(kNames[ti]);
                 StartAnimTimer();
                 break;
+            }
             case HitKind::ToggleExtDraw:
                 cfg.extended_draw_distance = !cfg.extended_draw_distance;
                 sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
@@ -4046,11 +4146,6 @@ public:
                 dirty = true;
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
-                break;
-            case HitKind::PearToggle:
-                cfg.ui_theme = (cfg.ui_theme == "teto") ? "" : "teto";
-                ApplyThemeChrome(true);
-                SaveConfig(config_path, cfg);
                 break;
             case HitKind::TetoMascot:
                 PlaySoundW(reinterpret_cast<LPCWSTR>(kTetoVoiceWav), nullptr,
@@ -4351,7 +4446,6 @@ public:
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
                 sp_fps_overlay.target = cfg.show_fps_overlay ? 1.0f : 0.0f;
-                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_ext_draw.target = cfg.extended_draw_distance ? 1.0f : 0.0f;
                 sp_msaa.target = 0.0f;
                 sp_aa_mode.target = static_cast<float>(static_cast<int>(cfg.aa_mode));
@@ -4718,7 +4812,6 @@ public:
                 StopWinterMusic(true);
                 if (anim_timer_on) KillTimer(hwnd, 2);
                 bmp_teto_full.reset();
-                bmp_teto_pear.reset();
                 if (h_ui_font) DeleteObject(h_ui_font);
                 if (h_mono_font) DeleteObject(h_mono_font);
                 if (h_br_input) DeleteObject(h_br_input);
@@ -4744,7 +4837,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     ConfiguratorApp app;
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
-    app.active_tab = std::clamp(opts.initial_tab, 0, 4);
+    app.active_tab = std::clamp(opts.initial_tab, 0, 5);
     app.graphics_subtab = (app.active_tab == 1) ? std::clamp(opts.initial_controls_subtab, 0, 1) : 0;
     app.controls_subtab = (app.active_tab == 2) ? std::clamp(opts.initial_controls_subtab, 0, 2) : 0;
     app.screenshot_out = opts.screenshot_out;
@@ -4823,7 +4916,6 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     }
 
     app.bmp_teto_full.reset();
-    app.bmp_teto_pear.reset();
     if (app.h_icon_large) DestroyIcon(app.h_icon_large);
     if (app.h_icon_small) DestroyIcon(app.h_icon_small);
     Gdiplus::GdiplusShutdown(gdip_token);
