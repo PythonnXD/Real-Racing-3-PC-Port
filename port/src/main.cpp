@@ -7,6 +7,7 @@
 #include "dist_tools.h"
 #include "elf_loader.h"
 #include "gles_bridge.h"
+#include "i18n.h"
 #include "input_pc.h"
 #include "java_firemint.h"
 #include "java_offline_stubs.h"
@@ -583,6 +584,7 @@ int main(int argc, char** argv) {
     }
 
     PcConfig cfg = LoadConfig(config_path);
+    SetActiveUiLang(ParseUiLang(cfg.ui_lang));
     g_crash_ctx.active_version = cfg.active_version;
     SaveDefaultConfigIfMissing(config_path, cfg);
 
@@ -843,7 +845,7 @@ int main(int argc, char** argv) {
 
     StartupLoadingScreen loading_screen;
     loading_screen.Init(wm.info.win.window, std::string("v") + kPortVersion);
-    loading_screen.Show(0.06f, "Preparing game files");
+    loading_screen.Show(0.06f, TrUtf8(StrId::LoadPreparing).c_str());
 
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
     const std::filesystem::path apk_fs = Utf8ToPath(cfg.apk_path);
@@ -868,7 +870,7 @@ int main(int argc, char** argv) {
         }
     }
     stamp_load("apk_res_check", load_t);
-    loading_screen.Show(0.20f, "Scanning assets");
+    loading_screen.Show(0.20f, TrUtf8(StrId::LoadScanning).c_str());
 
     const DepotProfile depot_profile = DetectDepotProfile(ro_fs, ud_fs);
     stamp_load("detect_depot_profile", load_t);
@@ -927,7 +929,7 @@ int main(int argc, char** argv) {
     GlesBridge gles(cpu);
     gles.SetTargetGpuFormat(depot_profile.gpu_format);
     gles.SetShaderCachePath(ud_fs / "cache" / "angle_shader_cache.bin");
-    loading_screen.Show(0.34f, "Initializing graphics");
+    loading_screen.Show(0.34f, TrUtf8(StrId::LoadInitGraphics).c_str());
     if (!gles.Init(wm.info.win.window, cur_w, cur_h, cfg, fixed_render_h)) {
         loading_screen.Shutdown();
         std::fprintf(stderr, "[RR3] GlesBridge::Init failed\n");
@@ -936,7 +938,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     stamp_load("gles_init", load_t);
-    loading_screen.Show(0.46f, "Loading libraries", &gles);
+    loading_screen.Show(0.46f, TrUtf8(StrId::LoadLibraries).c_str(), &gles);
     if (!renderer_override.empty()) {
         gles.SetRendererOverride(renderer_override);
     }
@@ -1044,7 +1046,7 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "[RR3] Universal patches: %s\n",
                  patches.FormatSummary(mod_rr3->load_bias).c_str());
 
-    loading_screen.Show(0.62f, "Initializing engine", &gles);
+    loading_screen.Show(0.62f, TrUtf8(StrId::LoadInitEngine).c_str(), &gles);
     loader.RunInitArrays();
     stamp_load("run_init_arrays", load_t);
 
@@ -1308,7 +1310,7 @@ int main(int argc, char** argv) {
         cpu.ResetSvcProfile();
         cpu.SetSvcProfileEnabled(true);
     }
-    loading_screen.Show(0.78f, "Starting game", &gles);
+    loading_screen.Show(0.78f, TrUtf8(StrId::LoadStarting).c_str(), &gles);
     const auto boot_jni_t0 = std::chrono::steady_clock::now();
     if (fn_set_tv) cpu.CallGuest(fn_set_tv, {env_ptr, act, cfg.android_tv_mode ? 1ULL : 0ULL});
     cpu.CallGuest(fn_on_create, {env_ptr, act});
@@ -1323,7 +1325,7 @@ int main(int argc, char** argv) {
         2ULL, 0ULL
     });
     stamp_load("boot_activity_jni", load_t);
-    loading_screen.Show(0.90f, "Loading shaders and assets", &gles);
+    loading_screen.Show(0.90f, TrUtf8(StrId::LoadShadersAssets).c_str(), &gles);
 
     if (cli_profile_load && cli_profile_svc) {
         const double bjni_ms = std::chrono::duration<double, std::milli>(
@@ -2119,7 +2121,7 @@ int main(int argc, char** argv) {
                 gles.SwapBuffers();
             } else if (std::chrono::duration<double>(swap_t0 - last_loading_paint).count() >= 0.05) {
                 const float pct = std::min(0.99f, 0.90f + 0.09f * (static_cast<float>(std::min(frame, 13)) / 13.0f));
-                loading_screen.Show(pct, "Loading shaders and assets", &gles, false);
+                loading_screen.Show(pct, TrUtf8(StrId::LoadShadersAssets).c_str(), &gles, false);
                 last_loading_paint = swap_t0;
             }
         } else {

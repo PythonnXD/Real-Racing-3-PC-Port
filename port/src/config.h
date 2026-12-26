@@ -150,6 +150,7 @@ struct PcConfig {
     std::string discord_app_id;
     // Launcher appearance
     std::string ui_theme;
+    std::string ui_lang;
 };
 
 WindowMode ParseWindowMode(const std::string& val, WindowMode fallback = WindowMode::Windowed);

@@ -71,6 +71,7 @@ add_library(rr3_config_lib STATIC
     src/config.cpp
     src/discord_rpc.cpp
     src/dist_tools.cpp
+    src/i18n.cpp
     src/updater.cpp
 )
 target_include_directories(rr3_config_lib PUBLIC

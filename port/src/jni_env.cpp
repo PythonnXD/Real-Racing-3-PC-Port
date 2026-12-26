@@ -1,5 +1,6 @@
 #include "jni_env.h"
 #include "config.h"
+#include "i18n.h"
 
 #include <windows.h>
 
@@ -1759,9 +1760,15 @@ void FakeJvm::InitBuiltinClasses() {
         d.static_methods["getDefault"] = [](FakeJvm& jvm, uint64_t, const auto&) {
             return JniVal::Obj(jvm.NewObjectInstance("java/util/Locale"));
         };
-        d.methods["getLanguage"] = [](FakeJvm& jvm, uint64_t, const auto&) { return JniVal::Obj(jvm.NewStringUtf("en")); };
-        d.methods["getCountry"] = [](FakeJvm& jvm, uint64_t, const auto&) { return JniVal::Obj(jvm.NewStringUtf("US")); };
-        d.methods["toString"] = [](FakeJvm& jvm, uint64_t, const auto&) { return JniVal::Obj(jvm.NewStringUtf("en_US")); };
+        d.methods["getLanguage"] = [](FakeJvm& jvm, uint64_t, const auto&) {
+            return JniVal::Obj(jvm.NewStringUtf(GetLangInfo(GetActiveUiLang()).java_lang));
+        };
+        d.methods["getCountry"] = [](FakeJvm& jvm, uint64_t, const auto&) {
+            return JniVal::Obj(jvm.NewStringUtf(GetLangInfo(GetActiveUiLang()).java_country));
+        };
+        d.methods["toString"] = [](FakeJvm& jvm, uint64_t, const auto&) {
+            return JniVal::Obj(jvm.NewStringUtf(GetLangInfo(GetActiveUiLang()).locale));
+        };
         RegisterJniClass(std::move(d));
     }
     {

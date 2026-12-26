@@ -1,5 +1,6 @@
 #include "java_firemint.h"
 #include "dist_tools.h"
+#include "i18n.h"
 #include "java_offline_stubs.h"
 
 #include <windows.h>
@@ -840,8 +841,12 @@ void FiremintRuntime::RegisterClasses() {
             return JniVal::Obj(b);
         };
         d.static_methods["getAssetManager"] = [this](FakeJvm&, uint64_t, const auto&) { return JniVal::Obj(asset_manager_handle_); };
-        d.static_methods["getLocale"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("en_US")); };
-        d.static_methods["getCountry"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("US")); };
+        d.static_methods["getLocale"] = [](FakeJvm& j, uint64_t, const auto&) {
+            return JniVal::Obj(j.NewStringUtf(GetLangInfo(GetActiveUiLang()).locale));
+        };
+        d.static_methods["getCountry"] = [](FakeJvm& j, uint64_t, const auto&) {
+            return JniVal::Obj(j.NewStringUtf(GetLangInfo(GetActiveUiLang()).java_country));
+        };
         d.static_methods["isNetworkAvailable"] = [this](FakeJvm&, uint64_t, const auto&) {
             return JniVal::Bool(cfg_.online_mode);
         };

@@ -681,6 +681,7 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             else if (key == "discord_rpc") cfg.discord_rpc = ParseBool(val);
             else if (key == "discord_app_id") cfg.discord_app_id = val;
             else if (key == "ui_theme") cfg.ui_theme = val;
+            else if (key == "ui_lang") cfg.ui_lang = val;
         } catch (const std::exception&) {
             // Keep default value on malformed numeric INI entry
         }
@@ -812,9 +813,10 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
     if (!cfg.discord_app_id.empty()) {
         out << "discord_app_id=" << cfg.discord_app_id << "\n";
     }
-    if (!cfg.ui_theme.empty()) {
-        out << "\n[ui]\n"
-            << "ui_theme=" << cfg.ui_theme << "\n";
+    if (!cfg.ui_theme.empty() || !cfg.ui_lang.empty()) {
+        out << "\n[ui]\n";
+        if (!cfg.ui_theme.empty()) out << "ui_theme=" << cfg.ui_theme << "\n";
+        if (!cfg.ui_lang.empty()) out << "ui_lang=" << cfg.ui_lang << "\n";
     }
 
     if (!cfg.active_version.empty() || !cfg.apk_path.empty() || !cfg.readonly_files_dir.empty() ||

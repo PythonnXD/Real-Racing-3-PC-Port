@@ -1,5 +1,6 @@
 #include "java_offline_stubs.h"
 #include "dist_tools.h"
+#include "i18n.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -685,8 +686,12 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
             return JniVal::Obj(j.NewStringUtf(device_uid));
         };
         d.static_methods["GetLocalIp"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("127.0.0.1")); };
-        d.static_methods["GetDeviceCountry"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("USA")); };
-        d.static_methods["GetDeviceLanguage"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("en")); };
+        d.static_methods["GetDeviceCountry"] = [](FakeJvm& j, uint64_t, const auto&) {
+            return JniVal::Obj(j.NewStringUtf(GetLangInfo(GetActiveUiLang()).country3));
+        };
+        d.static_methods["GetDeviceLanguage"] = [](FakeJvm& j, uint64_t, const auto&) {
+            return JniVal::Obj(j.NewStringUtf(GetLangInfo(GetActiveUiLang()).java_lang));
+        };
         d.static_methods["GetVolume"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(15); };
         d.static_methods["DoesPackageExist"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
         d.static_methods["IsPackageEnabled"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
